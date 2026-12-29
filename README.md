@@ -9,7 +9,7 @@ risky calls for a human, and writes an audit record — inline, in your
 network, from one binary and one `curlix.yaml`. No Gateway, control
 plane, or key required.
 
-[Quick start](#quick-start) · [Configure](#configure) ·
+[Quick start](https://curlix.io/documentation/introduction/getting-started/) · [Configure](#configure) ·
 [Resources](#resources) · [How it works](#how-it-works) ·
 [Deployment modes](#deployment-modes) · [Watch](#watch) ·
 [Docs](https://www.curlix.io/docs/)
@@ -126,14 +126,14 @@ masking, Safety Rules, and the approver.
 
 | Resource | Protocol | Guide |
 |---|---|---|
-| PostgreSQL | `postgres` | [Connect a database](https://www.curlix.io/documentation/connections/databases/) |
-| MySQL | `mysql` | [Connect a database](https://www.curlix.io/documentation/connections/databases/) |
-| MongoDB | `mongodb` | [Connect a database](https://www.curlix.io/documentation/connections/databases/) |
-| SQL Server | `mssql` | [Connect a database](https://www.curlix.io/documentation/connections/databases/) |
-| HTTP APIs | `http` | [HTTP listener](docs/http-listener.md) |
-| MCP tools | `mcp` | [MCP](https://www.curlix.io/documentation/connections/mcp/) |
-| SSH | `ssh` | [SSH listener](docs/ssh-rdp-wasm.md) |
-| Kubernetes | `kubernetes` | [Kubernetes](https://www.curlix.io/documentation/connections/kubernetes/) |
+| PostgreSQL | `postgres` | [Databases](https://curlix.io/documentation/connections/databases/) |
+| MySQL | `mysql` | [Databases](https://curlix.io/documentation/connections/databases/) |
+| MongoDB | `mongodb` | [Databases](https://curlix.io/documentation/connections/databases/) |
+| SQL Server | `mssql` | [Databases](https://curlix.io/documentation/connections/databases/) |
+| HTTP APIs | `http` | [HTTP APIs](https://curlix.io/documentation/connections/http/) |
+| MCP tools | `mcp` | [MCP](https://curlix.io/documentation/connections/mcp/) |
+| SSH | `ssh` | [SSH](https://curlix.io/documentation/connections/ssh/) |
+| Kubernetes | `kubernetes` | [Kubernetes](https://curlix.io/documentation/connections/kubernetes/) |
 
 HTTP and MCP listeners require a caller token; unlisted MCP tools are
 blocked by default. SSH requires a pinned upstream host key. Kubernetes
@@ -234,17 +234,24 @@ Terraform: [deploy/terraform/](deploy/terraform/)
 
 ## Documentation
 
+The public docs at [curlix.io/docs](https://curlix.io/docs) are the
+source of truth for Curlix documentation. The `docs/` files in this repo are reference and examples that
+ship with the code.
+
 | Topic | Where |
 |---|---|
-| Product docs | [curlix.io/docs](https://www.curlix.io/docs/) |
-| Install | [docs/install.md](docs/install.md) |
-| Sidecar vs Agent + Gateway | [docs/sidecar.md](docs/sidecar.md) |
-| Connect a database | [Connect a database](https://www.curlix.io/documentation/connections/databases/) |
+| Getting started (Sidecar quick start) | [curlix.io/documentation/introduction/getting-started/](https://curlix.io/documentation/introduction/getting-started/) |
+| Databases | [curlix.io/documentation/connections/databases/](https://curlix.io/documentation/connections/databases/) |
+| HTTP APIs · SSH · Kubernetes · MCP | [HTTP](https://curlix.io/documentation/connections/http/) · [SSH](https://curlix.io/documentation/connections/ssh/) · [Kubernetes](https://curlix.io/documentation/connections/kubernetes/) · [MCP](https://curlix.io/documentation/connections/mcp/) |
+| Slack approvals | [curlix.io/documentation/integrations/slack/](https://curlix.io/documentation/integrations/slack/) |
+| Safety Rules · Masking | [Safety Rules](https://curlix.io/documentation/governance/safety-rules/) · [Masking](https://curlix.io/documentation/governance/masking/) |
+| CLI reference | [curlix.io/documentation/cli/reference/](https://curlix.io/documentation/cli/reference/) |
+| Install paths (reference) | [docs/install.md](docs/install.md) |
+| Sidecar vs Agent + Gateway (reference) | [docs/sidecar.md](docs/sidecar.md) |
 | Configuration reference | [docs/configuration.md](docs/configuration.md) |
-| Fleet (optional control plane) | [docs/fleet.md](docs/fleet.md) |
-| Demo stacks | [docs/demo.md](docs/demo.md) |
+| Fleet, demo stacks (reference) | [docs/fleet.md](docs/fleet.md) · [docs/demo.md](docs/demo.md) |
 | Examples | [examples/](examples/) — connect templates, all-listeners, Claude/Cursor/MCP |
-| Adoption, migration, troubleshooting | [docs/adoption.md](docs/adoption.md) · [docs/migration-direct-to-curlix.md](docs/migration-direct-to-curlix.md) · [docs/troubleshooting.md](docs/troubleshooting.md) |
+| Adoption, migration, troubleshooting (reference) | [docs/adoption.md](docs/adoption.md) · [docs/migration-direct-to-curlix.md](docs/migration-direct-to-curlix.md) · [docs/troubleshooting.md](docs/troubleshooting.md) |
 | Help and community | [SUPPORT.md](SUPPORT.md) · [docs/community.md](docs/community.md) |
 
 ## Security and limits
