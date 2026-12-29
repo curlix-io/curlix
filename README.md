@@ -23,7 +23,7 @@ Architecture: [docs/sidecar.md](docs/sidecar.md).
 [Watch](#watch) · [Quick start](#quick-start) · [Sidecar](docs/sidecar.md) · [Fleet](docs/fleet.md) · [Connect a database](#connect-your-database) ·
 [Adopt](docs/adoption.md) · [Install](docs/install.md) · [Docker](#docker) · [Kubernetes](#kubernetes) ·
 [Configuration](docs/configuration.md) · [Advanced](#advanced-build-from-source-and-customize) ·
-[Security](SECURITY.md) ·
+[Security](SECURITY.md) · [Docs](https://curlix.io/docs) ·
 [Curlix](https://curlix.io)
 
 <p align="center">
@@ -253,7 +253,8 @@ held: the client waits, and an approver lists and decides it on the
 approver API (`GET /_curlix/statements`, then
 `POST /_curlix/statements/<id>/approve` or `/reject` with the
 approver token), or from Slack Approve/Reject buttons with
-`policy.slack` configured. Full flow:
+`policy.slack` configured
+([Slack config](https://curlix.io/documentation/integrations/slack)). Full flow:
 [docs/connect-database.md](docs/connect-database.md).
 
 MySQL, MongoDB, and SQL Server work the same way — change `protocol`,
