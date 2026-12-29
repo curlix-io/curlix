@@ -51,6 +51,11 @@ jobs:
       # High CVEs with no available fix (still reported in SARIF).
       # .grype.yaml holds scoped, reasoned ignores.
       - name: Scan published image
+        # scan-action does not auto-load .grype.yaml; point Grype at
+        # it explicitly or the scoped kubectl x/net ignore is lost
+        # and the gate fails on GO-2026-7051.
+        env:
+          GRYPE_CONFIG: .grype.yaml
         uses: anchore/scan-action@1638637db639e0ade3258b51db49a9a137574c3e # v6
         with:
           image: ghcr.io/curlix-io/curlix:${{ steps.version.outputs.version }}

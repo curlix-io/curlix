@@ -279,7 +279,7 @@ pinned image version — prefer those. The public image is
 docker run -d --name curlix-agent \
   --restart unless-stopped \
   --env-file ./curlix-agent.env \
-  ghcr.io/curlix-io/curlix agent
+  ghcr.io/curlix-io/curlix:0.3.1 agent
 ```
 
 Podman works the same way. The `agent` argument is required. Verify:

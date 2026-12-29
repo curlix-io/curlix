@@ -46,6 +46,15 @@ jobs:
         run: |
           pip install "grpcio-tools==1.62.3" "protobuf>=4.25,<5"
           bash scripts/package-release-artifacts.sh "${GITHUB_REF_NAME}"
+      - name: merge checksums (binary archives + fleet artifacts)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "${GITHUB_REF_NAME}" --pattern checksums.txt --dir /tmp/goreleaser-checksums
+          sed 's| \./|  |' dist/release/checksums.txt >> /tmp/goreleaser-checksums/checksums.txt
+          sort -k2 /tmp/goreleaser-checksums/checksums.txt > dist/release/checksums.txt
+          grep -q '_linux_amd64.tar.gz' dist/release/checksums.txt
+          cat dist/release/checksums.txt
       - name: attach to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
