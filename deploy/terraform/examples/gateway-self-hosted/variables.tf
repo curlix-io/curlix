@@ -5,7 +5,7 @@ variable "kubeconfig_path" {
 
 variable "image_tag" {
   type    = string
-  default = "0.3.1"
+  default = "0.3.2"
 }
 
 variable "service_type" {

@@ -250,7 +250,7 @@ Parameters:
       (allow-by-default, opt-out only), for replay to actually record.
   AgentImage:
     Type: String
-    Default: ghcr.io/curlix-io/curlix:0.3.1
+    Default: ghcr.io/curlix-io/curlix:0.3.2
     Description: >-
       Container image URI (GHCR or your ECR mirror):
       ghcr.io/curlix-io/curlix.
@@ -1152,10 +1152,8 @@ Resources:
           Image: !Ref AgentImage
           Command: ["agent"]
           Essential: true
-          # Fixed non-root user baked into the image (USER 10001:10001). WARNING: the
-          # default AgentImage tag 0.3.1 predates that user and runs as root — this
-          # task definition needs the first image release carrying USER 10001:10001 (or
-          # User/ReadonlyRootFilesystem removed until then). All listen ports are >1024,
+          # Fixed non-root user baked into the image (USER 10001:10001); the
+          # default AgentImage tag 0.3.2 carries that user. All listen ports are >1024,
           # so dropping every capability cannot break binding.
           User: "10001:10001"
           ReadonlyRootFilesystem: true

@@ -7,7 +7,7 @@ variable "kubeconfig_path" {
 variable "image_tag" {
   description = "Pinned Curlix release tag paired with the chart."
   type        = string
-  default     = "0.3.1"
+  default     = "0.3.2"
 }
 
 variable "org_id" {
