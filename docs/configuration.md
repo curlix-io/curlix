@@ -115,7 +115,12 @@ Under `agent:` in the nested YAML:
   ([native-protocols.md](native-protocols.md)); JSON form
   `CURLIX_AGENT_STATEMENT_GATE`. Optional `storeDir` persists
   approval records across restart
-  ([recording-and-grants.md](recording-and-grants.md)).
+  ([recording-and-grants.md](recording-and-grants.md)). Optional
+  `slack` block (`botToken`/`signingSecret` refs, `channel`,
+  `approverUserIds`) posts held statements to Slack with
+  Approve/Reject buttons; the simple schema spells it
+  `policy.slack` with snake_case fields
+  ([connect-database.md](connect-database.md)).
 - `masking.entities` may include `PERSON`, `LOCATION`, and
   `ORGANIZATION` for bundled in-process entity detection in free
   text ([entity-detection.md](entity-detection.md)).

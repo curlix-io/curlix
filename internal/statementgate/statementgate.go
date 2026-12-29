@@ -47,12 +47,13 @@ import (
 // set, and a hold requires ApproverToken + ApproverListen so a human
 // can actually decide (otherwise held statements could only expire).
 type Config struct {
-	HoldAt         int    `json:"holdAt,omitempty"`
-	BlockAt        int    `json:"blockAt,omitempty"`
-	ApproverToken  string `json:"approverToken,omitempty"`
-	ApproverListen string `json:"approverListen,omitempty"` // e.g. 127.0.0.1:18090
-	ApprovalTTL    string `json:"approvalTtl,omitempty"`    // Go duration, default 15m
-	MaxPending     int    `json:"maxPending,omitempty"`
+	HoldAt         int          `json:"holdAt,omitempty"`
+	BlockAt        int          `json:"blockAt,omitempty"`
+	ApproverToken  string       `json:"approverToken,omitempty"`
+	ApproverListen string       `json:"approverListen,omitempty"` // e.g. 127.0.0.1:18090
+	Slack          *SlackConfig `json:"slack,omitempty"`
+	ApprovalTTL    string       `json:"approvalTtl,omitempty"` // Go duration, default 15m
+	MaxPending     int          `json:"maxPending,omitempty"`
 	// StoreDir, when set, persists approval records (never statement
 	// text) in the embedded store under this directory so pending
 	// approvals and decisions survive restart.
@@ -91,9 +92,17 @@ func (c Config) Validate() error {
 	if c.HoldAt == 0 && c.BlockAt == 0 && !c.AllowForceOnly {
 		return errors.New("statementGate needs holdAt and/or blockAt")
 	}
+	if c.Slack != nil {
+		if err := c.Slack.validate(); err != nil {
+			return err
+		}
+	}
 	if c.HoldAt > 0 || (c.AllowForceOnly && !c.ForceOnlyNoApprover) {
-		if len(c.ApproverToken) < 16 {
-			return errors.New("statementGate approverToken must be at least 16 characters when holdAt is set")
+		if len(c.ApproverToken) < 16 && c.Slack == nil {
+			return errors.New("statementGate approverToken must be at least 16 characters when holdAt is set (or configure slack)")
+		}
+		if c.ApproverToken != "" && len(c.ApproverToken) < 16 {
+			return errors.New("statementGate approverToken must be at least 16 characters")
 		}
 		if strings.TrimSpace(c.ApproverListen) == "" {
 			return errors.New("statementGate approverListen is required when holdAt is set")
@@ -157,6 +166,7 @@ type Gate struct {
 	recorder *recording.Store
 	plugins  *wasmplugin.Set
 	store    approvalStore
+	slackDo  func(req *http.Request) (*http.Response, error)
 
 	mu      sync.Mutex
 	pending map[string]*pending
@@ -198,7 +208,7 @@ func New(cfg Config, audit *slog.Logger, now func() time.Time) (*Gate, error) {
 	if now == nil {
 		now = time.Now
 	}
-	g := &Gate{cfg: cfg, audit: audit, now: now, pending: map[string]*pending{}}
+	g := &Gate{cfg: cfg, audit: audit, now: now, pending: map[string]*pending{}, slackDo: (&http.Client{Timeout: 10 * time.Second}).Do}
 	if strings.TrimSpace(cfg.StoreDir) != "" {
 		store, err := openStore(cfg.StoreDir)
 		if err != nil {
@@ -332,7 +342,8 @@ func (g *Gate) RecordUnscorable(protocol string, raw []byte) error {
 // it to decide whether to serve the approver API: a plugin or
 // forced hold needs it even when HoldAt is unset.
 func (g *Gate) HasApprover() bool {
-	return g != nil && len(g.cfg.ApproverToken) >= 16 && strings.TrimSpace(g.cfg.ApproverListen) != ""
+	return g != nil && strings.TrimSpace(g.cfg.ApproverListen) != "" &&
+		(len(g.cfg.ApproverToken) >= 16 || g.cfg.Slack != nil)
 }
 
 // Check scores one SQL statement and returns nil when it may execute
@@ -409,11 +420,11 @@ func (g *Gate) CheckRequest(ctx context.Context, req Request) error {
 		}
 		return fmt.Errorf("%w: risk score %d blocked by gate policy", ErrBlocked, risk.Score)
 	}
-	if g.cfg.ApproverToken == "" {
+	if g.cfg.ApproverToken == "" && g.cfg.Slack == nil {
 		// A hold with no approver configured could only expire;
 		// fail closed immediately instead of stalling the session.
 		g.log(protocol, hash, risk, "deny_hold_unavailable", "", pluginDecision)
-		return fmt.Errorf("%w: hold requires an approver token", ErrBlocked)
+		return fmt.Errorf("%w: hold requires an approver token or slack", ErrBlocked)
 	}
 	p, err := g.hold(protocol, req.Summary, hash, risk)
 	if err != nil {
@@ -421,6 +432,16 @@ func (g *Gate) CheckRequest(ctx context.Context, req Request) error {
 		return fmt.Errorf("%w: %v", ErrBlocked, err)
 	}
 	_ = g.log(protocol, hash, risk, "hold", p.id, pluginDecision)
+	if g.cfg.Slack != nil {
+		if err := g.postSlackApproval(ctx, p); err != nil {
+			g.decide(p.id, "rejected")
+			g.audit.Warn("statement gate slack approval request failed",
+				"event", "statement_gate", "protocol", protocol,
+				"statement_hash", hash, "approval_id", p.id,
+				"decision", "deny_slack_post")
+			return fmt.Errorf("%w: slack approval request failed", ErrBlocked)
+		}
+	}
 	timer := time.NewTimer(time.Until(p.expiresAt))
 	defer timer.Stop()
 	select {
@@ -567,6 +588,10 @@ func (g *Gate) PendingCount() int {
 // X-Curlix-Approver-Token). Bind it to a trusted interface only.
 func (g *Gate) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/_curlix/slack/callback" {
+			g.serveSlackCallback(w, r)
+			return
+		}
 		if !g.authorized(r) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return

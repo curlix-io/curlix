@@ -44,7 +44,9 @@ MCP (`agent.mcpListeners`, [mcp-listener.md](mcp-listener.md)), SSH
 (`agent.k8s.apiListenAddr`) — all in the same `curlix.yaml`.
 
 Safety Rules, configured masking, statement-gate hold/block with a local
-approver, and local risk-score analyzer thresholds (where a listener
+approver or Slack Approve/Reject buttons (`policy.slack`, see
+[connect-database.md](connect-database.md)), and local risk-score
+analyzer thresholds (where a listener
 supports `analyzer.holdAt`/`blockAt`) run inline in the Sidecar process,
 directly on the governed path. Audit records go to stdout. An optional
 Paid control plane/console (Curlix Cloud) can manage a fleet and central
@@ -86,7 +88,7 @@ and control-plane integration.
 | Client connects to | Sidecar listener | Admitted session via Gateway |
 | Gateway / control plane | Not required | Required (Paid Curlix Cloud or self-hosted) |
 | Safety Rules / masking | Inline in the Sidecar | Inline in the Agent, policy central |
-| Approvals | Local approver | Central approvals |
+| Approvals | Local approver or Slack buttons | Central approvals |
 | Human identity / access requests | No | Yes |
 | Session replay / runbooks | No | Yes |
 | RDP / generic TCP / web terminal | No | Yes |

@@ -153,3 +153,96 @@ func TestSimpleConfigErrors(t *testing.T) {
 		}
 	}
 }
+
+// TestSimpleConfigSlackApproval: policy.slack (snake_case, secret refs)
+// resolves into the statement-gate JSON slack block; inline secrets and
+// missing env refs fail closed without echoing secret values.
+func TestSimpleConfigSlackApproval(t *testing.T) {
+	t.Setenv("CURLIX_TEST_SLACK_BOT_TOKEN", "xoxb-test-token-0123456789")
+	t.Setenv("CURLIX_TEST_SLACK_SIGNING_SECRET", "slack-signing-secret-0123456789")
+	values, role, _, err := ParseConfigYAML([]byte(`
+policy:
+  hold_at: 50
+  block_at: 90
+  approver_listen: 127.0.0.1:18091
+  slack:
+    bot_token: {env: CURLIX_TEST_SLACK_BOT_TOKEN}
+    signing_secret: {env: CURLIX_TEST_SLACK_SIGNING_SECRET}
+    channel: C0123
+    approver_user_ids: [U000APPROVER]
+
+listeners:
+  - name: localdb
+    protocol: postgres
+    listen: 127.0.0.1:15432
+    upstream: db.internal:5432
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if role != RoleSidecar {
+		t.Errorf("role = %q, want sidecar", role)
+	}
+	gate := values["CURLIX_AGENT_STATEMENT_GATE"].value
+	for _, frag := range []string{
+		`"slack":{`, `"botToken":"xoxb-test-token-0123456789"`,
+		`"signingSecret":"slack-signing-secret-0123456789"`,
+		`"channel":"C0123"`, `"approverUserIds":["U000APPROVER"]`,
+	} {
+		if !strings.Contains(gate, frag) {
+			t.Errorf("policy slack gate JSON missing %s: %s", frag, gate)
+		}
+	}
+	for name, doc := range map[string]string{
+		"inline bot token": "policy:\n  hold_at: 50\n  approver_listen: 127.0.0.1:18091\n  slack:\n    bot_token: xoxb-inline-secret\n",
+		"inline signing":   "policy:\n  hold_at: 50\n  approver_listen: 127.0.0.1:18091\n  slack:\n    signing_secret: inline-secret-value\n",
+		"missing bot env":  "policy:\n  hold_at: 50\n  approver_listen: 127.0.0.1:18091\n  slack:\n    bot_token: {env: CURLIX_TEST_SLACK_UNSET_XYZ}\n",
+		"missing sign env": "policy:\n  hold_at: 50\n  approver_listen: 127.0.0.1:18091\n  slack:\n    signing_secret: {env: CURLIX_TEST_SLACK_UNSET_XYZ}\n",
+	} {
+		if _, _, _, err := ParseConfigYAML([]byte(doc)); err == nil {
+			t.Errorf("%s must fail", name)
+		} else if strings.Contains(err.Error(), "xoxb-inline-secret") || strings.Contains(err.Error(), "inline-secret-value") {
+			t.Errorf("%s error leaks secret: %v", name, err)
+		}
+	}
+}
+
+// TestStatementGateSlackApproval: the advanced agent.statementGate.slack
+// block (camelCase, secret refs) resolves the same way.
+func TestStatementGateSlackApproval(t *testing.T) {
+	t.Setenv("CURLIX_TEST_SLACK_BOT_TOKEN", "xoxb-test-token-0123456789")
+	t.Setenv("CURLIX_TEST_SLACK_SIGNING_SECRET", "slack-signing-secret-0123456789")
+	values, _, _, err := ParseConfigYAML([]byte(`
+agent:
+  statementGate:
+    holdAt: 50
+    blockAt: 90
+    approverListen: 127.0.0.1:18091
+    slack:
+      botToken: {env: CURLIX_TEST_SLACK_BOT_TOKEN}
+      signingSecret: {env: CURLIX_TEST_SLACK_SIGNING_SECRET}
+      channel: C0123
+      approverUserIds: [U000APPROVER]
+      apiBaseUrl: https://slack.example/api
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gate := values["CURLIX_AGENT_STATEMENT_GATE"].value
+	for _, frag := range []string{
+		`"botToken":"xoxb-test-token-0123456789"`, `"channel":"C0123"`,
+		`"apiBaseUrl":"https://slack.example/api"`,
+	} {
+		if !strings.Contains(gate, frag) {
+			t.Errorf("statementGate slack JSON missing %s: %s", frag, gate)
+		}
+	}
+	for name, doc := range map[string]string{
+		"missing bot env":  "agent:\n  statementGate:\n    holdAt: 50\n    approverListen: 127.0.0.1:18091\n    slack:\n      botToken: {env: CURLIX_TEST_SLACK_UNSET_XYZ}\n",
+		"missing sign env": "agent:\n  statementGate:\n    holdAt: 50\n    approverListen: 127.0.0.1:18091\n    slack:\n      signingSecret: {env: CURLIX_TEST_SLACK_UNSET_XYZ}\n",
+	} {
+		if _, _, _, err := ParseConfigYAML([]byte(doc)); err == nil {
+			t.Errorf("%s must fail", name)
+		}
+	}
+}

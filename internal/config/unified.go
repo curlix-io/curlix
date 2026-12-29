@@ -238,6 +238,26 @@ type samlYAML struct {
 	AllowInsecureHTTP bool     `yaml:"allowInsecureHttp"`
 }
 
+// slackYAML is the simple-schema Slack approval block
+// (policy.slack, snake_case). Secrets are refs only.
+type slackYAML struct {
+	BotToken        *secretRef `yaml:"bot_token"`
+	SigningSecret   *secretRef `yaml:"signing_secret"`
+	Channel         string     `yaml:"channel"`
+	ApproverUserIDs []string   `yaml:"approver_user_ids"`
+	APIBaseURL      string     `yaml:"api_base_url"`
+}
+
+// slackGateYAML is the advanced-schema Slack approval block
+// (agent.statementGate.slack, camelCase). Secrets are refs only.
+type slackGateYAML struct {
+	BotToken        *secretRef `yaml:"botToken"`
+	SigningSecret   *secretRef `yaml:"signingSecret"`
+	Channel         string     `yaml:"channel"`
+	ApproverUserIDs []string   `yaml:"approverUserIds"`
+	APIBaseURL      string     `yaml:"apiBaseUrl"`
+}
+
 type nestedConfig struct {
 	// Simple schema (canonical user-facing form): log_level, mask,
 	// policy, listeners. No apiVersion/kind/role/mode boilerplate:
@@ -263,6 +283,7 @@ type nestedConfig struct {
 		ApproverListen string     `yaml:"approver_listen"`
 		ApprovalTTL    string     `yaml:"approval_ttl"`
 		MaxPending     *int       `yaml:"max_pending"`
+		Slack          *slackYAML `yaml:"slack"`
 	} `yaml:"policy"`
 	Listeners []struct {
 		Name     string `yaml:"name"`
@@ -565,13 +586,14 @@ type nestedConfig struct {
 		// StatementGate holds risky native DB statements for local
 		// approval (see docs/native-protocols.md).
 		StatementGate *struct {
-			HoldAt         *int       `yaml:"holdAt"`
-			BlockAt        *int       `yaml:"blockAt"`
-			ApproverToken  *secretRef `yaml:"approverToken"`
-			ApproverListen string     `yaml:"approverListen"`
-			ApprovalTTL    string     `yaml:"approvalTtl"`
-			MaxPending     *int       `yaml:"maxPending"`
-			StoreDir       string     `yaml:"storeDir"`
+			HoldAt         *int           `yaml:"holdAt"`
+			BlockAt        *int           `yaml:"blockAt"`
+			ApproverToken  *secretRef     `yaml:"approverToken"`
+			ApproverListen string         `yaml:"approverListen"`
+			ApprovalTTL    string         `yaml:"approvalTtl"`
+			MaxPending     *int           `yaml:"maxPending"`
+			StoreDir       string         `yaml:"storeDir"`
+			Slack          *slackGateYAML `yaml:"slack"`
 		} `yaml:"statementGate"`
 		// Recording captures governed calls to a local hash-chained
 		// session log (see docs/recording-and-grants.md).
@@ -1576,6 +1598,31 @@ func marshalAuth(cfg nestedConfig) (string, error) {
 	return string(b), nil
 }
 
+// resolveSlackGate resolves Slack secret refs into the statement-gate
+// JSON shape. source names the YAML path for error messages; secret
+// values are never included in errors.
+func resolveSlackGate(botToken, signingSecret *secretRef, channel string, approverUserIDs []string, apiBaseURL, source string) (map[string]any, error) {
+	out := map[string]any{"channel": channel, "approverUserIds": approverUserIDs}
+	if botToken != nil {
+		v, err := botToken.resolve()
+		if err != nil {
+			return nil, fmt.Errorf("%s.botToken: %w", source, err)
+		}
+		out["botToken"] = v
+	}
+	if signingSecret != nil {
+		v, err := signingSecret.resolve()
+		if err != nil {
+			return nil, fmt.Errorf("%s.signingSecret: %w", source, err)
+		}
+		out["signingSecret"] = v
+	}
+	if apiBaseURL != "" {
+		out["apiBaseUrl"] = apiBaseURL
+	}
+	return out, nil
+}
+
 // marshalPolicy encodes the simple policy section as the same JSON
 // statement-gate value agent.statementGate produces.
 func marshalPolicy(cfg nestedConfig) (string, error) {
@@ -1602,6 +1649,14 @@ func marshalPolicy(cfg nestedConfig) (string, error) {
 	}
 	if g.MaxPending != nil {
 		out["maxPending"] = *g.MaxPending
+	}
+	if g.Slack != nil {
+		slack, err := resolveSlackGate(g.Slack.BotToken, g.Slack.SigningSecret,
+			g.Slack.Channel, g.Slack.ApproverUserIDs, g.Slack.APIBaseURL, "policy.slack")
+		if err != nil {
+			return "", err
+		}
+		out["slack"] = slack
 	}
 	b, _ := json.Marshal(out) // plain strings/numbers: cannot fail
 	return string(b), nil
@@ -1636,6 +1691,14 @@ func marshalStatementGate(cfg nestedConfig) (string, error) {
 	}
 	if g.StoreDir != "" {
 		out["storeDir"] = g.StoreDir
+	}
+	if g.Slack != nil {
+		slack, err := resolveSlackGate(g.Slack.BotToken, g.Slack.SigningSecret,
+			g.Slack.Channel, g.Slack.ApproverUserIDs, g.Slack.APIBaseURL, "agent.statementGate.slack")
+		if err != nil {
+			return "", err
+		}
+		out["slack"] = slack
 	}
 	b, _ := json.Marshal(out) // plain strings/numbers: cannot fail
 	return string(b), nil

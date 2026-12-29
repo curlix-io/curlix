@@ -122,6 +122,38 @@ curl -X POST -H "Authorization: Bearer $CURLIX_APPROVER_TOKEN" \
   http://127.0.0.1:18091/_curlix/statements/<approval_id>/reject
 ```
 
+### Slack approval (optional)
+
+Held statements can be decided from Slack instead of (or as well as)
+the approver API. Add `policy.slack` — secrets as `{env:}`/`{file:}`
+refs only, never inline:
+
+```yaml
+policy:
+  hold_at: 50
+  block_at: 90
+  approver_listen: 127.0.0.1:18091
+  slack:
+    bot_token: {env: CURLIX_SLACK_BOT_TOKEN}
+    signing_secret: {env: CURLIX_SLACK_SIGNING_SECRET}
+    channel: C0123                 # channel id approval requests post to
+    approver_user_ids: [U0123]     # only these Slack users may decide
+```
+
+Setup: create a Slack app with a bot token (`chat:write`), invite the
+bot to the channel, and point the app's interactivity request URL at
+`https://<your-host>/_curlix/slack/callback` (TLS terminated in front
+of `approver_listen`; expose only that callback path, keep
+`/_curlix/statements` on a trusted interface). Each held statement
+posts Approve/Reject buttons with protocol, risk, rules, statement
+hash, and expiry — never the statement itself, which can contain
+private literals. Callbacks are verified in order: Slack `v0` HMAC
+signature with a fresh timestamp, payload shape, approver allowlist,
+then the decision; a second click conflicts and changes nothing. If
+the Slack post fails, the hold fails closed immediately. With Slack
+configured, `approver_token` is optional; keep it if approvers also
+need to see the exact statement on the local approver API.
+
 ## 2. Other databases
 
 Same shape: set `protocol`, `listen`, and `upstream` in the listener,
