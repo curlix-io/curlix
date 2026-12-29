@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/curlix-io/curlix/internal/fleet"
 	"github.com/curlix-io/curlix/internal/ner"
 )
 
@@ -251,6 +252,13 @@ func (l *Local) allowed(value string) bool {
 
 var embeddedNER = &ner.Embedded{}
 
+// entityEnabled unions the local entity set with the fleet overlay
+// (central config can only add mask entities, never remove local
+// ones). No overlay applied = local set only.
+func entityEnabled(st *localState, entity string) bool {
+	return st.entities[entity] || fleet.HasMaskEntity(entity)
+}
+
 func (l *Local) detect(text string) []detectedSpan {
 	spans, _ := l.detectErr(text)
 	return spans
@@ -263,7 +271,7 @@ func (l *Local) detectErr(text string) ([]detectedSpan, error) {
 	}
 	var spans []detectedSpan
 	for _, d := range localDetectors {
-		if !st.entities[d.entity] {
+		if !entityEnabled(st, d.entity) {
 			continue
 		}
 		for _, loc := range d.re.FindAllStringIndex(text, -1) {
@@ -278,7 +286,7 @@ func (l *Local) detectErr(text string) ([]detectedSpan, error) {
 		}
 	}
 	for _, cr := range st.custom {
-		if len(st.entities) > 0 && !st.entities[cr.entity] && len(cr.patterns) == 0 {
+		if len(st.entities) > 0 && !entityEnabled(st, cr.entity) && len(cr.patterns) == 0 {
 			continue
 		}
 		for _, re := range cr.patterns {
@@ -307,7 +315,7 @@ func (l *Local) detectErr(text string) ([]detectedSpan, error) {
 	}
 	// Bundled entity detection (PERSON/LOCATION/ORGANIZATION) runs
 	// in-process when those entities are enabled; labels only.
-	if !l.nerOff && (st.entities[ner.Person] || st.entities[ner.Location] || st.entities[ner.Organization]) {
+	if !l.nerOff && (entityEnabled(st, ner.Person) || entityEnabled(st, ner.Location) || entityEnabled(st, ner.Organization)) {
 		detector := l.nerDetector
 		if detector == nil {
 			detector = embeddedNER
@@ -317,7 +325,7 @@ func (l *Local) detectErr(text string) ([]detectedSpan, error) {
 			return nil, ErrMaskerUnavailable
 		}
 		for _, ns := range nerSpans {
-			if !st.entities[ns.Entity] || ns.Start < 0 || ns.End > len(text) || ns.Start >= ns.End {
+			if !entityEnabled(st, ns.Entity) || ns.Start < 0 || ns.End > len(text) || ns.Start >= ns.End {
 				continue
 			}
 			if l.allowed(text[ns.Start:ns.End]) {

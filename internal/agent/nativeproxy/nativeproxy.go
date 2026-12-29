@@ -415,7 +415,17 @@ func buildStatementGate(ctx context.Context, cfg config.NativeProxy, logger *slo
 		return nil, err
 	}
 	if parsed == nil {
+		fleetSettings, fleetErr := config.FleetSettings()
+		if fleetErr != nil {
+			return nil, fleetErr
+		}
 		switch {
+		case fleetSettings != nil:
+			// Fleet central config tightens thresholds/deny words
+			// live through the gate overlay; the gate must exist
+			// even with no local policy. A central hold with no
+			// local approver fails closed in CheckRequest.
+			parsed = &statementgate.Config{AllowForceOnly: true, ForceOnlyNoApprover: true}
 		case plugins.HasSafetyRule():
 			parsed = &statementgate.Config{AllowForceOnly: true, ForceOnlyNoApprover: true}
 		case recordingCfg != nil:

@@ -191,6 +191,8 @@ masking:
   enabled: true
   mode: best-effort # CURLIX_AGENT_MASK_MODE
   entities: "" # CURLIX_AGENT_MASK_ENTITIES — empty = all supported entity types
+  # Fleet (optional): set via control_plane: in curlix.yaml (docs/fleet.md);
+  # carried internally as CURLIX_AGENT_FLEET. No Helm value: absent = standalone.
   analyzer:
     image: mcr.microsoft.com/presidio-analyzer:2.2.362
     resources:

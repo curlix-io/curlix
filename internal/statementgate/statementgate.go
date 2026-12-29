@@ -37,6 +37,7 @@ import (
 	"time"
 
 	"github.com/curlix-io/curlix/internal/analyzer"
+	"github.com/curlix-io/curlix/internal/fleet"
 	"github.com/curlix-io/curlix/internal/persiststore"
 	"github.com/curlix-io/curlix/internal/recording"
 	"github.com/curlix-io/curlix/internal/wasmplugin"
@@ -367,13 +368,34 @@ func (g *Gate) CheckRequest(ctx context.Context, req Request) error {
 		return nil
 	}
 	protocol, hash, risk := req.Protocol, req.Hash, req.Risk
-	if g.cfg.RecordOnly {
+	// Fleet overlay: central config applied live, tighten-only
+	// against this gate's local thresholds. Deny words block on
+	// statement text (PluginText, else Summary; value-free summaries
+	// simply never match). No overlay = local config only.
+	holdAt, blockAt := g.cfg.HoldAt, g.cfg.BlockAt
+	eff, _, fleetApplied := fleet.Current()
+	if fleetApplied {
+		holdAt = fleet.TightenThreshold(holdAt, eff.HoldAt)
+		blockAt = fleet.TightenThreshold(blockAt, eff.BlockAt)
+		text := req.PluginText
+		if text == "" {
+			text = req.Summary
+		}
+		lower := strings.ToLower(text)
+		for _, w := range eff.DenyWords {
+			if strings.Contains(lower, w) {
+				g.log(protocol, hash, risk, "block", "", "")
+				return fmt.Errorf("%w: blocked by fleet deny word", ErrBlocked)
+			}
+		}
+	}
+	if g.cfg.RecordOnly && !fleetApplied {
 		if err := g.log(protocol, hash, risk, "allow", "", ""); err != nil {
 			return fmt.Errorf("%w: recording unavailable: %v", ErrBlocked, err)
 		}
 		return nil
 	}
-	action := (analyzer.Thresholds{HoldAt: g.cfg.HoldAt, BlockAt: g.cfg.BlockAt}).Decide(risk.Score)
+	action := (analyzer.Thresholds{HoldAt: holdAt, BlockAt: blockAt}).Decide(risk.Score)
 	if req.Force == analyzer.ActionBlock {
 		action = analyzer.ActionBlock
 	} else if req.Force == analyzer.ActionHold && action == analyzer.ActionAllow {

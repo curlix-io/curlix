@@ -58,6 +58,8 @@ services:
       # inference); add NER-backed types (PERSON, LOCATION, ORGANIZATION, NRP) only if you need
       # them — they're expensive and prone to false positives on ordinary business data.
       - CURLIX_AGENT_MASK_ENTITIES=${CURLIX_AGENT_MASK_ENTITIES:-}
+      # Fleet (optional): control_plane: in curlix.yaml (docs/fleet.md),
+      # carried internally as CURLIX_AGENT_FLEET; absent = standalone.
       # Known-safe false positives; regex flags are only sent when match mode is "regex".
       - CURLIX_AGENT_MASK_ALLOW_LIST=${CURLIX_AGENT_MASK_ALLOW_LIST:-}
       - CURLIX_AGENT_MASK_ALLOW_LIST_MATCH=${CURLIX_AGENT_MASK_ALLOW_LIST_MATCH:-exact}

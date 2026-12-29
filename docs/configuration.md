@@ -155,3 +155,11 @@ Statement-gated SQL listeners for ClickHouse, Oracle, and Spanner
 rendered into the chart Secret) are documented in
 [sql-listeners.md](sql-listeners.md); native database protocols in
 [native-protocols.md](native-protocols.md).
+
+## Fleet (`control_plane:`)
+
+Optional outbound fleet enrollment/heartbeat/config pull for the
+Sidecar; absent means fully standalone. See [fleet.md](fleet.md).
+The resolved block is carried internally as `CURLIX_AGENT_FLEET`
+(JSON, treated as secret and redacted in `config print`); operators
+configure the YAML `control_plane:` block, not the env value.

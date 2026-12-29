@@ -57,3 +57,17 @@ or data store. A threat model without a negative test is a hypothesis.
 | Negative test proving each mitigation | `internal/statementgate/slack_test.go`: bad signature, stale/bad timestamp, non-allowlisted and empty user, unknown action/approval, oversized body, second click, post failure (API refuse/HTTP error/unreadable/transport/encode), message-leak assertion (statement, literal, secrets absent), config validation (short secrets, empty approvers, http/credentialed API base) |
 | Residual risk + owner | Approver judges from risk/hash without seeing the statement in Slack (exact text stays on the local approver API); Slack workspace/channel compromise can expose approval metadata and let an allowlisted account decide — owner: operator (channel membership, allowlist hygiene). No real Slack workspace proof yet; mock-API proof only |
 | Rollback / kill switch | Remove `policy.slack`; holds revert to approver-token-only (or fail closed if no token configured) |
+
+## Fleet enrollment / heartbeat / central config pull (Sidecar, opt-in)
+
+| Field | Answer |
+|---|---|
+| Feature / change | `control_plane:` block: outbound enroll + heartbeat + config pull (`internal/fleet`, `docs/fleet.md`) |
+| Assets (data, credentials, control) | Enrollment token, in-memory fleet token, local policy floor (mask entities, hold/block thresholds, deny words) |
+| Trust boundaries crossed | Sidecar dials out to an operator-configured control plane over TLS; pulled config crosses into the data plane |
+| Attacker capabilities assumed | Compromised or impersonated control plane, network attacker, stolen enrollment token |
+| Abuse cases | Loosening masking/policy via pulled config, token leakage via logs/audit, SSRF to private/metadata hosts, DoS via heartbeat loop, payload exfiltration in heartbeat |
+| Mitigations in code | https required except loopback http, URL credentials/fragment rejected (`internal/config/fleet_config.go`); enrollment token only via {env:}/{file:} ref; fleet token memory-only, never logged; tighten-only merge (union/min) bounds pulled config (`internal/fleet.MergeTightenOnly`); invalid pulled config keeps last good; response size capped, client timeout set; payloads carry name/protocol/version/config_version only; link loss keeps last good and never stops listeners |
+| Negative test proving each mitigation | `internal/fleet/fleet_test.go` (merge never loosens, invalid config rejected, payload has no secrets beyond enroll token, link loss keeps last good), `internal/config/fleet_config_test.go` (inline token, non-https non-loopback, bad heartbeat rejected) |
+| Residual risk + owner | Pulled config is not signed: TLS + bearer token authenticate the channel; a compromised control plane can tighten/deny (availability impact) but not loosen. Owner: operator choosing the control-plane URL. |
+| Rollback / kill switch | Remove the `control_plane:` block and restart: fully standalone, local floor only. |
