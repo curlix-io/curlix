@@ -247,7 +247,7 @@ func runAgentMode(args []string, sidecar bool) int {
 			"CURLIX_AGENT_DB_TYPE": "cli --db-type", "CURLIX_AGENT_MODE": "cli --mode",
 			"CURLIX_AGENT_MASK_MODE": "cli --mask-mode", "CURLIX_AGENT_LOG_LEVEL": "cli --log-level",
 		}); err != nil {
-		fmt.Fprintf(stderr, "curlix: %v\n", err)
+		printConfigError(err)
 		return 2
 	}
 	if sidecar {

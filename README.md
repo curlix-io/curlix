@@ -137,22 +137,21 @@ stated openly.
 
 ## Quick start
 
-### 1. Run the seeded demo
+### 1. Run the one-command demo
 
-From a clone of this repo — seeded database, Curlix Gateway, Curlix
-Agent, and a sample app that asserts masking. Docker or Podman:
+No config, no database, no key. With the `curlix` binary
+([install paths](docs/install.md)):
 
 ```bash
-docker compose -f examples/demo-app/docker-compose.yml up -d
-# Podman instead: podman compose -f examples/demo-app/docker-compose.yml up -d
-docker compose -f examples/demo-app/docker-compose.yml logs sample-app
-psql "postgres://demo:demo@127.0.0.1:25433/appdb"
+curlix demo
 ```
 
-<p align="center">
-  <img src="docs/08-docker-compose.svg" alt="Same query without and with Curlix: direct database access returns raw names and emails; compose starts Curlix and psql through its listener returns masked values" width="100%" />
-</p>
+Real in-process masking and risk scoring on dummy data: a read comes
+back masked, an unbounded `DELETE` is held for a human, and the audit
+record carries no raw values. Nothing leaves your machine.
 
+Want the full seeded stack instead (Postgres + Gateway + Agent +
+sample app, Docker or Podman)? See [docs/demo.md](docs/demo.md).
 The sample-app log ends with `sample-app: PASS` when the masked
 result is verified. Local evaluation only: demo credentials and a
 stub control plane, ports bound to `127.0.0.1`. The demo pulls
@@ -168,18 +167,21 @@ binary can [build from source](#advanced-build-from-source-and-customize)
 instead. The install script and public container image are live
 with v0.3.1 — see [docs/install.md](docs/install.md).
 
-Save the listener config in [Connect your database](#connect-your-database)
-as `curlix.yaml`, then validate, run, and point your client at the
-listener port instead of the database. The commands below use
-`./bin/curlix` (a source build); with an installed binary, use
-`curlix` instead:
+Write the simple config, validate, run, and point your client at the
+listener port instead of the database:
 
 ```bash
-export CURLIX_APPROVER_TOKEN=<your-approver-token>
-./bin/curlix sidecar --config curlix.yaml --validate
-./bin/curlix sidecar --config curlix.yaml
+curlix init --upstream db.internal:5432
+export CURLIX_APPROVER_TOKEN="$(openssl rand -hex 32)"
+curlix sidecar --config curlix.yaml --validate
+curlix sidecar --config curlix.yaml
 psql "postgres://app_user:YOUR_PASSWORD@127.0.0.1:15432/appdb"
 ```
+
+`curlix init` also takes `--protocol mysql|mongodb|mssql`. The full
+config shape is in [Connect your database](#connect-your-database).
+Errors name the fix: a missing file, a typo'd field, or an unset
+approver token each print what to do next.
 
 That is the default Sidecar path: no Gateway, Agent, or control plane.
 Run the complete local Agent+Gateway stack — gateway, agent, database,

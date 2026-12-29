@@ -35,6 +35,8 @@ native database, Kubernetes, HTTP API, SSH, and MCP access. Curlix Cloud is
 the separate managed service; it is not required for Sidecar.
 
 Usage:
+  curlix demo                          one-command demo, no config
+  curlix init [--upstream host:port]   write a simple curlix.yaml
   curlix sidecar --config curlix.yaml [--validate]
   curlix agent --config curlix.yaml [--validate]
   curlix gateway --config curlix.yaml [--validate]
@@ -87,6 +89,10 @@ func run(args []string) int {
 			fmt.Fprintf(stdout, "curlix %s\n", version)
 		}
 		return 0
+	case "demo":
+		return runDemo(args[1:])
+	case "init":
+		return runInit(args[1:])
 	case "config":
 		return runConfigCommand(args[1:], globalConfig)
 	case "recording":
@@ -96,8 +102,12 @@ func run(args []string) int {
 	}
 	role, ok := config.NormalizeRole(args[0])
 	if !ok {
-		fmt.Fprintf(stderr, "curlix: unknown role %q\n\n", args[0])
-		fmt.Fprint(stderr, usage)
+		fmt.Fprintf(stderr, "curlix: unknown command %q\n", args[0])
+		if suggestion := suggestCommand(args[0]); suggestion != "" {
+			fmt.Fprintf(stderr, "fix: did you mean `curlix %s`?\n", suggestion)
+		} else {
+			fmt.Fprintln(stderr, "fix: start with `curlix demo`, then `curlix init`; `curlix --help` lists every command")
+		}
 		return 1
 	}
 	rest := args[1:]
@@ -175,7 +185,7 @@ func runConfigCommand(args []string, globalConfig string) int {
 	_ = *redacted // secrets are never printed, with or without the flag
 	role, err := loadForInspection(*configPath, *roleFlag)
 	if err != nil {
-		fmt.Fprintf(stderr, "curlix config %s: %v\n", args[0], err)
+		printConfigError(err)
 		return 2
 	}
 	fmt.Fprintf(stdout, "# curlix resolved configuration (role: %s, secrets redacted)\n", role)
