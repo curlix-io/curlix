@@ -14,7 +14,7 @@ Architecture: [sidecar.md](sidecar.md). Pick one path.
 | Container (agent) | `docker run … ghcr.io/curlix-io/curlix:0.3.2 agent` | Public image; enrollment files pin the exact version |
 | Kubernetes (Helm) | `helm install curlix-agent ./deploy/helm/curlix-agent` | Enrollment key required |
 | Binary (install script) | `curl -fsSL https://raw.githubusercontent.com/curlix-io/curlix/v0.3.2/scripts/install.sh \| sh` | Live with v0.3.2; checksum-verified |
-| Homebrew | — | Cask not published yet; use the install script |
+| Homebrew | `brew tap curlix-io/tap && brew install curlix` | Live with v0.3.2; macOS + Linux, arm64 + amd64 |
 | Build from source (advanced) | `go build -o bin/curlix ./cmd/curlix` | Advanced / customization; always works |
 
 ## Demo compose — gateway and agent from a clone
@@ -87,10 +87,18 @@ the archive for your OS/architecture, verifies its SHA-256 against
 the release `checksums.txt`, and installs to `~/.local/bin` (override
 with `CURLIX_INSTALL_DIR`; pin a version with `CURLIX_VERSION`).
 
-## Homebrew
+## Homebrew — macOS and Linux
 
-Not published yet. Use the install script or container image above;
-the cask will be announced here once it lands.
+```bash
+brew tap curlix-io/tap
+brew install curlix
+curlix demo
+```
+
+The tap is [curlix-io/homebrew-tap](https://github.com/curlix-io/homebrew-tap);
+the formula downloads the checksum-verified release tarball for your
+platform. On Homebrew versions that require tap trust, run
+`brew trust curlix-io/tap` once after tapping.
 
 ## Advanced: build from source
 
