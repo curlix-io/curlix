@@ -164,8 +164,10 @@ All install paths, with honest status per path:
 Get the `curlix` binary from an [install path](docs/install.md).
 Advanced users who want to pin, audit, patch, or cross-compile the
 binary can [build from source](#advanced-build-from-source-and-customize)
-instead. The install script and public container image are live
-with v0.3.2 — see [docs/install.md](docs/install.md).
+instead. The install script, Homebrew tap
+(`brew tap curlix-io/tap && brew install curlix`), and public
+container image are live with v0.3.2 — see
+[docs/install.md](docs/install.md).
 
 Write the simple config, validate, run, and point your client at the
 listener port instead of the database:
@@ -334,7 +336,8 @@ Most users should use an [install path](docs/install.md). Build from
 source when you want to pin an exact commit, audit the code before
 running it, carry a local patch, cross-compile for another platform,
 or ship Curlix inside your own image or mirror. The install script
-and public container image are live with v0.3.2 for everyone else.
+Homebrew tap, and public container image are live with v0.3.2
+for everyone else.
 
 You need Git and the Go version named in `go.mod` (Go 1.26 today).
 Use `./bin/curlix` so you run the binary you just built, even if

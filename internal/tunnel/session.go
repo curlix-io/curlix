@@ -136,7 +136,15 @@ func (s *Session) Accept() (*Stream, error) {
 	case st := <-s.accept:
 		return st, nil
 	case <-s.closed:
-		return nil, s.errOrClosed()
+		// A stream queued by the read loop before it saw the peer close is
+		// already in s.accept when s.closed fires; drain it instead of
+		// letting select pick the closed case over the queued stream.
+		select {
+		case st := <-s.accept:
+			return st, nil
+		default:
+			return nil, s.errOrClosed()
+		}
 	}
 }
 
@@ -151,7 +159,17 @@ func (s *Session) NextControl() (Control, error) {
 	case c := <-s.controlCh:
 		return c, nil
 	case <-s.closed:
-		return Control{}, s.errOrClosed()
+		// The peer's final control message (e.g. a registration-reject ack
+		// sent right before it closes) is queued by the read loop before
+		// it sees EOF and closes the session, so it is already in
+		// s.controlCh when s.closed fires. Drain it instead of letting
+		// select pick the closed case over the queued message.
+		select {
+		case c := <-s.controlCh:
+			return c, nil
+		default:
+			return Control{}, s.errOrClosed()
+		}
 	}
 }
 

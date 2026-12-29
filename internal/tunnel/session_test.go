@@ -214,3 +214,57 @@ func TestReadDeadline(t *testing.T) {
 		t.Fatal("expected deadline error")
 	}
 }
+
+// TestNextControlReturnsQueuedAckAfterPeerClose is the regression test for
+// the CI flake in gateway's TestListenAgents_RejectsPlainTCPAndStopsOnCancel:
+// the gateway sends a registration-reject ack and immediately closes, so the
+// client's read loop queues the ack and then closes the session on EOF. With
+// both channels ready, NextControl's select could pick the closed case and
+// report EOF instead of the ack. The queued ack must win.
+func TestNextControlReturnsQueuedAckAfterPeerClose(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		client, server := pair(t)
+		if err := server.SendControl(Control{Kind: KindRegisterAck, OK: false, Error: "unauthorized"}); err != nil {
+			t.Fatal(err)
+		}
+		server.Close()
+		select {
+		case <-client.Closed():
+		case <-time.After(2 * time.Second):
+			t.Fatal("client session did not close after peer close")
+		}
+		ack, err := client.NextControl()
+		if err != nil {
+			t.Fatalf("iteration %d: queued ack lost to session close: %v", i, err)
+		}
+		if ack.Kind != KindRegisterAck || ack.OK {
+			t.Fatalf("iteration %d: unexpected ack %+v", i, ack)
+		}
+		client.Close()
+	}
+}
+
+// TestAcceptReturnsQueuedStreamAfterPeerClose covers the same queued-then-
+// closed race on the stream-accept path.
+func TestAcceptReturnsQueuedStreamAfterPeerClose(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		client, server := pair(t)
+		if _, err := client.Open([]byte("meta-queued")); err != nil {
+			t.Fatal(err)
+		}
+		client.Close()
+		select {
+		case <-server.Closed():
+		case <-time.After(2 * time.Second):
+			t.Fatal("server session did not close after peer close")
+		}
+		st, err := server.Accept()
+		if err != nil {
+			t.Fatalf("iteration %d: queued stream lost to session close: %v", i, err)
+		}
+		if got := string(st.Meta()); got != "meta-queued" {
+			t.Fatalf("iteration %d: meta = %q", i, got)
+		}
+		server.Close()
+	}
+}
