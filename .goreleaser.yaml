@@ -25,17 +25,6 @@ archives:
 checksum:
   name_template: "checksums.txt"
 
-homebrew_casks:
-  - name: curlix
-    ids: [curlix]
-    repository:
-      owner: curlix-io
-      name: homebrew-tap
-      branch: main
-      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
-    homepage: "https://github.com/curlix-io/curlix"
-    description: "Curlix: Agent (customer network) and Gateway (cloud) for governed native database, Kubernetes, and MCP access — one binary, role picked by the first argument (agent | gateway)."
-    binaries: [curlix]
 
 snapshot:
   version_template: "{{ incpatch .Version }}-next"

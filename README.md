@@ -156,8 +156,7 @@ psql "postgres://demo:demo@127.0.0.1:25433/appdb"
 The sample-app log ends with `sample-app: PASS` when the masked
 result is verified. Local evaluation only: demo credentials and a
 stub control plane, ports bound to `127.0.0.1`. The demo pulls
-`ghcr.io/curlix-io/curlix`; until that image is published publicly
-you need pull access or a locally built image tagged the same way.
+`ghcr.io/curlix-io/curlix:0.3.0` from GHCR — public, no login needed.
 All install paths, with honest status per path:
 [docs/install.md](docs/install.md).
 
@@ -166,9 +165,8 @@ All install paths, with honest status per path:
 Get the `curlix` binary from an [install path](docs/install.md).
 Advanced users who want to pin, audit, patch, or cross-compile the
 binary can [build from source](#advanced-build-from-source-and-customize)
-instead; until the first public release, that is also the working
-binary path, because the install script, Homebrew tap, and public
-container image are prepared but not live yet.
+instead. The install script and public container image are live
+with v0.3.0 — see [docs/install.md](docs/install.md).
 
 Save the listener config in [Connect your database](#connect-your-database)
 as `curlix.yaml`, then validate, run, and point your client at the
@@ -274,8 +272,8 @@ Full map: [docs/adoption.md](docs/adoption.md).
 Sidecar in a container: mount `curlix.yaml` and run the `sidecar`
 argument next to the resource. For the Agent+Gateway fallback, Curlix
 generates ready-to-run files at enrollment with your exact endpoint and
-pinned image version — prefer those; the public image is prepared
-but not live yet. The shape:
+pinned image version — prefer those. The public image is
+`ghcr.io/curlix-io/curlix:0.3.0`. The shape:
 
 ```bash
 docker run -d --name curlix-agent \
@@ -331,10 +329,8 @@ If Curlix generated a chart at enrollment, use that instead of hand-writing one.
 Most users should use an [install path](docs/install.md). Build from
 source when you want to pin an exact commit, audit the code before
 running it, carry a local patch, cross-compile for another platform,
-or ship Curlix inside your own image or mirror. Until the first
-public release, this is also the working binary path: the install
-script, Homebrew tap, and public container image are prepared but
-not live yet.
+or ship Curlix inside your own image or mirror. The install script
+and public container image are live with v0.3.0 for everyone else.
 
 You need Git and the Go version named in `go.mod` (Go 1.26 today).
 Use `./bin/curlix` so you run the binary you just built, even if

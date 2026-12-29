@@ -1,10 +1,5 @@
 # Tag-driven release: cross-compiled binaries via GoReleaser, plus the versioned
 # fleet artifacts (proto, Python stubs, Helm chart, CloudFormation) attached to
-# the same release by the artifacts job below. Assumes this directory is the
-# repository root (after extraction). GoReleaser's brews: block (.goreleaser.yaml) also regenerates
-# Formula/curlix.rb and pushes it straight to this repo's main branch using the same
-# GITHUB_TOKEN below — contents:write on this repo is enough since the tap lives here, not a
-# separate homebrew-tap repo.
 name: release
 
 on:

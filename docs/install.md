@@ -10,11 +10,11 @@ Architecture: [sidecar.md](sidecar.md). Pick one path.
 | Path | Command | Status |
 |---|---|---|
 | Sidecar (default) | `curlix sidecar --config curlix.yaml` | Build from source or container image; see [connect-database.md](connect-database.md) |
-| Demo compose (gateway + agent + seeded DB) | `docker compose -f examples/demo-app/docker-compose.yml up -d` (or `podman compose …`) | Local evaluation; image pull access needed until published |
-| Container (agent) | `docker run … ghcr.io/curlix-io/curlix agent` | Prepared; public image not live yet, enrollment files pin the exact version |
+| Demo compose (gateway + agent + seeded DB) | `docker compose -f examples/demo-app/docker-compose.yml up -d` (or `podman compose …`) | Local evaluation only; public image, no login |
+| Container (agent) | `docker run … ghcr.io/curlix-io/curlix:0.3.0 agent` | Public image; enrollment files pin the exact version |
 | Kubernetes (Helm) | `helm install curlix-agent ./deploy/helm/curlix-agent` | Enrollment key required |
-| Binary (install script) | Prepared in `scripts/install.sh` | Not live until the first public release |
-| Homebrew | `brew tap curlix-io/tap && brew install --cask curlix` | Prepared; live with first release |
+| Binary (install script) | `curl -fsSL https://raw.githubusercontent.com/curlix-io/curlix/v0.3.0/scripts/install.sh \| sh` | Live with v0.3.0; checksum-verified |
+| Homebrew | — | Cask not published yet; use the install script |
 | Build from source (advanced) | `go build -o bin/curlix ./cmd/curlix` | Advanced / customization; always works |
 
 ## Demo compose — gateway and agent from a clone
@@ -36,7 +36,7 @@ verified. Tear down with
 
 This stack is for local evaluation: demo credentials, a shared local
 token, a plaintext gateway–agent link, and a stub control plane that
-only resolves the demo target. Published ports bind `127.0.0.1` only. It pulls `ghcr.io/curlix-io/curlix`; until that image is published publicly, you need pull access (`docker login ghcr.io`) or a locally built image tagged the same way.
+only resolves the demo target. Published ports bind `127.0.0.1` only. It pulls `ghcr.io/curlix-io/curlix:0.3.0` from GHCR — public, no login needed.
 Configured masking applies on supported governed paths; it is not a
 blanket guarantee for every query or result shape. For a real
 deployment, enroll an agent (below) or run your own control plane,
@@ -74,33 +74,29 @@ Keep the key in a Secret and `replicaCount: 1` — one key is one agent
 identity. No Service or Ingress is needed for the dial-out path.
 Chart reference: [`deploy/helm/curlix-agent`](../deploy/helm/curlix-agent).
 
-## Binary — install script (prepared, not live)
+## Binary — install script
 
-The checksum-verified install script is prepared in
-[`scripts/install.sh`](../scripts/install.sh) and goes live with the
-first public release; there is no public download URL to run yet.
-Until then, build from source (below) — that path works today.
+Checksum-verified install from the v0.3.0 GitHub release:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/curlix-io/curlix/v0.3.0/scripts/install.sh | sh
+```
+
+The script ([`scripts/install.sh`](../scripts/install.sh)) downloads
+the archive for your OS/architecture, verifies its SHA-256 against
+the release `checksums.txt`, and installs to `~/.local/bin` (override
+with `CURLIX_INSTALL_DIR`; pin a version with `CURLIX_VERSION`).
 
 ## Homebrew
 
-Prepared, not live: the release pipeline (`.goreleaser.yaml`) is
-configured to publish the cask to the `curlix-io/homebrew-tap`
-repository on each release. With the first published release:
-
-```bash
-brew tap curlix-io/tap
-brew install --cask curlix
-```
-
-Until then, build from source. Do not
-point users at the tap before the first cask lands.
+Not published yet. Use the install script or container image above;
+the cask will be announced here once it lands.
 
 ## Advanced: build from source
 
 For advanced users and customization — pinning, auditing, patching,
-or cross-compiling. Most users should use an install path above;
-until the first public release, this is also the working binary
-path. Full customization notes:
+or cross-compiling. Most users should use an install path above.
+Full customization notes:
 [README](../README.md#advanced-build-from-source-and-customize).
 
 ```bash
