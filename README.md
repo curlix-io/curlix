@@ -20,7 +20,7 @@ plane/console for the Agent+Gateway path and fleet management; Sidecar
 does not require it. The code builds and tests locally with no Curlix key.
 Architecture: [docs/sidecar.md](docs/sidecar.md).
 
-[Quick start](#quick-start) · [Sidecar](docs/sidecar.md) · [Connect a database](#connect-your-database) ·
+[Watch](#watch) · [Quick start](#quick-start) · [Sidecar](docs/sidecar.md) · [Connect a database](#connect-your-database) ·
 [Adopt](docs/adoption.md) · [Install](docs/install.md) · [Docker](#docker) · [Kubernetes](#kubernetes) ·
 [Configuration](docs/configuration.md) · [Advanced](#advanced-build-from-source-and-customize) ·
 [Security](SECURITY.md) ·
@@ -32,7 +32,7 @@ Architecture: [docs/sidecar.md](docs/sidecar.md).
 
 ## Watch
 
-- [Curlix overview](https://youtu.be/BoC3vl1jfMs)
+- [Curlix overview](https://youtu.be/veCeywH5_v0)
 - [Request, approve, query](https://youtu.be/vcA2XyzdgTI)
 - [Connect your database through Curlix in 5 steps](https://youtu.be/mwsgbeIVsDw)
 
