@@ -24,9 +24,8 @@
 # deployment, enroll a Curlix Agent (docs/connect-database.md) or run
 # your own control plane, certificates, and secrets.
 #
-# Image note: this pulls ghcr.io/curlix-io/curlix. Until that image is
-# published publicly you need pull access (docker login ghcr.io) or a
-# locally built image tagged the same way.
+# Image note: this pulls ghcr.io/curlix-io/curlix (public, no login
+# needed), pinned by CURLIX_VERSION below.
 name: curlix-demo-app
 
 x-curlix-image: &curlix-image ghcr.io/curlix-io/curlix:${CURLIX_VERSION:-0.3.1}
