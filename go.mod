@@ -17,7 +17,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.53.3
 	github.com/aws/aws-sdk-go-v2/service/sts v1.57.3
 	github.com/go-sql-driver/mysql v1.11.0
-	github.com/jackc/pgx/v5 v5.13.0
+	github.com/jackc/pgx/v5 v5.14.1
 	github.com/snowflakedb/gosnowflake/v2 v2.4.1
 	github.com/tetratelabs/wazero v1.12.0
 	go.mongodb.org/mongo-driver v1.17.10
