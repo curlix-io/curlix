@@ -126,10 +126,10 @@ masking, Safety Rules, and the approver.
 
 | Resource | Protocol | Guide |
 |---|---|---|
-| PostgreSQL | `postgres` | [Connect a database](docs/connect-database.md) |
-| MySQL | `mysql` | [Connect a database](docs/connect-database.md) |
-| MongoDB | `mongodb` | [Connect a database](docs/connect-database.md) |
-| SQL Server | `mssql` | [Connect a database](docs/connect-database.md) |
+| PostgreSQL | `postgres` | [Connect a database](https://curlix.io/documentation/connections/databases) |
+| MySQL | `mysql` | [Connect a database](https://curlix.io/documentation/connections/databases) |
+| MongoDB | `mongodb` | [Connect a database](https://curlix.io/documentation/connections/databases) |
+| SQL Server | `mssql` | [Connect a database](https://curlix.io/documentation/connections/databases) |
 | HTTP APIs | `http` | [HTTP listener](docs/http-listener.md) |
 | MCP tools | `mcp` | [MCP listener](docs/mcp-listener.md) |
 | SSH | `ssh` | [SSH listener](docs/ssh-rdp-wasm.md) |
@@ -239,7 +239,7 @@ Terraform: [deploy/terraform/](deploy/terraform/)
 | Product docs | [curlix.io/docs](https://curlix.io/docs) |
 | Install | [docs/install.md](docs/install.md) |
 | Sidecar vs Agent + Gateway | [docs/sidecar.md](docs/sidecar.md) |
-| Connect a database | [docs/connect-database.md](docs/connect-database.md) |
+| Connect a database | [Connect a database](https://curlix.io/documentation/connections/databases) |
 | Configuration reference | [docs/configuration.md](docs/configuration.md) |
 | Fleet (optional control plane) | [docs/fleet.md](docs/fleet.md) |
 | Demo stacks | [docs/demo.md](docs/demo.md) |
