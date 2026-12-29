@@ -1,0 +1,257 @@
+// Call-home (connection-reversal) contract for a Curlix Query Agent.
+//
+// WHY THIS SHAPE: a Query Agent runs next to the database (typically inside the customer network,
+// egress-only). It must NOT expose an inbound port. So the agent DIALS OUT to the SaaS Query
+// Gateway and holds a single long-lived bidirectional stream open. The gateway leases query-execution
+// sessions and pushes ExecuteAssignments DOWN that already-open stream; the agent runs the query
+// locally (the DB connection never leaves the customer network), redacts PII locally, and streams
+// SessionEvents (progress, redacted rows, result, audit) back UP. Many concurrent sessions multiplex
+// over the one connection, keyed by session_id.
+//
+// This is the transport for the Query execution tier (see docs/design/query-agent-gateway.md).
+// It deliberately mirrors curlix.agent.v1 (connection reversal + mTLS enrollment) and reuses the
+// event-stream style of curlix.agent.v1 (terminal *_finished carries the canonical response JSON).
+//
+// Transport: mTLS is the hardened path. The agent first calls `Enroll` over a server-TLS channel with
+// a one-time enrollment token to obtain a client certificate whose SAN encodes its identity
+// (spiffe://curlix.query-agent/tenant/<tenant>/agent/<id>), then opens `Connect` with that client
+// cert. Bearer-token-over-TLS remains supported for non-mTLS deployments. The browser never
+// speaks this — the SaaS FastAPI app bridges live sessions to the UI over SSE / poll under /api/v1.
+//
+// CONTRACT: this is a versioned service boundary (the Query Gateway API). The `v1` in the package is
+// part of the wire identity. Only backward-compatible (additive) changes are allowed within `v1`;
+// field numbers are permanent (use `reserved` when removing one); breaking changes go in a new
+// `curlix.querygateway.v2` package served alongside `v1`. CI (`buf breaking`) enforces this.
+// See proto/README.md.
+//
+// Regenerate Python stubs with: scripts/gen_agent_grpc.sh
+syntax = "proto3";
+
+package curlix.studiogateway.v1;
+
+// QueryGateway lives on the SaaS side. Query Agents are CLIENTS that connect to it.
+service QueryGateway {
+  // The agent opens this stream and keeps it open. Multiplexes many concurrent execution
+  // sessions over the one connection, keyed by session_id.
+  rpc Connect(stream AgentMessage) returns (stream GatewayMessage);
+
+  // Bootstrap mTLS: exchange a one-time enrollment token + CSR for a signed client cert.
+  // Called over a server-TLS channel (no client cert yet). Single-use; the returned cert's
+  // SAN binds the agent's tenant/agent identity for all later Connect calls.
+  rpc Enroll(EnrollRequest) returns (EnrollResponse);
+
+  // Cheap unary check the agent SHOULD call before opening the full Connect stream, mirroring
+  // curlix.agent.v1.AgentGateway.PreConnect — see that RPC's comment and
+  // docs/design/curlix-masking-architecture.md §10.
+  rpc PreConnect(PreConnectRequest) returns (PreConnectResponse);
+
+  // Proactively refresh the client cert BEFORE it expires, authenticated by the current
+  // still-valid cert on the mTLS channel — mirrors curlix.agent.v1.AgentGateway.Renew.
+  // No client currently calls this (the Python reference querygateway agent has no
+  // disk-persisted identity to renew — see docs/design/curlix-masking-architecture.md §10.8),
+  // but the server implements it for parity with the agent gateway.
+  rpc Renew(RenewRequest) returns (RenewResponse);
+}
+
+// ---- Enrollment (mTLS bootstrap) ----
+
+message EnrollRequest {
+  string enrollment_token = 1; // one-time secret minted by an operator
+  string tenant_id = 2;        // must match the token's bound tenant
+  string agent_id = 3;         // must match the token's bound agent
+  string csr_pem = 4;          // PEM-encoded PKCS#10 CSR (agent keeps the private key)
+}
+
+message EnrollResponse {
+  string client_cert_pem = 1;  // signed leaf cert (identity in SAN URI)
+  string ca_bundle_pem = 2;    // CA chain the agent trusts for the gateway
+  int64 not_after_unix = 3;    // cert expiry (agent re-enrolls before this)
+}
+
+// ---- Proactive renewal (mTLS-authenticated, no enrollment token) ----
+
+message RenewRequest {
+  string csr_pem = 1; // fresh CSR for a new keypair; identity comes from the mTLS channel's
+                       // current cert, not from any field in this message
+}
+
+message RenewResponse {
+  string client_cert_pem = 1; // freshly signed leaf cert (same identity as the calling cert)
+  string ca_bundle_pem = 2;   // CA chain the agent trusts for the gateway
+  int64 not_after_unix = 3;   // new cert expiry
+}
+
+// ---- Pre-connect admission ----
+
+// Identity fields mirror Register; see curlix.agent.v1.PreConnectRequest's comment.
+message PreConnectRequest {
+  string tenant_id = 1;
+  string agent_id = 2;
+}
+
+message PreConnectResponse {
+  bool ok = 1;                   // true: proceed to Connect now
+  int32 retry_after_seconds = 2; // when ok=false, how long to wait before asking again
+  string reason = 3;             // human-readable (e.g. "gateway draining", "identity revoked")
+}
+
+// ---- Shared payloads ----
+
+// A target this agent can reach. The gateway routes ExecuteAssignments to an agent whose declared
+// bindings cover the requested (db_type, aws_account_id, database_name).
+message TargetBinding {
+  string db_type = 1;        // postgres | mysql | mongodb | snowflake | ...
+  string aws_account_id = 2; // scope id (or "env"); empty = any
+  string database_name = 3;  // empty = any database on that scope
+}
+
+// Resolved caller identity. The SaaS authenticates the human (cookie/bearer) and passes the
+// already-resolved principal here; the agent does NOT re-run user auth, it trusts this internal
+// envelope (the channel itself is service-authenticated). Mirrors curlix.agent.v1.AgentIdentity.
+message ExecuteIdentity {
+  string username = 1;
+  string email = 2;
+  string organization_id = 3;
+  string aws_account_id = 4;
+  string correlation_id = 5;
+}
+
+// A Query execution request. Mirrors the SaaS QueryExecuteParams. apply_pii_redaction carries
+// the SaaS-resolved masking decision for supported execution paths. It is not a blanket guarantee
+// that raw PII never crosses this wire: request query text is sent to the agent, and result masking
+// depends on configured agent-side layers, supported protocol paths, successful parsing, and
+// detection. Unsupported or unparseable best-effort paths and detection misses may remain unmasked.
+message ExecuteRequest {
+  string db_type = 1;
+  string aws_account_id = 2;
+  string database_name = 3;
+  string query_content = 4;
+  string mongo_connection_role = 5;
+  string snowflake_connection_role = 6;
+  bool apply_pii_redaction = 7;
+  string catalog_template_name = 8;
+  bool dry_run = 9;
+  string masking_plan_json = 10; // JSON masking plan (version/strict/outputs/paths/unknown_lineage/
+                               // classified_sources) enforced in-process on the response; empty = no plan.
+                               // Only sent to agents advertising "masking_plan_v1" on Register.
+}
+
+// ---- Agent -> Gateway (client -> server) ----
+
+message Register {
+  string tenant_id = 1;               // organization id this agent serves
+  string agent_id = 2;                // stable agent instance id
+  string version = 3;                 // agent build version (upgrade/telemetry)
+  repeated TargetBinding targets = 4; // databases/scopes this agent can reach
+  int32 max_sessions = 5;             // local concurrency capacity (agent-side admission)
+  repeated string capabilities = 6;   // enforced feature flags, e.g. "masking_plan_v1"
+}
+
+message Heartbeat {
+  int64 unix_millis = 1;
+  int32 active_sessions = 2; // current local load; feeds gateway leasing + autoscaling gauges
+}
+
+// Lease accept/reject for an assigned session. The agent's own admission check — the agent-side
+// twin of the SaaS Phase-1 query_sessions_busy backpressure.
+message SessionAck {
+  string session_id = 1;
+  bool accepted = 2;
+  string reason = 3; // when accepted=false (e.g. "agent_at_capacity", "no_driver")
+}
+
+// One execution event produced by an assigned session, tagged with its session_id.
+message SessionEvent {
+  string session_id = 1;
+  ExecuteEvent event = 2;
+}
+
+message AgentMessage {
+  oneof msg {
+    Register register = 1;
+    Heartbeat heartbeat = 2;
+    SessionAck session_ack = 3;
+    SessionEvent session_event = 4;
+  }
+}
+
+// ---- Gateway -> Agent (server -> client) ----
+
+message Registered {
+  string lease_id = 1; // identifies this agent's registration lease for the connection
+}
+
+// "Run this Query session." Carries the resolved request + identity, a hard deadline, and the
+// idempotency key so a redelivered assignment is de-duplicated agent-side.
+message ExecuteAssignment {
+  string session_id = 1;
+  ExecuteRequest request = 2;
+  ExecuteIdentity identity = 3;
+  int64 deadline_unix_millis = 4;
+  string idempotency_key = 5;
+}
+
+// Cancel an in-flight session. The wire form of the SaaS durable cross-replica cancel.
+message CancelSession {
+  string session_id = 1;
+  string reason = 2;
+}
+
+message Ping {
+  int64 unix_millis = 1;
+}
+
+message GatewayMessage {
+  oneof msg {
+    Registered registered = 1;
+    ExecuteAssignment execute_assignment = 2;
+    CancelSession cancel_session = 3;
+    Ping ping = 4;
+  }
+}
+
+// ---- Execution events (agent -> gateway, streamed up under a session_id) ----
+
+// Session accepted and execution has begun.
+message SessionStarted {
+  int64 started_unix_millis = 1;
+}
+
+// Coarse progress for live UX. status is a free-form string (e.g. "connecting", "executing",
+// "redacting"), consistent with curlix.agent.v1.StepEvent.status.
+message Progress {
+  string status = 1;
+  string message = 2;
+  int64 rows_so_far = 3;
+}
+
+// A chunk of (already PII-redacted) result rows. columns_json is sent on the first batch only;
+// rows_json is a JSON-encoded array of rows. last=true marks the final batch.
+message RowBatch {
+  string columns_json = 1;
+  string rows_json = 2;
+  bool last = 3;
+}
+
+// Terminal success. Carries the full canonical execute response as JSON so the SaaS reconstructs the
+// exact same structured result the REST /execute endpoint returns. Mirrors curlix.agent.v1.RunFinished.
+message ResultFinished {
+  string response_json = 1;
+}
+
+// Terminal failure. code/query_hash mirror the SaaS structured-error envelope.
+message ExecuteError {
+  string code = 1;
+  string message = 2;
+  string query_hash = 3;
+}
+
+message ExecuteEvent {
+  oneof event {
+    SessionStarted started = 1;
+    Progress progress = 2;
+    RowBatch row_batch = 3;
+    ResultFinished finished = 4;
+    ExecuteError error = 5;
+  }
+}

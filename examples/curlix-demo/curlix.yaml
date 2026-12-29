@@ -1,0 +1,30 @@
+# Curlix Agent — product HTTP listener for the one-command demo.
+# The demo runner calls this listener; it proxies to the seeded demo
+# API with caller identity, safety rules, response masking, held writes.
+
+identity:
+  orgId: org-demo
+  agentId: agent-demo-1
+
+agent:
+  httpListeners:
+    - name: demo-api
+      listen: "0.0.0.0:8081"
+      upstream: http://api:8080
+      approverToken: {env: DEMO_APPROVER_TOKEN}
+      approvalTtl: 15m
+      callers:
+        - name: reader-agent
+          token: {env: DEMO_READER_TOKEN}
+          safetyRules:
+            readOnly: true
+        - name: writer-agent
+          token: {env: DEMO_WRITER_TOKEN}
+          safetyRules:
+            writeAction: hold
+      masking:
+        entities: [EMAIL_ADDRESS, US_SSN, PHONE_NUMBER]
+        fields: [email, ssn, phone]
+
+observability:
+  logLevel: info

@@ -1,0 +1,20 @@
+{{- if and .Values.nativeProxy.enabled (eq .Values.nativeProxy.mode "listener") }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "curlix-agent.fullname" . }}-wire-listener
+  labels:
+    {{- include "curlix-agent.labels" . | nindent 4 }}
+spec:
+  # governed-access-parity path for native DB wire access (docs/design/kubernetes-access-broker.md
+  # §11.1) — mirrors k8sapi-service.yaml: a real, reachable Service, not headless, so native
+  # clients (psql/mysql-CLI/mongo) can reach this agent directly instead of the shared,
+  # single-org-pinned gateway.curlix.io gateway.
+  type: {{ .Values.nativeProxy.listener.service.type }}
+  selector:
+    {{- include "curlix-agent.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: wire-listener
+      port: {{ include "curlix-agent.nativeListenerPort" . }}
+      targetPort: wire-listener
+{{- end }}

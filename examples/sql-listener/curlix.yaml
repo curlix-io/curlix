@@ -1,0 +1,48 @@
+# Curlix Agent — SQL listener example (clickhouse / oracle / spanner).
+# Clients reach these listeners with an agent-issued client token; the
+# agent gates each statement (writes held/blocked), forwards it with
+# agent-held upstream credentials, and masks the result.
+#
+#   DEMO_CLIENT_TOKEN=<redacted>
+#   DEMO_UPSTREAM_PASSWORD=<redacted>
+#   DEMO_APPROVER_TOKEN=<redacted>
+#     curlix agent --config examples/sql-listener/curlix.yaml
+
+identity:
+  orgId: org-example
+  agentId: agent-example-1
+
+agent:
+  sqlListeners:
+    - name: analytics
+      dialect: clickhouse
+      listen: "127.0.0.1:18123"
+      upstream: http://127.0.0.1:8123
+      clientToken: {env: DEMO_CLIENT_TOKEN}
+      upstreamUser: svc
+      upstreamPassword: {env: DEMO_UPSTREAM_PASSWORD}
+      writeAction: hold            # block (default) | hold | allow
+      masking:
+        entities: [EMAIL_ADDRESS, US_SSN]
+        fields: [ssn]
+      statementGate:
+        holdAt: 40
+        blockAt: 90
+        approverToken: {env: DEMO_APPROVER_TOKEN}
+        approverListen: "127.0.0.1:18090"
+    # - name: hr
+    #   dialect: oracle
+    #   listen: "127.0.0.1:18080"
+    #   upstream: https://db.internal:8443/ords/hr
+    #   clientToken: {env: DEMO_CLIENT_TOKEN}
+    #   upstreamUser: hr
+    #   upstreamPassword: {env: DEMO_UPSTREAM_PASSWORD}
+    # - name: orders
+    #   dialect: spanner
+    #   listen: "127.0.0.1:18081"
+    #   upstream: https://spanner.googleapis.com
+    #   clientToken: {env: DEMO_CLIENT_TOKEN}
+    #   upstreamToken: {file: /run/secrets/spanner-token}
+
+observability:
+  logLevel: info

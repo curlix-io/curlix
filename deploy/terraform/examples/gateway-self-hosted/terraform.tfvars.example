@@ -1,0 +1,6 @@
+# Copy to terraform.tfvars (git-ignored), replace every value.
+# No secrets here: Secret "gateway-secrets" is created through your secret
+# manager before apply.
+service_type           = "ClusterIP"
+service_source_ranges  = []
+allowed_ingress_cidrs  = ["REPLACE_ME_AGENT_EGRESS_CIDR/32"]

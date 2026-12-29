@@ -1,0 +1,42 @@
+{{- /* Secret for CA bundle mounted as file, avoiding env var truncation
+     Pattern: explicit cert → existing cert → extract from key
+     This follows the same cert-management approach as k8sApi.tls in secret.yaml
+*/ -}}
+{{- $secretName := include "curlix-agent.fullname" . }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace (printf "%s-ca-bundle" $secretName) }}
+{{- $caPem := "" }}
+
+{{- /* Step 1: Use explicitly provided CA */ -}}
+{{- if .Values.connection.caBundlePem }}
+{{- $caPem = .Values.connection.caBundlePem }}
+
+{{- /* Step 2: Reuse existing CA from cluster (survives helm upgrades) */ -}}
+{{- else if and $existing (index $existing.data "ca.pem") }}
+{{- $caPem = (index $existing.data "ca.pem" | b64dec) }}
+
+{{- /* Step 3: Extract from the agentKey DSN's embedded ca= param */ -}}
+{{- else if (include "curlix-agent.primaryDsn" .) }}
+{{- $caPem = include "curlix-agent.dsnCaBundlePem" (include "curlix-agent.primaryDsn" .) }}
+{{- end }}
+
+{{- if $caPem }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $secretName }}-ca-bundle
+  labels:
+    {{- include "curlix-agent.labels" . | nindent 4 }}
+type: Opaque
+stringData:
+  ca.pem: {{ $caPem | quote }}
+{{- else }}
+{{- /* No CA available; agent will bootstrap via insecure enrollment */ -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $secretName }}-ca-placeholder
+  labels:
+    {{- include "curlix-agent.labels" . | nindent 4 }}
+data:
+  note: "CA certificate not provided. Agent will fetch it during enrollment from {{ include "curlix-agent.agentGateway" . }}"
+{{- end }}

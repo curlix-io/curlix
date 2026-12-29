@@ -1,0 +1,26 @@
+# Proto governance: buf lint for the contracts in proto/ (agent + Query
+# Curlix Gateway-owned, agent_runner vendored/pinned from Curlix — proto/README.md).
+name: proto
+
+on:
+  push:
+    branches: [main]
+    paths: ["proto/**", "buf.gen.yaml", "Makefile", ".github/workflows/proto.yml"]
+  pull_request:
+    paths: ["proto/**", "buf.gen.yaml", "Makefile", ".github/workflows/proto.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  buf-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: bufbuild/buf-setup-action@v1
+        with:
+          version: "1.47.2"
+      - name: buf lint
+        run: cd proto && buf lint
+      - name: version consistency
+        run: bash scripts/check-version.sh

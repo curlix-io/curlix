@@ -1,0 +1,79 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    env:
+      MYSQL_TEST_DSN: "root:root@tcp(127.0.0.1:3306)/curlix_test?parseTime=true"
+      MONGO_TEST_URI: "mongodb://127.0.0.1:27017/?directConnection=true"
+    services:
+      mongo:
+        image: mongo:7.0
+        ports:
+          - 27017:27017
+        options: >-
+          --health-cmd="mongosh --quiet --eval 'db.adminCommand({ ping: 1 }).ok'"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+      mysql:
+        image: mysql:8.0.36
+        command: --default-authentication-plugin=mysql_native_password
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: curlix_test
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=12
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.12"
+          check-latest: true
+
+      - name: gofmt
+        run: |
+          out="$(gofmt -l .)"
+          if [ -n "$out" ]; then
+            echo "These files need gofmt:"; echo "$out"; exit 1
+          fi
+
+      - name: vet
+        run: go vet ./...
+
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+      - name: build
+        run: make build
+
+      - name: test (race + coverage)
+        run: |
+          go test -race -coverprofile=coverage.txt ./...
+          # Hand-written coverage must stay at 100%. Generated protobuf
+          # packages under internal/genpb are the only exclusion.
+          awk '
+            NR > 1 && $1 !~ /\/internal\/genpb\// {
+              total += $2
+              if ($3 > 0) covered += $2
+            }
+            END {
+              pct = (total ? 100 * covered / total : 0)
+              printf "hand-written coverage: %.2f%% (%d/%d statements, generated internal/genpb excluded)\n", pct, covered, total
+              if (covered != total) exit 1
+            }
+          ' coverage.txt

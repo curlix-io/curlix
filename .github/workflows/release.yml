@@ -1,0 +1,98 @@
+# Tag-driven release: cross-compiled binaries via GoReleaser, plus the versioned
+# fleet artifacts (proto, Python stubs, Helm chart, CloudFormation) attached to
+# the same release by the artifacts job below. Assumes this directory is the
+# repository root (after extraction). GoReleaser's brews: block (.goreleaser.yaml) also regenerates
+# Formula/curlix.rb and pushes it straight to this repo's main branch using the same
+# GITHUB_TOKEN below — contents:write on this repo is enough since the tap lives here, not a
+# separate homebrew-tap repo.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  goreleaser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.12"
+
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          version: latest
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  artifacts:
+    # Runs after GoReleaser has created the release for this tag, then attaches
+    # the fleet artifacts. Fails before packaging if the tag disagrees with the
+    # chart/appVersion/values/CloudFormation version pin.
+    needs: goreleaser
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: version consistency (tag vs artifacts)
+        run: bash scripts/check-version.sh "${GITHUB_REF_NAME}"
+      - uses: azure/setup-helm@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: package fleet artifacts
+        run: |
+          pip install "grpcio-tools==1.62.3" "protobuf>=4.25,<5"
+          bash scripts/package-release-artifacts.sh "${GITHUB_REF_NAME}"
+      - name: attach to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${GITHUB_REF_NAME}" dist/release/* --clobber
+
+  sbom:
+    needs: goreleaser
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          artifact-name: curlix-${{ github.ref_name }}.sbom.cdx.json
+          output-file: curlix.sbom.cdx.json
+      - uses: sigstore/cosign-installer@v3
+      - name: Sign release assets and SBOM
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release download "${GITHUB_REF_NAME}" --dir dist/release
+          cosign sign-blob --yes --bundle curlix.sbom.bundle.json curlix.sbom.cdx.json
+          gh release upload "${GITHUB_REF_NAME}" curlix.sbom.cdx.json curlix.sbom.bundle.json --clobber
+
+  provenance:
+    # Publish a verifiable SLSA provenance statement for the source checkout.
+    # The attestation is stored with the tag and can be verified without a
+    # long-lived signing key.
+    needs: [goreleaser, artifacts, sbom]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download release subjects
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release download "${GITHUB_REF_NAME}" --dir dist/release
+      - name: Attest release provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/release/*

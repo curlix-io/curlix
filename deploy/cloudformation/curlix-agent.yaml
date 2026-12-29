@@ -1,0 +1,1694 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Curlix Gateway deploys curlix-agent (ECS cluster, IAM roles, security group, secret, task
+  def, service) with presidio-based PII masking always on.
+
+Parameters:
+  StackNamePrefix:
+    Type: String
+    Default: CurlixAgent
+    Description: Prefix for created resources (cluster, roles, service).
+    AllowedPattern: "^[a-zA-Z][a-zA-Z0-9-]{0,62}$"
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: >-
+      VPC where the Curlix Gateway task runs. Use an existing VPC, or the VpcId output of
+      curlix-agent-network.yaml if you deployed that stack.
+  PrivateSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: >-
+      Private subnets with NAT egress to the Curlix gateway and AWS APIs. Use existing subnets, or
+      the PrivateSubnetIds output of curlix-agent-network.yaml. If these subnets don't already have
+      a working 0.0.0.0/0 route to a NAT gateway, set CreateNatGateway below instead of failing at
+      task startup (ResourceInitializationError pulling secrets).
+  CreateNatGateway:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Set true only if PrivateSubnetIds do NOT already have working NAT egress (e.g. a stale/deleted
+      NAT gateway left a dead 0.0.0.0/0 route). Provisions one NAT gateway + EIP and adds the
+      0.0.0.0/0 route to PrivateRouteTableIdA (and PrivateRouteTableIdB, if set). Leave false — the
+      default — when your subnets already have egress; this is not meant to replace
+      curlix-agent-network.yaml for a from-scratch VPC.
+  NatGatewaySubnetId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^(subnet-[0-9a-f]{8,17})?$"
+    Description: >-
+      A PUBLIC subnet (with an Internet Gateway route) to place the new NAT gateway in. Required
+      when CreateNatGateway=true. Left as String (not AWS::EC2::Subnet::Id) since it must accept
+      empty when CreateNatGateway=false.
+  PrivateRouteTableIdA:
+    Type: String
+    Default: ""
+    Description: >-
+      Route table associated with the first private subnet in PrivateSubnetIds — receives the new
+      0.0.0.0/0 → NAT route. Required when CreateNatGateway=true.
+  PrivateRouteTableIdB:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional route table for a second private subnet (second AZ) to also receive the NAT route.
+      Leave empty if both private subnets share one route table.
+  CreateVpcEndpoints:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Set true to provision interface VPC endpoints (PrivateLink) for Secrets Manager, ECR
+      (api+dkr), CloudWatch Logs, and STS instead of relying on NAT gateway internet egress for
+      those specific AWS API calls — the exact calls that fail with
+      ResourceInitializationError/context deadline exceeded when NAT is missing or misconfigured.
+      Requires SG/DNS: creates one endpoint ENI per service in PrivateSubnetIds with private DNS
+      enabled, and a security group allowing 443 inbound from AgentSecurityGroup. Note this
+      does NOT cover reaching CurlixGatewayHost/NativeProxyGatewayAddr/ghcr.io (the container image
+      pull and Curlix gateway call-home still need real internet egress via NAT) — set both
+      CreateVpcEndpoints=true and CreateNatGateway=true if you need both AWS-API and general
+      internet egress from a from-scratch private subnet. Also does NOT provision an S3 gateway
+      endpoint — ECR image layers are fetched from S3 under the hood, so if you use ECR (not
+      ghcr.io/GHCR) to host AgentImage, add an S3 gateway endpoint (free, route-table-based)
+      to PrivateSubnetIds' route table(s) yourself; the default ghcr.io AgentImage doesn't need it.
+  CurlixConnectionKey:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: >-
+      Required. Single-string curlix://org:token@host?agent_id=..&ca=.. DSN
+      minted by Curlix Administration → Agents — this
+      is the agent's whole identity: a long-lived, reusable bearer credential, not a one-time
+      enrollment token (see docs/design/kubernetes-access-broker.md §12.1).
+      CurlixGatewayHost/CurlixTenantId/CurlixAgentId below work as
+      explicit overrides (they win whenever non-empty) for a deployment that needs a different
+      value than what's embedded in the DSN. Parsed via the DsnOrgId/DsnHost/DsnEdgeId anchors
+      under Metadata below (same curlix://org:token@host?agent_id=..&ca=.. format documented in
+      curlix-io/curlix's internal/config/dsn.go).
+  CurlixGatewayHost:
+    Type: String
+    Default: ""
+    Description: >-
+      Curlix Gateway NLB hostname only (no port); derived from CurlixConnectionKey when empty.
+      Egress contract: outbound TCP :8010 to the gateway SNI mux
+      (enroll.*/gateway.*) plus 443 for AWS APIs / image pull — no inbound ports.
+      The DSN host already carries the :8010 mux port (enroll.curlix.io:8010);
+      override only if Curlix support gives you explicit host:port values.
+    AllowedPattern: "^([a-zA-Z0-9.-]+)?$"
+  CurlixGatewayAddr:
+    Type: String
+    Default: "gateway.curlix.io:8010"
+    Description: >-
+      Query dispatch endpoint (gateway.* SNI on the :8010 gateway mux).
+      Pre-filled with the production default; leave as-is unless Curlix support
+      gives you a different address.
+  CurlixTenantId:
+    Type: String
+    Default: ""
+    Description: Curlix organization id from your enrollment pack; derived from CurlixConnectionKey when empty.
+  CurlixAgentId:
+    Type: String
+    Default: ""
+    Description: >-
+      Stable agent instance id (shown in Curlix Administration → Agents); derived from
+      CurlixConnectionKey's agent_id= param when empty, falling back to "curlix-agent-1" if neither
+      is set.
+  EnableQueryDispatch:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Whether this agent runs Query dispatch (sets CURLIX_AGENT_GATEWAY_* env vars). Independent of CurlixGatewayTargetsJson — connections resolve
+      dynamically per call from the backend (see docs/design/curlix-dynamic-connection-catalog.md);
+      an empty target list does not disable Query dispatch. Set false only for a
+      genuinely agent-only install (AWS read tools, no DB access at all).
+  CurlixGatewayTargetsJson:
+    Type: String
+    Default: "[]"
+    Description: >-
+      Fallback static target list for Query databases (db_type, aws_account_id,
+      database_name, host) — only consulted by the agent when a dispatched call doesn't carry a
+      dynamically-resolved ``connection``. Leave [] in the normal case.
+  CurlixApiBaseUrl:
+    Type: String
+    Default: https://api.curlix.io
+    Description: >-
+      Curlix public API base URL — used for the PII overlay fetch
+      (backend/src/curlix/ui_endpoints/native_access.py).
+  NativeProxyGatewayAddr:
+    Type: String
+    Default: "enroll.curlix.io:8010"
+    Description: >-
+      curlix-wire's agent-registration address (host:port) — a public NLB listener
+      reachable from any customer AWS account/VPC. Pre-filled with the production default;
+      leave as-is unless Curlix support gives you a different address. Set to "" to disable native
+      psql/DBeaver/mysql-CLI wire-proxy dispatch and keep only Query dispatch.
+  NativeProxyCaBundlePem:
+    Type: String
+    Default: ""
+    Description: >-
+      CA bundle PEM for the native protocol tunnel's server (enroll.curlix.io) — required whenever that
+      gateway's TLS certificate is signed by Curlix's own private wire CA rather than a
+      publicly-trusted one (system roots alone fail with "certificate signed by unknown
+      authority"). The bearer-only tunnel connection presents no client cert, so the agent
+      credential travels over this channel — server verification here is not optional. Leave empty only if NativeProxyGatewayAddr's certificate is
+      publicly trusted.
+  EnableNativeProxyListener:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Governed-access parity (docs/design/kubernetes-access-broker.md §11.7): run the wire proxy in
+      agent-hosted "listener" mode instead of tunnel mode — native clients (psql/mysql/mongosh)
+      reach this agent directly via a dedicated internal Network Load Balancer this stack
+      creates, instead of relaying through the shared gateway.curlix.io gateway. Mutually exclusive
+      with NativeProxyGatewayAddr's tunnel mode (RunTunnel vs RunListener — the agent runs one or
+      the other, never both, per role). Requires NativeProxyListenerUpstreamAddr. This is the
+      CloudFormation/ECS counterpart to the Helm chart's nativeProxy.mode=listener — same agent
+      binary, same env contract.
+  NativeProxyListenerDbType:
+    Type: String
+    Default: postgres
+    AllowedValues: ["postgres", "mysql", "mongo"]
+    Description: >-
+      Database engine this listener serves — one db type per release (RunListener is single-target
+      by construction). Serving Postgres and MySQL agent-hosted from one agent means deploying
+      this stack twice. Only consulted when EnableNativeProxyListener=true.
+  NativeProxyListenerContainerPort:
+    Type: Number
+    Default: 15432
+    MinValue: 1
+    MaxValue: 65535
+    Description: >-
+      Port the listener binds inside the task (CURLIX_AGENT_LISTEN) and the port the internal NLB
+      forwards to. Register this same port against the NLB's DNS name in Administration ->
+      Connectivity so `curlix access mint --open`/native clients resolve here. Only consulted when
+      EnableNativeProxyListener=true.
+  NativeProxyListenerUpstreamAddr:
+    Type: String
+    Default: ""
+    Description: >-
+      The real database's host:port (CURLIX_AGENT_UPSTREAM) this listener proxies to. Required when
+      EnableNativeProxyListener=true.
+  EnableK8sApiListener:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Governed-access parity (docs/design/kubernetes-access-broker.md §11.1/§11.7): run a standalone
+      Kubernetes API listener (RunK8sAPIListener) so `kubectl`/`curlix k8s proxy` reach this
+      agent directly via a dedicated internal Network Load Balancer this stack creates, instead
+      of relaying through the shared gateway.curlix.io gateway. Independent of
+      EnableNativeProxyListener/NativeProxyGatewayAddr — this is Kubernetes-specific, not part of the
+      native DB wire proxy. This is the CloudFormation/ECS counterpart to the Helm chart's
+      k8sApi.enabled.
+  K8sApiListenerContainerPort:
+    Type: Number
+    Default: 8443
+    MinValue: 1
+    MaxValue: 65535
+    Description: >-
+      Port the K8s API listener binds inside the task (CURLIX_AGENT_K8S_API_LISTEN_ADDR) and the port
+      the internal NLB forwards to. Register this same port against the NLB's DNS name in
+      Administration -> Connectivity (driver "kubernetes") so `curlix k8s proxy` resolves here. Only
+      consulted when EnableK8sApiListener=true.
+  K8sApiListenerUpstreamAddr:
+    Type: String
+    Default: ""
+    Description: >-
+      The target cluster API server's host:port (CURLIX_AGENT_K8S_API_UPSTREAM_ADDR). Required when
+      EnableK8sApiListener=true — unlike the Helm chart's in-cluster deployment shape (which
+      defaults to kubernetes.default.svc:443, the cluster it runs inside), an ECS task run outside
+      any cluster has no such default; you must point it at the specific cluster's API server
+      address it's meant to reach.
+  EnableCredentialInjection:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      When true (default) and NativeProxyGatewayAddr is set, curlix-agent terminates the native
+      client's login itself and exchanges the client-presented session token for a freshly-minted
+      upstream credential via the control plane (POST .../native-access/proxy-exchange), instead of
+      forwarding the client's login verbatim to the real database. Native wire-proxy access
+      (psql/pgAdmin/DBeaver) needs this: verbatim passthrough forwards the opaque session token as
+      a literal Postgres password (the real database rejects it), and once
+      CURLIX_AGENT_UPSTREAM_TLS=require makes the upstream offer SCRAM-SHA-256-PLUS, libpq's
+      channel-binding downgrade protection refuses the client hop of this split-TLS proxy —
+      neither failure is fixable without injection. Set false only if you've wired your own
+      credential exchange externally. The exchange call authenticates as this agent's own
+      identity (CurlixConnectionKey's bearer credential, sent as CURLIX_AGENT_CREDENTIAL_EXCHANGE_TOKEN)
+      — there is no separate shared control-plane secret to configure.
+  EnableSessionReplay:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      When true (default), curlix-agent streams a masked replay transcript (already-redacted
+      input/output wire bytes, never raw values) of each native-access session up to the control
+      plane (CURLIX_AGENT_SESSION_REPLAY_ENABLED) for the "Replay" view in a session's detail page.
+      This streams every session's wire traffic to Curlix's SaaS; set false to opt a customer out.
+      Also requires the control plane's own CURLIX_GATEWAY_SESSION_REPLAY_ENABLED master switch
+      (also on by default) -- both must be on, plus the org's session_replay entitlement
+      (allow-by-default, opt-out only), for replay to actually record.
+  AgentImage:
+    Type: String
+    Default: ghcr.io/curlix-io/curlix:0.3.0
+    Description: >-
+      Container image URI (GHCR or your ECR mirror):
+      ghcr.io/curlix-io/curlix.
+      One multi-arch (linux/amd64 + linux/arm64) image for every role.
+      This task definition's RuntimePlatform is set to ARM64; if you supply a different image
+      here that isn't multi-arch, update RuntimePlatform accordingly.
+  TaskCpu:
+    Type: String
+    Default: "2048"
+    AllowedValues: ["1024", "2048", "4096"]
+    Description: >-
+      Task-level CPU covering all 3 containers (default sizing: agent 256 + analyzer 1024 +
+      anonymizer 256 = 1536; remainder is headroom).
+  TaskMemory:
+    Type: String
+    Default: "8192"
+    AllowedValues: ["2048", "4096", "8192", "16384"]
+    Description: >-
+      Task-level memory (MiB) covering all 3 containers (analyzer 2048 + anonymizer 512 = 2560
+      fixed; remainder is curlix-agent's floating share, no hard limit set).
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 365
+  PresidioAnalyzerImage:
+    Type: String
+    Default: mcr.microsoft.com/presidio-analyzer:2.2.362
+    Description: >-
+      Presidio Analyzer image (NLP-based PII detection). Override to point at a custom build with
+      additional recognizers — see the agent's own deploy/ directory for the reference Gunicorn
+      config this template mirrors.
+  PresidioAnonymizerImage:
+    Type: String
+    Default: mcr.microsoft.com/presidio-anonymizer:2.2.362
+    Description: Presidio Anonymizer image (lightweight string substitution, no ML model).
+  PresidioAnalyzerCpu:
+    Type: Number
+    Default: 1024
+    Description: >-
+      CPU units for the analyzer container (out of the task's total TaskCpu). Presidio's own
+      guidance: workers = CPU requests in whole cores — see the mounted Gunicorn config below.
+  PresidioAnalyzerMemory:
+    Type: Number
+    Default: 2048
+    Description: >-
+      Memory (MiB) for the analyzer container — must cover the ~750MB spaCy model plus worker
+      overhead. 1024 risks OOM (exit 137) on cold start; 2048 gives real headroom.
+  PresidioAnonymizerCpu:
+    Type: Number
+    Default: 256
+    Description: CPU units for the anonymizer container (no ML model, negligible cost).
+  PresidioAnonymizerMemory:
+    Type: Number
+    Default: 512
+    Description: Memory (MiB) for the anonymizer container.
+  MaskEntities:
+    Type: String
+    Default: ""
+    Description: >-
+      Comma-separated Presidio entity types to detect (e.g. EMAIL_ADDRESS,US_SSN,CREDIT_CARD).
+      Empty uses the agent's low-cost regex/rule-based default set — NER-backed types (PERSON,
+      LOCATION, ORGANIZATION, NRP) require full spaCy inference per value and are opt-in only.
+  MaskMode:
+    Type: String
+    Default: best-effort
+    AllowedValues: ["best-effort", "strict"]
+    Description: >-
+      best-effort forwards a value unmasked if Presidio errors/is unreachable (an outage never
+      blocks a query). strict aborts the row/connection instead, so unmasked content never reaches
+      the client — use for compliance-sensitive deployments.
+  MaskRecognizersSsmParameterName:
+    Type: String
+    Default: ""
+    Description: >-
+      Optional AWS SSM Parameter Store parameter name (no leading slash, not an ARN — e.g.
+      "curlix/recognizers.yaml") holding a YAML document of custom Presidio pattern-recognizer
+      definitions (Presidio's own recognizer_registry.recognizers shape — see the agent's own
+      deploy/recognizers.example.yaml). Lets an org detect its own PII
+      types (e.g. an internal account-number format) without building and hosting a custom
+      Presidio analyzer image. ECS resolves the parameter into the container's
+      CURLIX_AGENT_MASK_RECOGNIZERS_YAML env var at task launch — this template never calls SSM
+      itself. Leave empty to send no custom recognizers. See
+      docs/design/curlix-custom-pii-recognizers.md.
+  CreateContentDb:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Set true (default) to provision the Customer Curlix DB — a small, private (no public
+      endpoint) RDS Postgres instance in this agent's own VPC/private subnets that holds this
+      org's Curlix operational content (investigations, Query session history, Skill run
+      history, k8s command audit trail, RAG embeddings — see docs/architecture/db-tables-customer.md
+      for the full table list) instead of Curlix's shared multi-tenant SaaS database. This CFT
+      only provisions the database and network access from this agent's security group;
+      getting the resulting DSN into Curlix is a separate manual step (see that doc's
+      "Provisioning" section) and reachability from Curlix's SaaS backend depends on how this
+      agent's native wire-proxy target resolution is configured — read that doc before this
+      reaches production. Set false for an agent that doesn't need data residency for Curlix's
+      own content and should keep using the shared SaaS database.
+  ContentDbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    Description: >-
+      RDS instance class for the Customer Curlix DB. t4g.micro/small covers the light, few-table
+      write pattern (investigations, session metadata, Skill history) this database holds — this
+      is not a customer-facing analytical database. Only consulted when CreateContentDb=true.
+  ContentDbAllocatedStorageGb:
+    Type: Number
+    Default: 20
+    MinValue: 20
+    MaxValue: 1000
+    Description: Allocated storage (GiB, gp3) for the Customer Curlix DB. Only consulted when CreateContentDb=true.
+  ContentDbMultiAz:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Set true for a standby replica in a second AZ (higher availability, roughly doubles RDS
+      cost). Default false: this database is Curlix's own operational content, not customer
+      production traffic — a brief unavailability degrades investigation/session history writes
+      for this org (they fail closed and are logged) rather than taking anything customer-facing
+      down. Only consulted when CreateContentDb=true.
+  ContentDbBackupRetentionDays:
+    Type: Number
+    Default: 7
+    MinValue: 0
+    MaxValue: 35
+    Description: Automated backup retention for the Customer Curlix DB. Only consulted when CreateContentDb=true.
+  ContentDbDeletionProtection:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Set false only when you intend to delete this stack and want the database deleted with it
+      (e.g. tearing down a test deployment). Leave true in any deployment holding real content —
+      CloudFormation stack deletion will fail loudly instead of silently destroying this org's
+      investigation/session/Skill history.
+  CreateContentS3Bucket:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Set true to provision a private S3 bucket in this AWS account for Curlix operational content
+      that otherwise lands in Curlix's own SaaS S3 bucket (curlix-sec-prd) with no data-residency
+      option at all today — Query-history JSON logs and Query session transcript
+      bodies (see docs/architecture/db-tables-customer.md; unlike the 14 Postgres tables that
+      document covers, these two are NOT yet routed by resolve_content_db_route() — this parameter
+      only provisions the bucket + a scoped cross-account access role, it does not by itself change
+      where the SaaS backend writes; wiring that routing is tracked separately). Unlike
+      CreateContentDb's private RDS instance, S3 doesn't need the Curlix Gateway wire tunnel — this
+      bucket is reachable directly over HTTPS from Curlix's SaaS backend via
+      ContentS3BucketAccessRole's cross-account AssumeRole, the same ExternalId-guarded pattern
+      curlix-connect.yaml's CurlixAccessRole already uses. Getting the resulting bucket
+      name/role ARN into Curlix is a separate manual step, same as CreateContentDb's DSN handoff.
+  ContentS3BucketExternalId:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: >-
+      Unique per-tenant ExternalId issued by Curlix (same value/concept as curlix-connect.yaml's
+      CurlixExternalId, but a distinct value — do not reuse that stack's ExternalId here). Required
+      when CreateContentS3Bucket=true: ContentS3BucketAccessRole can only be assumed when this
+      exact value is presented, so no other tenant can assume it by guessing your account id.
+      MinLength enforced only via the Rules section below (conditional on CreateContentS3Bucket),
+      since this parameter must also accept "" when the bucket isn't being created.
+  CurlixPrincipalArn:
+    Type: String
+    Default: "arn:aws:iam::386324384832:role/CurlixPlatformRole"
+    Description: >-
+      The Curlix SaaS principal allowed to assume ContentS3BucketAccessRole. Pre-filled by Curlix
+      (same principal curlix-connect.yaml's CurlixAccessRole trusts) — do not change unless
+      instructed. Only consulted when CreateContentS3Bucket=true.
+Conditions:
+  HasConnectionKey: !Not [!Equals [!Ref CurlixConnectionKey, ""]]
+  # agent_id= and ca= are both optional query params in the DSN (only appended by
+  # _curlix_agent_key when agent_id / a real CA are set) — Fn::Select on a param that
+  # isn't present would fail the whole stack, so each gets its own presence guard. Presence is
+  # tested the standard CFN way: splitting on the param's own "key=" delimiter changes element 0
+  # away from the full original string only if that delimiter actually occurs.
+  DsnHasAgentId: !Not
+    - !Equals
+      - !Select [0, !Split ["_id=", !Ref CurlixConnectionKey]]
+      - !Ref CurlixConnectionKey
+  AgentIdEmpty: !Equals [!Ref CurlixAgentId, ""]
+  UseDsnAgentId: !And
+    - !Condition HasConnectionKey
+    - !Condition DsnHasAgentId
+    - !Condition AgentIdEmpty
+  UseDsnOrgId: !And
+    - !Condition HasConnectionKey
+    - !Equals [!Ref CurlixTenantId, ""]
+  UseDsnHost: !And
+    - !Condition HasConnectionKey
+    - !Equals [!Ref CurlixGatewayHost, ""]
+  EnableQuery: !Equals [!Ref EnableQueryDispatch, "true"]
+  EnableMaskRecognizersCond: !Not [!Equals [!Ref MaskRecognizersSsmParameterName, ""]]
+  CreateNatGatewayCond: !Equals [!Ref CreateNatGateway, "true"]
+  CreateNatRouteBCond: !And
+    - !Condition CreateNatGatewayCond
+    - !Not [!Equals [!Ref PrivateRouteTableIdB, ""]]
+  CreateVpcEndpointsCond: !Equals [!Ref CreateVpcEndpoints, "true"]
+  CreateContentDbCond: !Equals [!Ref CreateContentDb, "true"]
+  CreateContentS3BucketCond: !Equals [!Ref CreateContentS3Bucket, "true"]
+  EnableNativeProxyListenerCond: !Equals [!Ref EnableNativeProxyListener, "true"]
+  EnableK8sApiListenerCond: !Equals [!Ref EnableK8sApiListener, "true"]
+  EnableAnyListenerCond: !Or
+    - !Condition EnableNativeProxyListenerCond
+    - !Condition EnableK8sApiListenerCond
+
+Rules:
+  RequireConnectionKey:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref CurlixConnectionKey, ""]]
+        AssertDescription: >-
+          Set CurlixConnectionKey — the reusable bearer credential from Curlix Administration →
+          Agents. There is no cert-based enrollment fallback (see CurlixConnectionKey's
+          description).
+  RequireContentS3BucketExternalId:
+    RuleCondition: !Equals [!Ref CreateContentS3Bucket, "true"]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ContentS3BucketExternalId, ""]]
+        AssertDescription: "Set ContentS3BucketExternalId when CreateContentS3Bucket=true."
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Your network
+        Parameters:
+          - VpcId
+          - PrivateSubnetIds
+          - CreateNatGateway
+          - NatGatewaySubnetId
+          - PrivateRouteTableIdA
+          - PrivateRouteTableIdB
+          - CreateVpcEndpoints
+      - Label:
+          default: From Curlix enrollment pack
+        Parameters:
+          - CurlixConnectionKey
+          - CurlixGatewayHost
+          - CurlixTenantId
+          - CurlixAgentId
+          - EnableQueryDispatch
+          - CurlixGatewayTargetsJson
+          - CurlixApiBaseUrl
+          - NativeProxyGatewayAddr
+          - NativeProxyCaBundlePem
+          - EnableCredentialInjection
+          - EnableSessionReplay
+      - Label:
+          default: Optional
+        Parameters:
+          - StackNamePrefix
+          - AgentImage
+          - TaskCpu
+          - TaskMemory
+          - LogRetentionDays
+      - Label:
+          default: PII masking (Presidio — always on)
+        Parameters:
+          - PresidioAnalyzerImage
+          - PresidioAnonymizerImage
+          - PresidioAnalyzerCpu
+          - PresidioAnalyzerMemory
+          - PresidioAnonymizerCpu
+          - PresidioAnonymizerMemory
+          - MaskEntities
+          - MaskMode
+          - MaskRecognizersSsmParameterName
+      - Label:
+          default: Customer Curlix DB (optional — data residency for Curlix's own content)
+        Parameters:
+          - CreateContentDb
+          - ContentDbInstanceClass
+          - ContentDbAllocatedStorageGb
+          - ContentDbMultiAz
+          - ContentDbBackupRetentionDays
+          - ContentDbDeletionProtection
+      - Label:
+          default: Customer S3 bucket (optional — data residency for query history / session transcripts)
+        Parameters:
+          - CreateContentS3Bucket
+          - ContentS3BucketExternalId
+          - CurlixPrincipalArn
+  # Decodes CurlixConnectionKey's curlix://org:token@host?agent_id=..&ca=.. DSN via chained
+  # Fn::Split/Fn::Select, inlined at each use site below (YAML anchors/aliases are rejected by
+  # the CloudFormation template parser, even though they're valid plain YAML) rather than
+  # computed once and referenced.
+
+Resources:
+  # Optional NAT egress (CreateNatGateway=true only) — for when PrivateSubnetIds' existing
+  # 0.0.0.0/0 route points at a NAT gateway that's gone (stale/deleted), so the task times out
+  # reaching Secrets Manager/GHCR/the Curlix gateway before it ever gets to pull the image.
+  NatEip:
+    Type: AWS::EC2::EIP
+    Condition: CreateNatGatewayCond
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${StackNamePrefix}-nat-eip"
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Condition: CreateNatGatewayCond
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref NatGatewaySubnetId
+      Tags:
+        - Key: Name
+          Value: !Sub "${StackNamePrefix}-nat"
+
+  PrivateNatRouteA:
+    Type: AWS::EC2::Route
+    Condition: CreateNatGatewayCond
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableIdA
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateNatRouteB:
+    Type: AWS::EC2::Route
+    Condition: CreateNatRouteBCond
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableIdB
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  # Optional PrivateLink egress (CreateVpcEndpoints=true only) — covers the specific AWS API calls
+  # (Secrets Manager, ECR, CloudWatch Logs, STS) that fail with ResourceInitializationError when
+  # PrivateSubnetIds have no NAT egress. Does NOT cover ghcr.io image pulls or the Curlix gateway
+  # call-home — those still need real internet egress (CreateNatGateway) or an existing NAT path.
+  VpcEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreateVpcEndpointsCond
+    Properties:
+      GroupDescription: Curlix Gateway VPC endpoints - HTTPS from the agent task only
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: HTTPS from the Curlix Agent task
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref AgentSecurityGroup
+      Tags:
+        - Key: curlix:component
+          Value: agent-vpc-endpoint-security-group
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+        - Key: Name
+          Value: !Sub "${StackNamePrefix}VpcEndpointSecurityGroup"
+
+  SecretsManagerVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateVpcEndpointsCond
+    Properties:
+      VpcEndpointType: Interface
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.secretsmanager"
+      SubnetIds: !Ref PrivateSubnetIds
+      SecurityGroupIds: [!Ref VpcEndpointSecurityGroup]
+      PrivateDnsEnabled: true
+
+  EcrApiVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateVpcEndpointsCond
+    Properties:
+      VpcEndpointType: Interface
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ecr.api"
+      SubnetIds: !Ref PrivateSubnetIds
+      SecurityGroupIds: [!Ref VpcEndpointSecurityGroup]
+      PrivateDnsEnabled: true
+
+  EcrDkrVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateVpcEndpointsCond
+    Properties:
+      VpcEndpointType: Interface
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ecr.dkr"
+      SubnetIds: !Ref PrivateSubnetIds
+      SecurityGroupIds: [!Ref VpcEndpointSecurityGroup]
+      PrivateDnsEnabled: true
+
+  LogsVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateVpcEndpointsCond
+    Properties:
+      VpcEndpointType: Interface
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.logs"
+      SubnetIds: !Ref PrivateSubnetIds
+      SecurityGroupIds: [!Ref VpcEndpointSecurityGroup]
+      PrivateDnsEnabled: true
+
+  StsVpcEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateVpcEndpointsCond
+    Properties:
+      VpcEndpointType: Interface
+      VpcId: !Ref VpcId
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.sts"
+      SubnetIds: !Ref PrivateSubnetIds
+      SecurityGroupIds: [!Ref VpcEndpointSecurityGroup]
+      PrivateDnsEnabled: true
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/ecs/${StackNamePrefix}"
+      RetentionInDays: !Ref LogRetentionDays
+      Tags:
+        - Key: curlix:component
+          Value: agent-log-group
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+        - Key: Name
+          Value: !Sub "/ecs/${StackNamePrefix}"
+
+  AgentSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Curlix Gateway egress-only (gateway call-home + AWS read APIs + your database)
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - Description: Outbound to Curlix gateway, AWS APIs, and your database(s)
+          IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      # Ingress only when an agent-hosted listener (EnableNativeProxyListener/EnableK8sApiListener,
+      # §11.7) is enabled — the default egress-only posture is unchanged otherwise. Safe as
+      # CidrIp: 0.0.0.0/0 here specifically because the listener's NLB is internal (Scheme:
+      # internal, private subnets only — see NativeProxyListenerNlb/K8sApiListenerNlb below), so
+      # nothing outside this VPC can reach these ports regardless of this security group.
+      SecurityGroupIngress:
+        - !If
+          - EnableNativeProxyListenerCond
+          - Description: Native DB clients reaching the agent-hosted wire listener (internal NLB only)
+            IpProtocol: tcp
+            FromPort: !Ref NativeProxyListenerContainerPort
+            ToPort: !Ref NativeProxyListenerContainerPort
+            CidrIp: 0.0.0.0/0
+          - !Ref AWS::NoValue
+        - !If
+          - EnableK8sApiListenerCond
+          - Description: kubectl clients reaching the agent-hosted K8s API listener (internal NLB only)
+            IpProtocol: tcp
+            FromPort: !Ref K8sApiListenerContainerPort
+            ToPort: !Ref K8sApiListenerContainerPort
+            CidrIp: 0.0.0.0/0
+          - !Ref AWS::NoValue
+      Tags:
+        - Key: curlix:component
+          Value: agent-security-group
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+        - Key: Name
+          Value: !Sub "${StackNamePrefix}SecurityGroup"
+
+  # --- Customer Curlix DB (optional, CreateContentDb=true only) ----------------------------------
+  # A small RDS Postgres instance holding Curlix's own operational content for this org (see
+  # docs/architecture/db-tables-customer.md) instead of Curlix's shared SaaS database. Private
+  # subnets only, no public endpoint — the only inbound path is from this agent's own
+  # security group. Getting the resulting DSN into Curlix's SaaS backend is a manual step (see
+  # that doc's "Provisioning" section); this stack only provisions the database and the network
+  # path to it.
+  ContentDbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Condition: CreateContentDbCond
+    Properties:
+      DBSubnetGroupDescription: !Sub "${StackNamePrefix} Customer Curlix DB - private subnets only"
+      SubnetIds: !Ref PrivateSubnetIds
+      Tags:
+        - Key: curlix:component
+          Value: content-db-subnet-group
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+
+  ContentDbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreateContentDbCond
+    Properties:
+      GroupDescription: Customer Curlix DB - Postgres inbound from the Curlix Agent only, no other ingress
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - Description: Postgres from the Curlix Agent task
+          IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref AgentSecurityGroup
+      Tags:
+        - Key: curlix:component
+          Value: content-db-security-group
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+        - Key: Name
+          Value: !Sub "${StackNamePrefix}ContentDbSecurityGroup"
+
+  # RDS-managed master password (AWS::RDS::DBInstance ManageMasterUserPassword): RDS creates and
+  # rotates the Secrets Manager secret itself — no CloudFormation-side secret/rotation to build or
+  # maintain. Retain on delete/replace: losing this secret locks Curlix out of its own content.
+  ContentDbInstance:
+    Type: AWS::RDS::DBInstance
+    Condition: CreateContentDbCond
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBInstanceIdentifier: !Sub "${StackNamePrefix}-content-db"
+      Engine: postgres
+      # No EngineVersion pinned: RDS picks its current default at create time.
+      DBInstanceClass: !Ref ContentDbInstanceClass
+      AllocatedStorage: !Ref ContentDbAllocatedStorageGb
+      StorageType: gp3
+      StorageEncrypted: true
+      MasterUsername: curlix_content_admin
+      ManageMasterUserPassword: true
+      DBName: curlix_content
+      DBSubnetGroupName: !Ref ContentDbSubnetGroup
+      VPCSecurityGroups:
+        - !Ref ContentDbSecurityGroup
+      PubliclyAccessible: false
+      MultiAZ: !Ref ContentDbMultiAz
+      BackupRetentionPeriod: !Ref ContentDbBackupRetentionDays
+      DeletionProtection: !Ref ContentDbDeletionProtection
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+      Tags:
+        - Key: curlix:component
+          Value: content-db-instance
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+        - Key: Name
+          Value: !Sub "${StackNamePrefix}-content-db"
+
+  # --- Customer S3 bucket (optional, CreateContentS3Bucket=true only) ----------------------------
+  # Private S3 bucket in this account for Curlix operational content that has no data-residency
+  # option today (query-history JSON logs, Query session transcript bodies — see
+  # CreateContentS3Bucket's own description above for what is/isn't wired to actually use this
+  # bucket yet). Unlike ContentDbInstance, this needs no VPC/subnet/security-group plumbing — S3
+  # is reachable over HTTPS directly, gated by ContentS3BucketAccessRole's ExternalId-guarded trust
+  # policy instead of network isolation.
+  ContentS3Bucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateContentS3BucketCond
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      # No explicit BucketName: S3 names must be all-lowercase, but StackNamePrefix's own
+      # AllowedPattern permits uppercase (fine for the ECS/IAM resource names it's used for
+      # elsewhere) — and a fixed name would collide if this stack is ever deployed twice in one
+      # account/region. Letting CloudFormation generate a unique name sidesteps both; the
+      # ContentS3BucketName output below is how you actually learn the resulting name.
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: curlix:component
+          Value: content-s3-bucket
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+
+  # Scoped to this ONE bucket only (object + bucket-level actions), assumable exclusively by
+  # Curlix's known SaaS principal and only when the customer-issued ExternalId is presented — same
+  # trust-policy shape as curlix-connect.yaml's CurlixAccessRole (see that template for the
+  # precedent this mirrors).
+  ContentS3BucketAccessRole:
+    Type: AWS::IAM::Role
+    Condition: CreateContentS3BucketCond
+    Properties:
+      RoleName: !Sub "${StackNamePrefix}-content-s3-access"
+      Description: "Role assumed by Curlix SaaS to read/write this account's Customer content S3 bucket."
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Ref CurlixPrincipalArn
+            Action: "sts:AssumeRole"
+            Condition:
+              StringEquals:
+                "sts:ExternalId": !Ref ContentS3BucketExternalId
+      Policies:
+        - PolicyName: ContentS3BucketAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: BucketLevelRead
+                Effect: Allow
+                Action:
+                  - "s3:ListBucket"
+                  - "s3:GetBucketLocation"
+                Resource: !GetAtt ContentS3Bucket.Arn
+              - Sid: ObjectReadWrite
+                Effect: Allow
+                Action:
+                  - "s3:GetObject"
+                  - "s3:PutObject"
+                  - "s3:DeleteObject"
+                Resource: !Sub "${ContentS3Bucket.Arn}/*"
+      Tags:
+        - Key: curlix:component
+          Value: content-s3-access-role
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+
+  EcsCluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Ref StackNamePrefix
+      Tags:
+        - Key: curlix:component
+          Value: agent-ecs-cluster
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+        - Key: Name
+          Value: !Ref StackNamePrefix
+
+  # The agent's whole identity: a long-lived, reusable bearer credential (see
+  # CurlixConnectionKey's parameter description) presented fresh on every boot — never
+  # consumed/rotated by the agent itself, so there's nothing else to persist across redeploys.
+  AgentKeySecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${StackNamePrefix}/agent-key"
+      Description: Long-lived, reusable bearer credential (stateless mode) — not single-use.
+      SecretString: !Ref CurlixConnectionKey
+      Tags:
+        - Key: curlix:component
+          Value: agent-key
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+        - Key: Name
+          Value: !Sub "${StackNamePrefix}/agent-key"
+
+  # Self-signed client-facing TLS cert for the agent-hosted listeners (docs/design/
+  # kubernetes-access-broker.md §11.7) — the CloudFormation/ECS counterpart to the Helm chart's
+  # install-time genSelfSignedCert + Secret lookup: ECS has no equivalent templating step, so the
+  # agent itself generates (or recovers) the cert via CURLIX_AGENT_CLIENT_TLS_SECRET_ARN/
+  # CURLIX_AGENT_K8S_CLIENT_TLS_SECRET_ARN (internal/agent/nativeproxy/certpersist.go), persisting it here so a
+  # redeployed task doesn't invalidate a cert an admin already pinned via wire_listener_ca_pem.
+  # Retain on delete/replace — same rationale as the identity secrets above.
+  NativeProxyListenerTlsSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: EnableNativeProxyListenerCond
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Sub "${StackNamePrefix}/wire-listener-tls"
+      Description: >-
+        Self-signed client-facing TLS cert for the agent-hosted wire listener, persisted across task
+        redeploys. Do not edit manually — written by the agent on first startup.
+      SecretString: "{}"
+      Tags:
+        - Key: curlix:component
+          Value: agent-native-listener-tls-cert
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+        - Key: Name
+          Value: !Sub "${StackNamePrefix}/wire-listener-tls"
+
+  K8sApiListenerTlsSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: EnableK8sApiListenerCond
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Name: !Sub "${StackNamePrefix}/k8s-api-listener-tls"
+      Description: >-
+        Self-signed client-facing TLS cert for the agent-hosted K8s API listener, persisted across
+        task redeploys. Do not edit manually — written by the agent on first startup.
+      SecretString: "{}"
+      Tags:
+        - Key: curlix:component
+          Value: agent-k8s-api-listener-tls-cert
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+        - Key: Name
+          Value: !Sub "${StackNamePrefix}/k8s-api-listener-tls"
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${StackNamePrefix}ExecutionRole"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: ReadAgentSecrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref AgentKeySecret
+              - !If
+                - EnableMaskRecognizersCond
+                - Effect: Allow
+                  Action: ssm:GetParameters
+                  Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${MaskRecognizersSsmParameterName}"
+                - !Ref AWS::NoValue
+      Tags:
+        - Key: curlix:component
+          Value: agent-execution-role
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${StackNamePrefix}TaskRole"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/ReadOnlyAccess
+      Policies:
+        # Only the agent-hosted listeners' self-signed TLS certs need a writable secret (the
+        # agent's own identity is the stateless AgentKeySecret, never written by the
+        # agent) — omit this policy entirely rather than leave it with an empty Resource list
+        # (IAM rejects that outright: "Policy statement must contain resources") when neither
+        # listener is enabled.
+        - !If
+          - EnableAnyListenerCond
+          - PolicyName: ManageIdentitySecrets
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Effect: Allow
+                  Action:
+                    - secretsmanager:GetSecretValue
+                    - secretsmanager:PutSecretValue
+                  Resource:
+                    - !If [EnableNativeProxyListenerCond, !Ref NativeProxyListenerTlsSecret, !Ref AWS::NoValue]
+                    - !If [EnableK8sApiListenerCond, !Ref K8sApiListenerTlsSecret, !Ref AWS::NoValue]
+          - !Ref AWS::NoValue
+        # Required for `EnableExecuteCommand: true` below — without this, ECS Exec's managed SSM
+        # agent shows RUNNING but the session channel never connects (TargetNotConnectedException).
+        # ReadOnlyAccess does not cover these (they're session/control actions, not Describe/List/Get).
+        - PolicyName: EnableEcsExecSsmChannel
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: "*"
+      Tags:
+        - Key: curlix:component
+          Value: agent-task-role
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+
+  # --- Agent-hosted listeners (optional, EnableNativeProxyListener / EnableK8sApiListener) --------
+  # Governed-access-parity path (docs/design/kubernetes-access-broker.md §11.1/§11.7): native
+  # clients reach this agent directly via an internal NLB instead of relaying through the
+  # shared gateway.curlix.io gateway. Internal (Scheme: internal) and placed in PrivateSubnetIds only
+  # — never internet-facing — so AgentSecurityGroup's ingress rules above can safely stay
+  # CidrIp: 0.0.0.0/0 (nothing outside this VPC can reach the NLB to begin with). TargetType ip is
+  # required for Fargate awsvpc tasks (no EC2 instance to register as a target).
+  NativeProxyListenerNlb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: EnableNativeProxyListenerCond
+    Properties:
+      Name: !Sub "${StackNamePrefix}-wire-listener"
+      Type: network
+      Scheme: internal
+      Subnets: !Ref PrivateSubnetIds
+      Tags:
+        - Key: curlix:component
+          Value: agent-native-listener-nlb
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+
+  NativeProxyListenerTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: EnableNativeProxyListenerCond
+    Properties:
+      Name: !Sub "${StackNamePrefix}-wire-listener-tg"
+      VpcId: !Ref VpcId
+      Protocol: TCP
+      Port: !Ref NativeProxyListenerContainerPort
+      TargetType: ip
+      HealthCheckProtocol: TCP
+      Tags:
+        - Key: curlix:component
+          Value: agent-native-listener-target-group
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+
+  NativeProxyListenerListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: EnableNativeProxyListenerCond
+    Properties:
+      LoadBalancerArn: !Ref NativeProxyListenerNlb
+      Protocol: TCP
+      Port: !Ref NativeProxyListenerContainerPort
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref NativeProxyListenerTargetGroup
+
+  K8sApiListenerNlb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Condition: EnableK8sApiListenerCond
+    Properties:
+      Name: !Sub "${StackNamePrefix}-k8s-api-listener"
+      Type: network
+      Scheme: internal
+      Subnets: !Ref PrivateSubnetIds
+      Tags:
+        - Key: curlix:component
+          Value: agent-k8s-api-listener-nlb
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+
+  K8sApiListenerTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Condition: EnableK8sApiListenerCond
+    Properties:
+      Name: !Sub "${StackNamePrefix}-k8s-api-listener-tg"
+      VpcId: !Ref VpcId
+      Protocol: TCP
+      Port: !Ref K8sApiListenerContainerPort
+      TargetType: ip
+      HealthCheckProtocol: TCP
+      Tags:
+        - Key: curlix:component
+          Value: agent-k8s-api-listener-target-group
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+
+  K8sApiListenerListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: EnableK8sApiListenerCond
+    Properties:
+      LoadBalancerArn: !Ref K8sApiListenerNlb
+      Protocol: TCP
+      Port: !Ref K8sApiListenerContainerPort
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref K8sApiListenerTargetGroup
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Ref StackNamePrefix
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: !Ref TaskCpu
+      Memory: !Ref TaskMemory
+      # AgentImage is multi-arch (linux/amd64 + linux/arm64); ARM64 chosen here for
+      # Graviton pricing. Presidio's images also support both architectures. If you pin
+      # AgentImage to a non-multi-arch image, update this to match its published platform.
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      # Bind-mount volumes are the writable paths under each container's read-only root
+      # filesystem (Fargate has no tmpfs mounts). A fresh bind mount inherits the image
+      # directory's ownership/permissions at the mount path, so /tmp stays 1777 and
+      # /home/curlix stays owned by 10001 — both writable by the non-root container user.
+      Volumes:
+        - Name: tmp
+        - Name: home
+        - Name: presidio-analyzer-tmp
+        - Name: presidio-anonymizer-tmp
+      ContainerDefinitions:
+        # 1 of 3: Agent (single curlix binary, "agent" role — see AgentImage) — call-home,
+        # AWS/k8s tool dispatch, optional Query dispatch, optional DB wire proxy. Reaches
+        # presidio-analyzer/presidio-anonymizer over loopback (same Fargate awsvpc network
+        # namespace as the other containers below) for content masking, always on.
+        - Name: curlix-agent
+          Image: !Ref AgentImage
+          Command: ["agent"]
+          Essential: true
+          # Fixed non-root user baked into the image (USER 10001:10001). WARNING: the
+          # default AgentImage tag 0.3.0 predates that user and runs as root — this
+          # task definition needs the first image release carrying USER 10001:10001 (or
+          # User/ReadonlyRootFilesystem removed until then). All listen ports are >1024,
+          # so dropping every capability cannot break binding.
+          User: "10001:10001"
+          ReadonlyRootFilesystem: true
+          LinuxParameters:
+            Capabilities:
+              Drop: [ALL]
+          MountPoints:
+            - SourceVolume: tmp
+              ContainerPath: /tmp
+            - SourceVolume: home
+              ContainerPath: /home/curlix
+          PortMappings:
+            - !If
+              - EnableNativeProxyListenerCond
+              - ContainerPort: !Ref NativeProxyListenerContainerPort
+                Protocol: tcp
+              - !Ref AWS::NoValue
+            - !If
+              - EnableK8sApiListenerCond
+              - ContainerPort: !Ref K8sApiListenerContainerPort
+                Protocol: tcp
+              - !Ref AWS::NoValue
+          Environment: !If
+            - EnableQuery
+            - - Name: CURLIX_AGENT_GATEWAY
+                Value: !If [UseDsnHost, !Select [0, !Split ["?", !Select [1, !Split ["@", !Select [1, !Split ["://", !Ref CurlixConnectionKey]]]]]], !Sub "${CurlixGatewayHost}:8010"]
+              - Name: CURLIX_AGENT_LOG_LEVEL
+                Value: debug
+              - Name: CURLIX_AGENT_ORG_ID
+                Value: !If [UseDsnOrgId, !Select [0, !Split [":", !Select [0, !Split ["@", !Select [1, !Split ["://", !Ref CurlixConnectionKey]]]]]], !Ref CurlixTenantId]
+              - Name: CURLIX_AGENT_ID
+                Value: !If [UseDsnAgentId, !Select [0, !Split ["&", !Select [1, !Split ["_id=", !Select [1, !Split ["@", !Select [1, !Split ["://", !Ref CurlixConnectionKey]]]]]]]], !If [AgentIdEmpty, "curlix-agent-1", !Ref CurlixAgentId]]
+              - Name: AWS_REGION
+                Value: !Ref AWS::Region
+              # Optional native wire-proxy dispatch (see NativeProxyGatewayAddr) — no-op (NativeProxy
+              # tunnel mode reports disabled) when NativeProxyGatewayAddr is empty, the default.
+              # EnableNativeProxyListener (§11.7) switches this to agent-hosted listener mode
+              # (RunListener) instead — the agent runs one or the other, never both.
+              - Name: CURLIX_AGENT_MODE
+                Value: !If [EnableNativeProxyListenerCond, listener, tunnel]
+              - Name: CURLIX_AGENT_AGENT_ID
+                Value: !If [UseDsnAgentId, !Select [0, !Split ["&", !Select [1, !Split ["_id=", !Select [1, !Split ["@", !Select [1, !Split ["://", !Ref CurlixConnectionKey]]]]]]]], !If [AgentIdEmpty, "curlix-agent-1", !Ref CurlixAgentId]]
+              - Name: CURLIX_AGENT_NATIVE_GATEWAY
+                Value: !Ref NativeProxyGatewayAddr
+              # Bearer-only tunnel: no client cert, so this DOES need to verify the gateway's
+              # server certificate (system roots alone fail against Curlix's private wire CA) --
+              # see NativeProxyCaBundlePem's parameter description.
+              - Name: CURLIX_AGENT_NATIVE_MTLS_CA_BUNDLE_PEM
+                Value: !Ref NativeProxyCaBundlePem
+              # RDS Postgres rejects unencrypted connections (hostssl-only pg_hba) — the
+              # agent->database hop defaults to disable, so it must be set explicitly.
+              - Name: CURLIX_AGENT_UPSTREAM_TLS
+                Value: require
+              # Client-facing TLS termination for the wire proxy itself. Self-signed is fine here
+              # (clients connect with sslmode=require, no cert verification); connect with
+              # sslmode=verify-full if you provide a real CURLIX_AGENT_CLIENT_TLS_CERT_PEM/_KEY_PEM
+              # instead.
+              - Name: CURLIX_AGENT_CLIENT_TLS_SELF_SIGNED
+                Value: "1"
+              # Credential injection (see EnableCredentialInjection): curlix-agent terminates the
+              # native client's login itself and exchanges the presented session token for a real
+              # upstream credential, so the client never negotiates SCRAM/channel binding directly
+              # against the actual database. Without this, once CURLIX_AGENT_UPSTREAM_TLS=require
+              # makes the upstream offer SCRAM-SHA-256-PLUS, libpq's channel-binding downgrade
+              # protection refuses the client hop of this split-TLS proxy outright (client and
+              # upstream terminate TLS independently here, so no client can ever satisfy real
+              # channel binding against the real database through this proxy).
+              - Name: CURLIX_AGENT_INJECT_CREDENTIALS
+                Value: !Ref EnableCredentialInjection
+              - Name: CURLIX_AGENT_CREDENTIAL_EXCHANGE_URL
+                Value: !Sub "${CurlixApiBaseUrl}/api/v1/my-access/native/proxy-exchange"
+              - Name: CURLIX_AGENT_GATEWAY_ADDR
+                Value: !Ref CurlixGatewayAddr
+              - Name: CURLIX_AGENT_GATEWAY_AGENT_ID
+                Value: !If [UseDsnAgentId, !Select [0, !Split ["&", !Select [1, !Split ["_id=", !Select [1, !Split ["@", !Select [1, !Split ["://", !Ref CurlixConnectionKey]]]]]]]], !If [AgentIdEmpty, "curlix-agent-1", !Ref CurlixAgentId]]
+              - Name: CURLIX_AGENT_GATEWAY_TARGETS
+                Value: !Ref CurlixGatewayTargetsJson
+              - Name: CURLIX_AGENT_GATEWAY_MAX_SESSIONS
+                Value: "8"
+              # PII masking — always on (presidio-analyzer/anonymizer are always in the task).
+              - Name: CURLIX_AGENT_MASK_ANALYZE_URL
+                Value: "http://localhost:3000/analyze"
+              - Name: CURLIX_AGENT_MASK_ANONYMIZE_URL
+                Value: "http://localhost:3001/anonymize"
+              - Name: CURLIX_AGENT_MASK_ENTITIES
+                Value: !Ref MaskEntities
+              - Name: CURLIX_AGENT_MASK_MODE
+                Value: !Ref MaskMode
+              - Name: CURLIX_AGENT_PII_OVERLAY_URL
+                Value: !Sub "${CurlixApiBaseUrl}/api/v1/my-access/native/pii-overlay"
+              - Name: CURLIX_AGENT_MASKING_METRICS_URL
+                Value: !Sub "${CurlixApiBaseUrl}/api/v1/my-access/native/masking-metrics"
+              - Name: CURLIX_AGENT_SESSION_REPLAY_ENABLED
+                Value: !Ref EnableSessionReplay
+              # Agent-hosted wire listener (§11.7) — CURLIX_AGENT_MODE above already switches to
+              # "listener" when EnableNativeProxyListener=true; these fill in RunListener's own config.
+              - !If
+                - EnableNativeProxyListenerCond
+                - Name: CURLIX_AGENT_DB_TYPE
+                  Value: !Ref NativeProxyListenerDbType
+                - !Ref AWS::NoValue
+              - !If
+                - EnableNativeProxyListenerCond
+                - Name: CURLIX_AGENT_LISTEN
+                  Value: !Sub "0.0.0.0:${NativeProxyListenerContainerPort}"
+                - !Ref AWS::NoValue
+              - !If
+                - EnableNativeProxyListenerCond
+                - Name: CURLIX_AGENT_UPSTREAM
+                  Value: !Ref NativeProxyListenerUpstreamAddr
+                - !Ref AWS::NoValue
+              - !If
+                - EnableNativeProxyListenerCond
+                - Name: CURLIX_AGENT_CLIENT_TLS_SECRET_ARN
+                  Value: !Ref NativeProxyListenerTlsSecret
+                - !Ref AWS::NoValue
+              # Standalone K8s API listener (§11.1/§11.7) — independent of the wire listener above;
+              # both can be enabled together (they bind different ports, one per protocol).
+              - !If
+                - EnableK8sApiListenerCond
+                - Name: CURLIX_AGENT_K8S_API_LISTEN_ADDR
+                  Value: !Sub "0.0.0.0:${K8sApiListenerContainerPort}"
+                - !Ref AWS::NoValue
+              - !If
+                - EnableK8sApiListenerCond
+                - Name: CURLIX_AGENT_K8S_API_UPSTREAM_ADDR
+                  Value: !Ref K8sApiListenerUpstreamAddr
+                - !Ref AWS::NoValue
+              - !If
+                - EnableK8sApiListenerCond
+                - Name: CURLIX_AGENT_K8S_CLIENT_TLS_SELF_SIGNED
+                  Value: "1"
+                - !Ref AWS::NoValue
+              - !If
+                - EnableK8sApiListenerCond
+                - Name: CURLIX_AGENT_K8S_CLIENT_TLS_SECRET_ARN
+                  Value: !Ref K8sApiListenerTlsSecret
+                - !Ref AWS::NoValue
+              - !If
+                - EnableK8sApiListenerCond
+                - Name: CURLIX_AGENT_K8S_CREDENTIAL_EXCHANGE_URL
+                  Value: !Sub "${CurlixApiBaseUrl}/api/v1/my-access/native/k8s-proxy-exchange"
+                - !Ref AWS::NoValue
+              - !If
+                - EnableAnyListenerCond
+                - Name: CURLIX_AGENT_LISTENER_CERT_REPORT_URL
+                  Value: !Sub "${CurlixApiBaseUrl}/api/v1/my-access/native/listener-cert"
+                - !Ref AWS::NoValue
+              - !If
+                - EnableAnyListenerCond
+                - Name: CURLIX_AGENT_SESSION_TRANSCRIPT_REPORT_URL
+                  Value: !Sub "${CurlixApiBaseUrl}/api/v1/my-access/native/listener-session-transcript"
+                - !Ref AWS::NoValue
+                - !Ref AWS::NoValue
+            - - Name: CURLIX_AGENT_GATEWAY
+                Value: !If [UseDsnHost, !Select [0, !Split ["?", !Select [1, !Split ["@", !Select [1, !Split ["://", !Ref CurlixConnectionKey]]]]]], !Sub "${CurlixGatewayHost}:8010"]
+              - Name: CURLIX_AGENT_LOG_LEVEL
+                Value: debug
+              - Name: CURLIX_AGENT_ORG_ID
+                Value: !If [UseDsnOrgId, !Select [0, !Split [":", !Select [0, !Split ["@", !Select [1, !Split ["://", !Ref CurlixConnectionKey]]]]]], !Ref CurlixTenantId]
+              - Name: CURLIX_AGENT_ID
+                Value: !If [UseDsnAgentId, !Select [0, !Split ["&", !Select [1, !Split ["_id=", !Select [1, !Split ["@", !Select [1, !Split ["://", !Ref CurlixConnectionKey]]]]]]]], !If [AgentIdEmpty, "curlix-agent-1", !Ref CurlixAgentId]]
+              - Name: AWS_REGION
+                Value: !Ref AWS::Region
+              # Optional native wire-proxy dispatch (see NativeProxyGatewayAddr) — no-op (NativeProxy
+              # tunnel mode reports disabled) when NativeProxyGatewayAddr is empty, the default.
+              # EnableNativeProxyListener (§11.7) switches this to agent-hosted listener mode
+              # (RunListener) instead — the agent runs one or the other, never both.
+              - Name: CURLIX_AGENT_MODE
+                Value: !If [EnableNativeProxyListenerCond, listener, tunnel]
+              - Name: CURLIX_AGENT_AGENT_ID
+                Value: !If [UseDsnAgentId, !Select [0, !Split ["&", !Select [1, !Split ["_id=", !Select [1, !Split ["@", !Select [1, !Split ["://", !Ref CurlixConnectionKey]]]]]]]], !If [AgentIdEmpty, "curlix-agent-1", !Ref CurlixAgentId]]
+              - Name: CURLIX_AGENT_NATIVE_GATEWAY
+                Value: !Ref NativeProxyGatewayAddr
+              # Bearer-only tunnel: no client cert, so this DOES need to verify the gateway's
+              # server certificate (system roots alone fail against Curlix's private wire CA) --
+              # see NativeProxyCaBundlePem's parameter description.
+              - Name: CURLIX_AGENT_NATIVE_MTLS_CA_BUNDLE_PEM
+                Value: !Ref NativeProxyCaBundlePem
+              # RDS Postgres rejects unencrypted connections (hostssl-only pg_hba) — the
+              # agent->database hop defaults to disable, so it must be set explicitly.
+              - Name: CURLIX_AGENT_UPSTREAM_TLS
+                Value: require
+              # Client-facing TLS termination for the wire proxy itself. Self-signed is fine here
+              # (clients connect with sslmode=require, no cert verification); connect with
+              # sslmode=verify-full if you provide a real CURLIX_AGENT_CLIENT_TLS_CERT_PEM/_KEY_PEM
+              # instead.
+              - Name: CURLIX_AGENT_CLIENT_TLS_SELF_SIGNED
+                Value: "1"
+              # Credential injection (see EnableCredentialInjection): curlix-agent terminates the
+              # native client's login itself and exchanges the presented session token for a real
+              # upstream credential, so the client never negotiates SCRAM/channel binding directly
+              # against the actual database. Without this, once CURLIX_AGENT_UPSTREAM_TLS=require
+              # makes the upstream offer SCRAM-SHA-256-PLUS, libpq's channel-binding downgrade
+              # protection refuses the client hop of this split-TLS proxy outright (client and
+              # upstream terminate TLS independently here, so no client can ever satisfy real
+              # channel binding against the real database through this proxy).
+              - Name: CURLIX_AGENT_INJECT_CREDENTIALS
+                Value: !Ref EnableCredentialInjection
+              - Name: CURLIX_AGENT_CREDENTIAL_EXCHANGE_URL
+                Value: !Sub "${CurlixApiBaseUrl}/api/v1/my-access/native/proxy-exchange"
+              - Name: CURLIX_AGENT_MASK_ANALYZE_URL
+                Value: "http://localhost:3000/analyze"
+              - Name: CURLIX_AGENT_MASK_ANONYMIZE_URL
+                Value: "http://localhost:3001/anonymize"
+              - Name: CURLIX_AGENT_MASK_ENTITIES
+                Value: !Ref MaskEntities
+              - Name: CURLIX_AGENT_MASK_MODE
+                Value: !Ref MaskMode
+              - Name: CURLIX_AGENT_PII_OVERLAY_URL
+                Value: !Sub "${CurlixApiBaseUrl}/api/v1/my-access/native/pii-overlay"
+              - Name: CURLIX_AGENT_MASKING_METRICS_URL
+                Value: !Sub "${CurlixApiBaseUrl}/api/v1/my-access/native/masking-metrics"
+              - Name: CURLIX_AGENT_SESSION_REPLAY_ENABLED
+                Value: !Ref EnableSessionReplay
+              # Agent-hosted wire listener (§11.7) — CURLIX_AGENT_MODE above already switches to
+              # "listener" when EnableNativeProxyListener=true; these fill in RunListener's own config.
+              - !If
+                - EnableNativeProxyListenerCond
+                - Name: CURLIX_AGENT_DB_TYPE
+                  Value: !Ref NativeProxyListenerDbType
+                - !Ref AWS::NoValue
+              - !If
+                - EnableNativeProxyListenerCond
+                - Name: CURLIX_AGENT_LISTEN
+                  Value: !Sub "0.0.0.0:${NativeProxyListenerContainerPort}"
+                - !Ref AWS::NoValue
+              - !If
+                - EnableNativeProxyListenerCond
+                - Name: CURLIX_AGENT_UPSTREAM
+                  Value: !Ref NativeProxyListenerUpstreamAddr
+                - !Ref AWS::NoValue
+              - !If
+                - EnableNativeProxyListenerCond
+                - Name: CURLIX_AGENT_CLIENT_TLS_SECRET_ARN
+                  Value: !Ref NativeProxyListenerTlsSecret
+                - !Ref AWS::NoValue
+              # Standalone K8s API listener (§11.1/§11.7) — independent of the wire listener above;
+              # both can be enabled together (they bind different ports, one per protocol).
+              - !If
+                - EnableK8sApiListenerCond
+                - Name: CURLIX_AGENT_K8S_API_LISTEN_ADDR
+                  Value: !Sub "0.0.0.0:${K8sApiListenerContainerPort}"
+                - !Ref AWS::NoValue
+              - !If
+                - EnableK8sApiListenerCond
+                - Name: CURLIX_AGENT_K8S_API_UPSTREAM_ADDR
+                  Value: !Ref K8sApiListenerUpstreamAddr
+                - !Ref AWS::NoValue
+              - !If
+                - EnableK8sApiListenerCond
+                - Name: CURLIX_AGENT_K8S_CLIENT_TLS_SELF_SIGNED
+                  Value: "1"
+                - !Ref AWS::NoValue
+              - !If
+                - EnableK8sApiListenerCond
+                - Name: CURLIX_AGENT_K8S_CLIENT_TLS_SECRET_ARN
+                  Value: !Ref K8sApiListenerTlsSecret
+                - !Ref AWS::NoValue
+              - !If
+                - EnableK8sApiListenerCond
+                - Name: CURLIX_AGENT_K8S_CREDENTIAL_EXCHANGE_URL
+                  Value: !Sub "${CurlixApiBaseUrl}/api/v1/my-access/native/k8s-proxy-exchange"
+                - !Ref AWS::NoValue
+              - !If
+                - EnableAnyListenerCond
+                - Name: CURLIX_AGENT_LISTENER_CERT_REPORT_URL
+                  Value: !Sub "${CurlixApiBaseUrl}/api/v1/my-access/native/listener-cert"
+                - !Ref AWS::NoValue
+              - !If
+                - EnableAnyListenerCond
+                - Name: CURLIX_AGENT_SESSION_TRANSCRIPT_REPORT_URL
+                  Value: !Sub "${CurlixApiBaseUrl}/api/v1/my-access/native/listener-session-transcript"
+                - !Ref AWS::NoValue
+              - !Ref AWS::NoValue
+          # LoadNativeProxy()'s pii-overlay/recognizers polling reads CURLIX_AGENT_TOKEN directly and has
+          # no knowledge of CURLIX_AGENT_KEY, so both must point at the same secret --
+          # without CURLIX_AGENT_TOKEN the pii-overlay poll fails "401: Invalid Curlix Agent
+          # token" even though the agent-gateway/Query transports (which do check
+          # CURLIX_AGENT_KEY) work fine.
+          Secrets: !If
+            - EnableMaskRecognizersCond
+            - - Name: CURLIX_AGENT_KEY
+                ValueFrom: !Ref AgentKeySecret
+              - Name: CURLIX_AGENT_TOKEN
+                ValueFrom: !Ref AgentKeySecret
+              - Name: CURLIX_AGENT_CREDENTIAL_EXCHANGE_TOKEN
+                ValueFrom: !Ref AgentKeySecret
+              - Name: CURLIX_AGENT_PII_OVERLAY_TOKEN
+                ValueFrom: !Ref AgentKeySecret
+              - Name: CURLIX_AGENT_MASKING_METRICS_TOKEN
+                ValueFrom: !Ref AgentKeySecret
+              - Name: CURLIX_AGENT_MASK_RECOGNIZERS_YAML
+                ValueFrom: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${MaskRecognizersSsmParameterName}"
+            - - Name: CURLIX_AGENT_KEY
+                ValueFrom: !Ref AgentKeySecret
+              - Name: CURLIX_AGENT_TOKEN
+                ValueFrom: !Ref AgentKeySecret
+              - Name: CURLIX_AGENT_CREDENTIAL_EXCHANGE_TOKEN
+                ValueFrom: !Ref AgentKeySecret
+              - Name: CURLIX_AGENT_PII_OVERLAY_TOKEN
+                ValueFrom: !Ref AgentKeySecret
+              - Name: CURLIX_AGENT_MASKING_METRICS_TOKEN
+                ValueFrom: !Ref AgentKeySecret
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: ecs
+
+        # 2 of 3: presidio-analyzer — content-masking analyzer companion container, reached at 127.0.0.1:3000.
+        - Name: presidio-analyzer
+          Image: !Ref PresidioAnalyzerImage
+          Cpu: !Ref PresidioAnalyzerCpu
+          Memory: !Ref PresidioAnalyzerMemory
+          Essential: true
+          # Same non-root/read-only posture as the agent. The upstream Presidio
+          # image's own default user is not pinned here, so it runs as arbitrary UID
+          # 10001 with /tmp writable (gunicorn worker heartbeat files) and HOME pointed
+          # there; if a future upstream image cannot run as an arbitrary UID, relax
+          # User/ReadonlyRootFilesystem on the two Presidio containers only.
+          User: "10001:10001"
+          ReadonlyRootFilesystem: true
+          LinuxParameters:
+            Capabilities:
+              Drop: [ALL]
+          MountPoints:
+            - SourceVolume: presidio-analyzer-tmp
+              ContainerPath: /tmp
+          Environment:
+            - Name: HOME
+              Value: /tmp
+            - Name: PYTHONDONTWRITEBYTECODE
+              Value: "1"
+          Command:
+            - gunicorn
+            - -w
+            - "2"
+            - --threads
+            - "4"
+            - --timeout
+            - "120"
+            - --keep-alive
+            - "65"
+            - --preload
+            - -b
+            - 0.0.0.0:3000
+            - app:create_app()
+          PortMappings:
+            - ContainerPort: 3000
+              Protocol: tcp
+          HealthCheck:
+            Command: ["CMD-SHELL", "curl -f http://127.0.0.1:3000/health || exit 1"]
+            Interval: 30
+            Timeout: 3
+            Retries: 3
+            StartPeriod: 30
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: presidio-analyzer
+
+        # 3 of 3: presidio-anonymizer — content-masking anonymizer companion container, reached at 127.0.0.1:3001.
+        - Name: presidio-anonymizer
+          Image: !Ref PresidioAnonymizerImage
+          Cpu: !Ref PresidioAnonymizerCpu
+          Memory: !Ref PresidioAnonymizerMemory
+          Essential: true
+          # See presidio-analyzer above for the non-root/read-only rationale and caveat.
+          User: "10001:10001"
+          ReadonlyRootFilesystem: true
+          LinuxParameters:
+            Capabilities:
+              Drop: [ALL]
+          MountPoints:
+            - SourceVolume: presidio-anonymizer-tmp
+              ContainerPath: /tmp
+          Command:
+            - gunicorn
+            - -w
+            - "2"
+            - --threads
+            - "4"
+            - --timeout
+            - "120"
+            - --keep-alive
+            - "65"
+            - --preload
+            - -b
+            - 0.0.0.0:3001
+            - app:create_app()
+          Environment:
+            - Name: PORT
+              Value: "3001"
+            - Name: HOME
+              Value: /tmp
+            - Name: PYTHONDONTWRITEBYTECODE
+              Value: "1"
+          PortMappings:
+            - ContainerPort: 3001
+              Protocol: tcp
+          HealthCheck:
+            Command: ["CMD-SHELL", "curl -f http://127.0.0.1:3001/health || exit 1"]
+            Interval: 30
+            Timeout: 3
+            Retries: 3
+            StartPeriod: 30
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: presidio-anonymizer
+      Tags:
+        - Key: curlix:component
+          Value: agent-task-definition
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+
+  AgentService:
+    Type: AWS::ECS::Service
+    # DependsOn can't reference PrivateNatRouteA/B directly — they're conditional on
+    # CreateNatGatewayCond and CloudFormation rejects a DependsOn on a resource that may not exist
+    # (cfn-lint E3005). When CreateNatGateway=true, the first task launch may fail once while the
+    # NAT route finishes propagating; ECS's own retry (DesiredCount) picks it up within its next
+    # attempt, so this is a harmless one-time delay, not a stuck deploy.
+    Properties:
+      ServiceName: !Sub "${StackNamePrefix}Service"
+      Cluster: !Ref EcsCluster
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: 1
+      LaunchType: FARGATE
+      EnableExecuteCommand: true
+      LoadBalancers:
+        - !If
+          - EnableNativeProxyListenerCond
+          - ContainerName: curlix-agent
+            ContainerPort: !Ref NativeProxyListenerContainerPort
+            TargetGroupArn: !Ref NativeProxyListenerTargetGroup
+          - !Ref AWS::NoValue
+        - !If
+          - EnableK8sApiListenerCond
+          - ContainerName: curlix-agent
+            ContainerPort: !Ref K8sApiListenerContainerPort
+            TargetGroupArn: !Ref K8sApiListenerTargetGroup
+          - !Ref AWS::NoValue
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          SecurityGroups:
+            - !Ref AgentSecurityGroup
+          Subnets: !Ref PrivateSubnetIds
+      Tags:
+        - Key: curlix:component
+          Value: agent-ecs-service
+        - Key: curlix:stack
+          Value: !Ref StackNamePrefix
+
+Outputs:
+  ClusterName:
+    Description: ECS cluster running the Curlix Gateway stack.
+    Value: !Ref EcsCluster
+  ServiceName:
+    Description: ECS service name (3 containers — filter CloudWatch Logs Insights by container name).
+    Value: !GetAtt AgentService.Name
+  AgentSecurityGroupId:
+    Description: Egress-only security group (scope DB/RDS ingress to this SG when using Query or the DB wire proxy).
+    Value: !Ref AgentSecurityGroup
+  AgentTaskRoleArn:
+    Description: IAM role the agent uses for local AWS read API calls.
+    Value: !GetAtt TaskRole.Arn
+  LogGroupName:
+    Description: CloudWatch log group for all 3 containers (filter by container name in the log group picker).
+    Value: !Ref LogGroup
+  ContentDbEndpoint:
+    Condition: CreateContentDbCond
+    Description: >-
+      Customer Curlix DB hostname (private, no public accessibility — reachable only via network
+      paths that route through this agent's VPC/security group). See
+      docs/architecture/db-tables-customer.md "Provisioning" for how to turn this into a DSN and
+      register it with Curlix.
+    Value: !GetAtt ContentDbInstance.Endpoint.Address
+  ContentDbPort:
+    Condition: CreateContentDbCond
+    Description: Customer Curlix DB port.
+    Value: !GetAtt ContentDbInstance.Endpoint.Port
+  ContentDbName:
+    Condition: CreateContentDbCond
+    Description: Customer Curlix DB database name.
+    Value: !Ref ContentDbInstance
+  ContentDbMasterSecretArn:
+    Condition: CreateContentDbCond
+    Description: >-
+      Secrets Manager secret ARN holding the RDS-managed master credentials (username +
+      auto-generated password). Retrieve the password from this secret — it is never emitted as a
+      CloudFormation output or written anywhere else by this stack.
+    Value: !GetAtt ContentDbInstance.MasterUserSecret.SecretArn
+  ContentS3BucketName:
+    Condition: CreateContentS3BucketCond
+    Description: >-
+      Customer content S3 bucket name. Getting this (and ContentS3BucketAccessRoleArn/
+      ContentS3BucketExternalId below) into Curlix's SaaS backend is a separate manual step, same
+      as ContentDbEndpoint's DSN handoff above — see CreateContentS3Bucket's parameter description
+      for what is/isn't wired to actually route writes here yet.
+    Value: !Ref ContentS3Bucket
+  ContentS3BucketAccessRoleArn:
+    Condition: CreateContentS3BucketCond
+    Description: Role ARN Curlix's SaaS backend assumes (with ContentS3BucketExternalId) to read/write ContentS3BucketName.
+    Value: !GetAtt ContentS3BucketAccessRole.Arn
+  ContentS3BucketExternalId:
+    Condition: CreateContentS3BucketCond
+    Description: "The ExternalId ContentS3BucketAccessRole requires (echoed back for confirmation — matches what you set above)."
+    Value: !Ref ContentS3BucketExternalId
+  ContentDbSecurityGroupId:
+    Condition: CreateContentDbCond
+    Description: Security group on the Customer Curlix DB instance (ingress from AgentSecurityGroupId only).
+    Value: !Ref ContentDbSecurityGroup
+  NativeProxyListenerAddress:
+    Condition: EnableNativeProxyListenerCond
+    Description: >-
+      Internal NLB DNS name for the agent-hosted wire listener — register this host + port
+      NativeProxyListenerContainerPort in Administration -> Connectivity (driver
+      NativeProxyListenerDbType) so native clients resolve here instead of the shared gateway.curlix.io
+      gateway. Only reachable from inside this VPC (internal NLB, private subnets).
+    Value: !GetAtt NativeProxyListenerNlb.DNSName
+  K8sApiListenerAddress:
+    Condition: EnableK8sApiListenerCond
+    Description: >-
+      Internal NLB DNS name for the agent-hosted K8s API listener — register this host + port
+      K8sApiListenerContainerPort in Administration -> Connectivity (driver "kubernetes") so
+      `curlix k8s proxy` resolves here. Only reachable from inside this VPC (internal NLB, private
+      subnets).
+    Value: !GetAtt K8sApiListenerNlb.DNSName

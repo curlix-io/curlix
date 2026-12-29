@@ -1,0 +1,34 @@
+# Curlix Agent — demo / evaluation example values. NOT production.
+# The key is passed at install time, never committed:
+#
+#   helm upgrade --install curlix-agent ./deploy/helm/curlix-agent \
+#     --namespace curlix-demo --create-namespace \
+#     -f values-demo.yaml \
+#     --set connection.agentKey="<key-from-curlix>"
+#
+# Prefer values-production.yaml (existingSecret + NetworkPolicy) for
+# anything beyond a short-lived evaluation in an isolated namespace.
+replicaCount: 1
+image:
+  repository: ghcr.io/curlix-io/curlix
+  tag: "0.3.0" # pin to the verified release paired with this chart
+  pullPolicy: IfNotPresent
+logLevel: info
+connection:
+  agentKey: "" # supplied with --set above; do not commit a real key here
+  skipServerCertVerification: false # never disable TLS verification, even in a demo
+masking:
+  enabled: true
+  mode: best-effort
+agent:
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { cpu: 250m, memory: 256Mi }
+serviceAccount:
+  create: false
+  automountToken: false
+rbac:
+  create: false
+  scope: namespace
+networkPolicy:
+  enabled: false # demo convenience only; production example enables it

@@ -1,0 +1,47 @@
+version: 2
+
+project_name: curlix
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: curlix
+    main: ./cmd/curlix
+    binary: curlix
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w -X main.version={{.Version}} -X main.commit={{.Commit}}
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+
+archives:
+  - id: curlix
+    formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+
+checksum:
+  name_template: "checksums.txt"
+
+homebrew_casks:
+  - name: curlix
+    ids: [curlix]
+    repository:
+      owner: curlix-io
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    homepage: "https://github.com/curlix-io/curlix"
+    description: "Curlix: Agent (customer network) and Gateway (cloud) for governed native database, Kubernetes, and MCP access — one binary, role picked by the first argument (agent | gateway)."
+    binaries: [curlix]
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  use: github
+  sort: asc
+  filters:
+    exclude: ["^docs:", "^test:", "^chore:"]

@@ -1,0 +1,44 @@
+# Curlix Agent — canonical standalone config (nested schema).
+# Validate:  curlix agent --config curlix.yaml --validate --config examples/curlix/agent.yaml
+# Validate:  curlix agent --config curlix.yaml --validate --config examples/curlix/agent.yaml
+# Run:       CURLIX_AGENT_KEY=curlix://... curlix agent --config agent.yaml
+
+identity:
+  orgId: org-example
+  agentId: agent-example-1
+  # Secrets are references only — never inline values in YAML.
+  key: {env: CURLIX_AGENT_KEY}
+
+gateway:
+  addr: enroll.curlix.io:8010        # Gateway call-home endpoint (DNS unchanged)
+  dispatchAddr: gateway.curlix.io:8010
+
+agent:
+
+targets:
+  - name: main
+    addr: db.internal:5432
+    type: postgres
+    listen: ":15432"
+
+masking:
+  mode: strict
+  entities: [EMAIL_ADDRESS, US_SSN, CREDIT_CARD]
+
+observability:
+  logLevel: info
+  sessionReplayEnabled: true
+
+# Session recording + access grants (see docs/recording-and-grants.md).
+# Uncomment and set directories/tokens to enable; presence of a block
+# enables it unless enabled: false is explicit.
+# agent:
+#   recording:
+#     dir: /var/lib/curlix/recordings
+#     retention: 720h
+#   accessGrants:
+#     listen: "127.0.0.1:18091"
+#     dir: /var/lib/curlix/grants
+#     approverToken: {env: CURLIX_GRANT_APPROVER_TOKEN}
+#     requesterToken: {env: CURLIX_GRANT_REQUESTER_TOKEN}
+#     resources: [demo-api]

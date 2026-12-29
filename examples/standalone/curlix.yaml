@@ -1,0 +1,13 @@
+# Standalone Curlix Sidecar configuration (default role; no Gateway,
+# Agent call-home, or control plane).
+# This example is local-only; use a real CA and strict TLS settings in production.
+# Validate: curlix sidecar --config examples/standalone/curlix.yaml --validate
+# Run:      curlix sidecar --config examples/standalone/curlix.yaml
+agent:
+  dbType: postgres
+  listen: 127.0.0.1:15432
+  upstream: 127.0.0.1:5432
+masking:
+  mode: strict
+env:
+  CURLIX_AGENT_PII_OVERLAY: '{"email":"[REDACTED:EMAIL]"}'

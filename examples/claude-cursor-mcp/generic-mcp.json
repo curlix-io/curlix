@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "curlix": {
+      "type": "http",
+      "url": "https://<your-curlix-host>/api/v1/mcp"
+    }
+  }
+}

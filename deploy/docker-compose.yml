@@ -1,0 +1,215 @@
+# Run curlix-agent next to your network egress. Configured maskers run in the agent process for
+# supported, successfully parsed result values. Client requests and unsupported or unparseable
+# best-effort paths may be relayed unchanged. Point CURLIX_AGENT_UPSTREAM at the target database; see
+# ../REDACTION.md for the precise masking and data-flow boundaries.
+#
+#   cd curlix/deploy
+#   CURLIX_AGENT_UPSTREAM=db.internal:5432 docker compose up -d
+#   psql "postgres://user:pass@localhost:15432/appdb"
+#
+# agent is the unified binary: it co-hosts the native protocol proxy (started below whenever CURLIX_AGENT_UPSTREAM
+# is set — the same masking pipeline the plain curlix-agent binary runs) and, once
+# CURLIX_AGENT_GATEWAY is also set, dials out to a Agent Gateway for AWS/k8s tool dispatch —
+# no separate agent container needed for a deployment that wants both. Leave
+# CURLIX_AGENT_GATEWAY unset to run the native protocol proxy alone.
+#
+# PII masking is on by default via Microsoft Presidio (analyzer + anonymizer, below). agent calls
+# Presidio's "analyze"/"anonymize" HTTP endpoints over the compose network; any other service
+# exposing that same shape also works —
+# override CURLIX_AGENT_MASK_ANALYZE_URL / CURLIX_AGENT_MASK_ANONYMIZE_URL to point elsewhere, or set both
+# to empty to run as a governed passthrough with no content masking.
+#
+# labeller is an optional add-on behind its own Compose profile, since it needs external services
+# this repo doesn't ship (an LLM endpoint + control-plane pii-path-labels URL) — `docker compose up
+# -d` alone still starts only agent+Presidio (3 containers). Bring it in with:
+#   docker compose --profile labeller up -d
+name: curlix
+
+services:
+  agent:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["agent"]
+    container_name: curlix-agent
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,mode=1777
+      - /home/curlix:rw,noexec,nosuid,uid=10001,gid=10001,mode=755
+    depends_on:
+      presidio-analyzer:
+        condition: service_healthy
+      presidio-anonymizer:
+        condition: service_healthy
+    environment:
+      # Native protocol proxy (co-hosted — internal/config's Agent.WireProxyEnabled()):
+      - CURLIX_AGENT_DB_TYPE=${CURLIX_AGENT_DB_TYPE:-postgres}
+      - CURLIX_AGENT_LISTEN=:15432
+      - CURLIX_AGENT_UPSTREAM=${CURLIX_AGENT_UPSTREAM:?set the database host:port}
+      # Remote masker, Presidio by default (set both to empty to disable):
+      - CURLIX_AGENT_MASK_ANALYZE_URL=${CURLIX_AGENT_MASK_ANALYZE_URL:-http://presidio-analyzer:3000/analyze}
+      - CURLIX_AGENT_MASK_ANONYMIZE_URL=${CURLIX_AGENT_MASK_ANONYMIZE_URL:-http://presidio-anonymizer:3000/anonymize}
+      - CURLIX_AGENT_MASK_LANGUAGE=${CURLIX_AGENT_MASK_LANGUAGE:-en}
+      # Entities sent to /analyze. Empty falls back to a low-cost regex/rule-based set (no spaCy
+      # inference); add NER-backed types (PERSON, LOCATION, ORGANIZATION, NRP) only if you need
+      # them — they're expensive and prone to false positives on ordinary business data.
+      - CURLIX_AGENT_MASK_ENTITIES=${CURLIX_AGENT_MASK_ENTITIES:-}
+      # Known-safe false positives; regex flags are only sent when match mode is "regex".
+      - CURLIX_AGENT_MASK_ALLOW_LIST=${CURLIX_AGENT_MASK_ALLOW_LIST:-}
+      - CURLIX_AGENT_MASK_ALLOW_LIST_MATCH=${CURLIX_AGENT_MASK_ALLOW_LIST_MATCH:-exact}
+      - CURLIX_AGENT_MASK_REGEX_FLAGS=${CURLIX_AGENT_MASK_REGEX_FLAGS:-}
+      # Per-entity /anonymize strategies (Presidio "anonymizers" object, JSON). Empty replaces every
+      # detected span with "[redacted]"; override to keep partial info, e.g.:
+      #   {"US_SSN":{"type":"mask","masking_char":"*","chars_to_mask":5,"from_end":false}}
+      - CURLIX_AGENT_MASK_ANONYMIZERS=${CURLIX_AGENT_MASK_ANONYMIZERS:-}
+      # Custom PII types via Presidio's ad_hoc_recognizers (sent on every /analyze call) — the
+      # supported way to detect org-specific patterns (e.g. an internal account-number format)
+      # without building and hosting a custom Presidio analyzer image. Presidio's own
+      # recognizer_registry.recognizers YAML shape; see ./recognizers.example.yaml. Local dev:
+      # mount a file and set CURLIX_AGENT_MASK_RECOGNIZERS_FILE (below), pointed at
+      # ./recognizers.example.yaml (mounted at /etc/gateway/recognizers.yaml). Production
+      # (ECS/Fargate): set CURLIX_AGENT_MASK_RECOGNIZERS_YAML with the YAML content inline instead —
+      # see docs/design/curlix-custom-pii-recognizers.md for the SSM Parameter Store wiring.
+      # CURLIX_AGENT_MASK_RECOGNIZERS_YAML takes priority over the file when both are set. Unset by
+      # default (no custom recognizers).
+      - CURLIX_AGENT_MASK_RECOGNIZERS_YAML=${CURLIX_AGENT_MASK_RECOGNIZERS_YAML:-}
+      - CURLIX_AGENT_MASK_RECOGNIZERS_FILE=${CURLIX_AGENT_MASK_RECOGNIZERS_FILE:-}
+      # best-effort (default) forwards a value unmasked if Presidio errors/is unreachable. strict
+      # fails rows containing eligible free-text when endpoints are missing/unavailable and analyzes
+      # short values too. It cannot prevent detection misses or mask parser pass-through messages.
+      - CURLIX_AGENT_MASK_MODE=${CURLIX_AGENT_MASK_MODE:-best-effort}
+      # Column overlay (off by default): JSON map of column name -> replacement token.
+      - CURLIX_AGENT_PII_OVERLAY=${CURLIX_AGENT_PII_OVERLAY:-}
+      # Agent Gateway call-home (optional — AWS/k8s tool dispatch, internal/agent). Leave
+      # CURLIX_AGENT_GATEWAY unset to run the native protocol proxy alone with no outbound gateway dial.
+      - CURLIX_AGENT_GATEWAY=${CURLIX_AGENT_GATEWAY:-}
+      - CURLIX_AGENT_ORG_ID=${CURLIX_AGENT_ORG_ID:-}
+      - CURLIX_AGENT_ID=${CURLIX_AGENT_ID:-}
+      - CURLIX_AGENT_TOKEN=${CURLIX_AGENT_TOKEN:-}
+      - CURLIX_AGENT_AWS_REGION=${CURLIX_AGENT_AWS_REGION:-}
+      - CURLIX_AGENT_K8S_KUBECONFIG=${CURLIX_AGENT_K8S_KUBECONFIG:-}
+      - CURLIX_AGENT_K8S_CONTEXT=${CURLIX_AGENT_K8S_CONTEXT:-}
+    volumes:
+      # Mounted so CURLIX_AGENT_MASK_RECOGNIZERS_FILE (above) can point at it; harmless if unused.
+      - ./recognizers.example.yaml:/etc/gateway/recognizers.yaml:ro
+    ports:
+      - "15432:15432"
+
+  # Presidio Analyzer: NLP-based PII detection (POST /analyze). Holds a spaCy model in memory; the
+  # heavyweight half of the pair. Image/version per Microsoft's releases:
+  # https://github.com/microsoft/presidio/releases
+  #
+  # The official image's entrypoint only reads WORKERS/PORT (`gunicorn -w $WORKERS -b 0.0.0.0:$PORT
+  # app:create_app()`) — threads/preload_app/timeout need a mounted Gunicorn config, so the command
+  # is overridden to load one. workers=2 needs preload_app=True or each worker loads its own ~750MB
+  # spaCy model copy at startup instead of sharing the master's via copy-on-write. cpu/memory limits
+  # below are sized for that same worker count.
+  presidio-analyzer:
+    image: mcr.microsoft.com/presidio-analyzer:${PRESIDIO_VERSION:-2.2.362}
+    container_name: curlix-presidio-analyzer
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,mode=1777
+    environment:
+      # Upstream Presidio image's own default user is not pinned here; it runs as
+      # arbitrary UID 10001, so HOME points at the writable tmpfs and bytecode writes
+      # into the read-only image are disabled. If a future upstream image cannot run
+      # as an arbitrary UID, relax user/read_only on the two Presidio services only.
+      - HOME=/tmp
+      - PYTHONDONTWRITEBYTECODE=1
+    command: ["gunicorn", "-c", "/gunicorn.conf.py", "app:create_app()"]
+    volumes:
+      - ./presidio-analyzer-gunicorn.conf.py:/gunicorn.conf.py:ro
+    cpus: "2.5"
+    mem_limit: "2048m"
+    mem_reservation: "1024m"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 3s
+      start_period: 30s
+      retries: 3
+
+  # Presidio Anonymizer: string substitution on the analyzer's detected spans (POST /anonymize). No
+  # ML model, negligible resource cost — same Gunicorn-config-override rationale as the analyzer
+  # above.
+  presidio-anonymizer:
+    image: mcr.microsoft.com/presidio-anonymizer:${PRESIDIO_VERSION:-2.2.362}
+    container_name: curlix-presidio-anonymizer
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,mode=1777
+    environment:
+      # Upstream Presidio image's own default user is not pinned here; it runs as
+      # arbitrary UID 10001, so HOME points at the writable tmpfs and bytecode writes
+      # into the read-only image are disabled. If a future upstream image cannot run
+      # as an arbitrary UID, relax user/read_only on the two Presidio services only.
+      - HOME=/tmp
+      - PYTHONDONTWRITEBYTECODE=1
+    command: ["gunicorn", "-c", "/gunicorn.conf.py", "app:create_app()"]
+    volumes:
+      - ./presidio-anonymizer-gunicorn.conf.py:/gunicorn.conf.py:ro
+    cpus: "2.0"
+    mem_limit: "1024m"
+    mem_reservation: "512m"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 3s
+      start_period: 30s
+      retries: 3
+
+  # curlix-agent-labeller: periodic AI-based path-label scan job (docs/AI_PATH_LABELLING_DESIGN.md).
+  # Not part of `make build`/the default profile — only starts with
+  # `docker compose --profile labeller up -d`. Needs its own read-only DSN into the target
+  # database (CURLIX_AGENT_LABELLER_DSN) plus an LLM completion endpoint; both are required and have
+  # no default, so this profile is opt-in even when explicitly requested.
+  labeller:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["agent"]
+    container_name: curlix-agent-labeller
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,mode=1777
+      - /home/curlix:rw,noexec,nosuid,uid=10001,gid=10001,mode=755
+    profiles:
+      - labeller
+    environment:
+      # No ${VAR:?...} required-var checks here — Compose interpolates every service's environment
+      # up front regardless of active profiles, so a required var on this opt-in service would
+      # break `docker compose up` even when --profile labeller isn't passed. labeller.go's own
+      # validate() already checks these at startup and fails fast with the same env var names.
+      - CURLIX_AGENT_ORG_ID=${CURLIX_AGENT_ORG_ID:-}
+      - CURLIX_AGENT_TOKEN=${CURLIX_AGENT_TOKEN:-}
+      - CURLIX_AGENT_LABELLER_DB_TYPE=${CURLIX_AGENT_LABELLER_DB_TYPE:-postgres}
+      - CURLIX_AGENT_LABELLER_DSN=${CURLIX_AGENT_LABELLER_DSN:-}
+      - CURLIX_AGENT_LABELLER_DATABASE=${CURLIX_AGENT_LABELLER_DATABASE:-}
+      - CURLIX_AGENT_LABELLER_TABLES=${CURLIX_AGENT_LABELLER_TABLES:-}
+      - CURLIX_AGENT_LABELLER_LLM_ENDPOINT=${CURLIX_AGENT_LABELLER_LLM_ENDPOINT:-}
+      - CURLIX_AGENT_LABELLER_LLM_API_KEY=${CURLIX_AGENT_LABELLER_LLM_API_KEY:-}
+      - CURLIX_AGENT_LABELLER_LLM_CATEGORIES=${CURLIX_AGENT_LABELLER_LLM_CATEGORIES:-}
+      - CURLIX_AGENT_LABELLER_LLM_MIN_CONFIDENCE=${CURLIX_AGENT_LABELLER_LLM_MIN_CONFIDENCE:-0.5}
+      - CURLIX_AGENT_LABELLER_MAX_SAMPLES=${CURLIX_AGENT_LABELLER_MAX_SAMPLES:-}
+      - CURLIX_AGENT_LABELLER_MAX_OBJECTS_PER_SCAN=${CURLIX_AGENT_LABELLER_MAX_OBJECTS_PER_SCAN:-}
+      - CURLIX_AGENT_LABELLER_RESCAN_INTERVAL_SECONDS=${CURLIX_AGENT_LABELLER_RESCAN_INTERVAL_SECONDS:-}
+      - CURLIX_AGENT_LABELLER_SCAN_INTERVAL_SECONDS=${CURLIX_AGENT_LABELLER_SCAN_INTERVAL_SECONDS:-3600}
+      - CURLIX_AGENT_PATH_LABEL_URL=${CURLIX_AGENT_PATH_LABEL_URL:-}
+      - CURLIX_AGENT_PATH_LABEL_TOKEN=${CURLIX_AGENT_PATH_LABEL_TOKEN:-}

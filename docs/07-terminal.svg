@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" role="img" aria-label="Terminal: local demo passes, governed query returns masked values, unproven lineage fails closed.">
+<defs><style>
+.t{font:700 30px Inter,ui-sans-serif,system-ui,sans-serif;fill:#111111}.s{font:400 16px Inter,ui-sans-serif,system-ui,sans-serif;fill:#666666}
+.m{font:500 19px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#f5f5f5}.d{font:500 19px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#a3a3a3}.b{font:700 19px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#ffffff}
+.l{opacity:0;animation:show 12s linear infinite}.l1{animation-delay:.2s}.l2{animation-delay:1.2s}.l3{animation-delay:2.2s}.l4{animation-delay:3.4s}.l5{animation-delay:4.6s}.l6{animation-delay:5.6s}.l7{animation-delay:6.4s}.l8{animation-delay:7.2s}.l9{animation-delay:8.6s}.l10{animation-delay:9.8s}
+@keyframes show{0%{opacity:0}4%,88%{opacity:1}96%,100%{opacity:0}}
+.cur{animation:blink 1s steps(1) infinite}@keyframes blink{50%{opacity:0}}
+@media(prefers-reduced-motion:reduce){.l{opacity:1;animation:none}.cur{animation:none}}
+</style></defs>
+<rect width="1200" height="520" rx="24" fill="#ffffff" stroke="#e5e5e5"/>
+<text x="48" y="58" class="t">Run it. Query it. Raw values stay out.</text>
+<text x="48" y="88" class="s">Sample governed session — configured masking on supported paths</text>
+<g transform="translate(48 116)"><rect width="1104" height="356" rx="18" fill="#111111"/>
+<circle cx="30" cy="30" r="7" fill="#ffffff"/><circle cx="56" cy="30" r="7" fill="#a3a3a3"/><circle cx="82" cy="30" r="7" fill="#525252"/>
+<text x="112" y="37" class="d">curlix — terminal</text><line x1="0" y1="56" x2="1104" y2="56" stroke="#333333"/>
+<text x="28" y="96" class="m l l1">$ docker compose -f docker-compose.hosted.yml up -d</text>
+<text x="28" y="128" class="d l l2">gateway + agent + seeded demo database running</text>
+<text x="28" y="168" class="m l l3">curlix=&gt; SELECT email AS contact, upper(full_name) AS person</text>
+<text x="124" y="196" class="m l l4">FROM customers LIMIT 2;</text>
+<text x="28" y="232" class="d l l5"> contact  |  person</text>
+<text x="28" y="260" class="b l l6"> [email]  |  [name]</text>
+<text x="28" y="288" class="b l l7"> [email]  |  [name]</text>
+<text x="28" y="316" class="d l l8">(2 rows) · raw values absent</text>
+<text x="28" y="348" class="m l l9">curlix=&gt; SELECT * FROM customers;  <tspan class="d">— lineage unproven: fail closed</tspan></text>
+<rect x="1048" y="330" width="11" height="22" fill="#ffffff" class="cur l l10"/>
+</g></svg>

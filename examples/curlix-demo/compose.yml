@@ -1,0 +1,67 @@
+# Curlix one-command demo stack. Podman Compose and Docker Compose
+# compatible; run it through ./run.sh (or `make curlix-demo` from the repo
+# root), which picks whichever compose CLI is installed and tears the
+# stack down afterwards.
+name: curlix-curlix-demo
+
+services:
+  db:
+    image: docker.io/library/postgres:16-alpine
+    environment:
+      POSTGRES_USER: demo
+      POSTGRES_PASSWORD: demo
+      POSTGRES_DB: appdb
+    volumes:
+      - ./seed.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U demo -d appdb"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  # Seeded upstream demo API (raw dummy data).
+  api:
+    build:
+      context: ../..
+      dockerfile: examples/curlix-demo/Dockerfile
+    command: ["serve-api"]
+    environment:
+      DEMO_API_LISTEN: ":8080"
+
+  # Product Curlix Agent running agent.httpListeners (curlix.yaml):
+  # caller identity, safety rules, masking, held writes.
+  agent:
+    build:
+      context: ../..
+      dockerfile: examples/curlix-demo/Dockerfile
+    entrypoint: ["/usr/local/bin/curlix", "agent", "--config", "/etc/curlix/curlix.yaml"]
+    environment:
+      DEMO_READER_TOKEN: "demo-reader-token-0001"
+      DEMO_WRITER_TOKEN: "demo-writer-token-0001"
+      DEMO_APPROVER_TOKEN: "demo-approver-token-0001"
+    volumes:
+      - ./curlix.yaml:/etc/curlix/curlix.yaml:ro
+    depends_on:
+      - api
+
+  # Asserted runner: DB alias/transform/SELECT * via real
+  # dbquery.Execute + strict MaskingPlan, then HTTP mask/block/hold via
+  # the demo harness. Exits non-zero on the first failed assertion.
+  demo:
+    build:
+      context: ../..
+      dockerfile: examples/curlix-demo/Dockerfile
+    command: ["assert"]
+    environment:
+      DEMO_DB_HOST: "db:5432"
+      DEMO_DB_NAME: "appdb"
+      DEMO_DB_USER: "demo"
+      DEMO_DB_PASSWORD: "demo"
+      DEMO_API_URL: "http://api:8080"
+      DEMO_LISTENER_URL: "http://agent:8081"
+    # Plain list form for podman-compose compatibility; the runner itself
+    # retries until the database and harness answer.
+    depends_on:
+      - db
+      - api
+      - agent

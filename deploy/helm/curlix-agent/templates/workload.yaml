@@ -1,0 +1,402 @@
+{{ include "curlix-agent.validate" . }}
+{{- $stateless := eq (include "curlix-agent.stateless" .) "true" }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "curlix-agent.fullname" . }}
+  labels:
+    {{- include "curlix-agent.labels" . | nindent 4 }}
+spec:
+  # Plain Deployment — the agent never persists identity to a volume.
+  # Two identity models:
+  #   - connection.agentKey set (stateless mode): the agent presents this same reusable bearer
+  #     credential fresh on every boot (CURLIX_AGENT_KEY) — nothing to persist at all, see
+  #     docs/design/kubernetes-access-broker.md §12.1.
+  #   - connection.agentKey unset (default, mTLS): the agent self-issues a client cert on first
+  #     enrollment via the one-time CURLIX_AGENT_ENROLLMENT_TOKEN, held only in an in-pod emptyDir —
+  #     a pod restart re-enrolls with a fresh token rather than recovering the prior cert.
+  #     Set connection.agentKey instead if frequent restarts
+  #     burning enrollment tokens becomes a real operational problem, or use CURLIX_AGENT_IAM_AUTH
+  #     (mint a fresh enroll token from ambient AWS identity every restart, EKS/IRSA-friendly, see
+  #     the main curlix repo's README) as a third option that needs no chart change at all.
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "curlix-agent.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "curlix-agent.selectorLabels" . | nindent 8 }}
+      annotations:
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "curlix-agent.serviceAccountName" . }}
+      automountServiceAccountToken: {{ or .Values.serviceAccount.automountToken .Values.k8sApi.enabled .Values.k8sExec.enabled }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if and (not (include "curlix-agent.hasCaBundle" .)) .Values.gateway.enrollAddr }}
+      initContainers:
+        - name: fetch-ca-certificate
+          # curlimages/curl doesn't ship openssl; s_client needs a real openssl CLI.
+          image: alpine/openssl:3.5.10
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              echo "Fetching CA certificate from {{ .Values.gateway.enrollAddr }}"
+              openssl s_client -connect {{ .Values.gateway.enrollAddr }} -showcerts </dev/null 2>/tmp/s_client.err | \
+                awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/{print; if(/-----END CERTIFICATE-----/) exit}' > /ca-fetch/ca.pem
+              if ! grep -q "BEGIN CERTIFICATE" /ca-fetch/ca.pem; then
+                echo "✗ Failed to fetch a CA certificate from {{ .Values.gateway.enrollAddr }}:" >&2
+                cat /tmp/s_client.err >&2
+                exit 1
+              fi
+              echo "✓ CA certificate fetched"
+              cat /ca-fetch/ca.pem
+          volumeMounts:
+            - name: ca-fetch
+              mountPath: /ca-fetch
+            - name: tmp
+              mountPath: /tmp
+      {{- end }}
+      containers:
+        - name: curlix-agent
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["agent"] 
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          envFrom:
+            - secretRef:
+                name: {{ include "curlix-agent.fullname" . }}
+          env:
+            {{- if .Values.connection.existingSecret.name }}
+            # Identity from an operator-managed Secret; overrides envFrom.
+            # CURLIX_AGENT_TOKEN carries the same DSN for the masking-overlay
+            # poll path that reads it directly (see secret.yaml).
+            - name: CURLIX_AGENT_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.connection.existingSecret.name }}
+                  key: {{ .Values.connection.existingSecret.key }}
+            - name: CURLIX_AGENT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.connection.existingSecret.name }}
+                  key: {{ .Values.connection.existingSecret.key }}
+            {{- end }}
+            - name: CURLIX_AGENT_LOG_LEVEL
+              value: {{ .Values.logLevel | quote }}
+            - name: CURLIX_AGENT_ID
+              value: {{ include "curlix-agent.agentId" . | quote }}
+            {{- if not $stateless }}
+            - name: CURLIX_AGENT_TLS_DIR
+              value: "/var/lib/gateway/tls"
+            {{- end }}
+            {{- if .Values.gateway.enabled }}
+            - name: CURLIX_AGENT_GATEWAY_AGENT_ID
+              value: {{ include "curlix-agent.agentId" . | quote }}
+            - name: CURLIX_AGENT_GATEWAY_TARGETS
+              value: {{ .Values.gateway.targetsJson | quote }}
+            - name: CURLIX_AGENT_GATEWAY_MAX_SESSIONS
+              value: {{ .Values.gateway.maxSessions | quote }}
+            {{- if not $stateless }}
+            - name: CURLIX_AGENT_GATEWAY_TLS_DIR
+              value: "/var/lib/gateway/gateway-tls"
+            {{- end }}
+            {{- end }}
+            {{- if .Values.nativeProxy.enabled }}
+            - name: CURLIX_AGENT_MODE
+              value: {{ .Values.nativeProxy.mode | quote }}
+            - name: CURLIX_AGENT_AGENT_ID
+              value: {{ include "curlix-agent.agentId" . | quote }}
+            {{- if eq .Values.nativeProxy.mode "tunnel" }}
+            - name: CURLIX_AGENT_NATIVE_MTLS_TLS_DIR
+              value: "/var/lib/gateway/wire-mtls-tls"
+            {{- if .Values.nativeProxy.serverName }}
+            - name: CURLIX_AGENT_NATIVE_MTLS_SERVER_NAME
+              value: {{ .Values.nativeProxy.serverName | quote }}
+            {{- end }}
+            {{- if .Values.nativeProxy.skipServerCertVerification }}
+            - name: CURLIX_AGENT_NATIVE_MTLS_INSECURE
+              value: "true"
+            {{- end }}
+            {{- if not .Values.k8sApi.enabled }}
+            {{/* internal/agent/nativeproxy/k8sstream.go (curlix-io/curlix) handles a tunnel-mode
+                 "kubernetes" wire target independently of k8sApi below — it needs its own
+                 CURLIX_AGENT_K8S_CLIENT_TLS_CERT_PEM/_KEY_PEM and errors out without one. This chart
+                 only ever generates that cert when k8sApi.enabled=true (a separate, unrelated
+                 feature: the agent's own in-cluster kubectl-facing listener), so a
+                 nativeProxy-tunnel-only deployment had no way to serve the kubernetes wire target at
+                 all. Fall back to the agent's own CURLIX_AGENT_K8S_CLIENT_TLS_SELF_SIGNED escape
+                 hatch (see k8sstream.go) rather than duplicating k8sApi's cert-generation logic
+                 here for a feature this deployment didn't ask to enable. */}}
+            - name: CURLIX_AGENT_K8S_CLIENT_TLS_SELF_SIGNED
+              value: "true"
+            {{- end }}
+            {{- else if eq .Values.nativeProxy.mode "listener" }}
+            - name: CURLIX_AGENT_DB_TYPE
+              value: {{ .Values.nativeProxy.listener.dbType | quote }}
+            - name: CURLIX_AGENT_UPSTREAM
+              value: {{ .Values.nativeProxy.listener.upstreamAddr | quote }}
+            - name: CURLIX_AGENT_LISTEN
+              value: {{ printf ":%s" (include "curlix-agent.nativeListenerPort" .) | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.k8sApi.enabled }}
+            - name: CURLIX_AGENT_K8S_API_LISTEN_ADDR
+              value: {{ printf ":%d" (.Values.k8sApi.containerPort | int) | quote }}
+            {{- if .Values.k8sApi.upstreamAddr }}
+            - name: CURLIX_AGENT_K8S_API_UPSTREAM_ADDR
+              value: {{ .Values.k8sApi.upstreamAddr | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if or .Values.k8sApi.enabled (and .Values.nativeProxy.enabled (eq .Values.nativeProxy.mode "tunnel")) }}
+            {{/* Same independence gap as CURLIX_AGENT_K8S_CLIENT_TLS_SELF_SIGNED above: serveK8sStream
+                 (tunnel-mode kubernetes wire target) needs its own credential exchange URL just
+                 like RunK8sAPIListener (k8sApi's standalone listener) does -- both read
+                 CURLIX_AGENT_K8S_CREDENTIAL_EXCHANGE_URL via the same NewHTTPK8sCredentialResolver.
+                 Wired for k8sApi and for tunnel mode alike. */}}
+            - name: CURLIX_AGENT_K8S_CREDENTIAL_EXCHANGE_URL
+              value: {{ printf "%s/api/v1/my-access/native/k8s-proxy-exchange" .Values.apiBaseUrl | quote }}
+            {{- end }}
+            {{- if .Values.k8sExec.enabled }}
+            - name: CURLIX_AGENT_K8S_KUBECONFIG
+              value: /var/lib/gateway/k8sexec-kubeconfig/config
+            - name: CURLIX_AGENT_K8S_CONTEXT
+              value: {{ .Values.k8sExec.contextName | default "in-cluster" | quote }}
+            {{- end }}
+            {{- if .Values.masking.enabled }}
+            - name: CURLIX_AGENT_MASK_ANALYZE_URL
+              value: "http://127.0.0.1:3000/analyze"
+            - name: CURLIX_AGENT_MASK_ANONYMIZE_URL
+              value: "http://127.0.0.1:3001/anonymize"
+            - name: CURLIX_AGENT_MASK_MODE
+              value: {{ .Values.masking.mode | quote }}
+            {{- if .Values.masking.entities }}
+            - name: CURLIX_AGENT_MASK_ENTITIES
+              value: {{ .Values.masking.entities | quote }}
+            {{- end }}
+            - name: CURLIX_AGENT_PII_OVERLAY_URL
+              value: {{ printf "%s/api/v1/my-access/native/pii-overlay" .Values.apiBaseUrl | quote }}
+            - name: CURLIX_AGENT_MASKING_METRICS_URL
+              value: {{ printf "%s/api/v1/my-access/native/masking-metrics" .Values.apiBaseUrl | quote }}
+            {{- /* CURLIX_AGENT_PII_OVERLAY_TOKEN/CURLIX_AGENT_MASKING_METRICS_TOKEN are not separate
+                   env vars — LoadNativeProxy's PIIOverlayToken/PIIRecognizersToken read CURLIX_AGENT_TOKEN
+                   directly (see secret.yaml's CURLIX_AGENT_TOKEN comment), which is already set from
+                   connection.agentKey above. */ -}}
+            {{- end }}
+            - name: CURLIX_AGENT_SESSION_REPLAY_ENABLED
+              value: {{ .Values.sessionReplayEnabled | quote }}
+            {{- if .Values.connection.skipServerCertVerification }}
+            - name: CURLIX_AGENT_INSECURE_TLS
+              value: "true"
+            {{- end }}
+            {{- if or (include "curlix-agent.hasCaBundle" .) .Values.gateway.enrollAddr }}
+            {{- if (include "curlix-agent.hasCaBundle" .) }}
+            - name: CURLIX_AGENT_CA_BUNDLE_PEM
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "curlix-agent.fullname" . }}-ca-bundle
+                  key: ca.pem
+            {{- else if .Values.gateway.enrollAddr }}
+            {{/* File path, not inline PEM content — CURLIX_AGENT_CA_BUNDLE_FILE (the agent reads
+                 this path at startup), never CURLIX_AGENT_CA_BUNDLE_PEM (which the agent treats
+                 as literal inline PEM bytes, not a path — see internal/config/config.go's
+                 pemFromEnv(inlineKey, fileKey)). */}}
+            - name: CURLIX_AGENT_CA_BUNDLE_FILE
+              value: /var/lib/gateway/ca-bundle/ca.pem
+            {{- end }}
+            {{- end }}
+          {{- if or .Values.k8sApi.enabled (and .Values.nativeProxy.enabled (eq .Values.nativeProxy.mode "listener")) }}
+          ports:
+            {{- if .Values.k8sApi.enabled }}
+            - name: k8s-api
+              containerPort: {{ .Values.k8sApi.containerPort }}
+            {{- end }}
+            {{- if and .Values.nativeProxy.enabled (eq .Values.nativeProxy.mode "listener") }}
+            - name: wire-listener
+              containerPort: {{ include "curlix-agent.nativeListenerPort" . }}
+            {{- end }}
+          {{- end }}
+          volumeMounts:
+            # Identity/TLS material: CURLIX_AGENT_TLS_DIR, CURLIX_AGENT_GATEWAY_TLS_DIR
+            # and CURLIX_AGENT_NATIVE_MTLS_TLS_DIR all live under /var/lib/gateway, so the
+            # emptyDir mounts there (always, not only in mTLS mode — tunnel mode writes its
+            # native-mTLS material under it even with an agent key). Nested mounts below
+            # (ca-bundle, k8sexec-kubeconfig) sit inside it.
+            - name: identity
+              mountPath: /var/lib/gateway
+            - name: tmp
+              mountPath: /tmp
+            - name: home
+              mountPath: /home/curlix
+            {{- if (include "curlix-agent.hasCaBundle" .) }}
+            - name: ca-bundle
+              mountPath: /var/lib/gateway/ca-bundle.pem
+              subPath: ca.pem
+              readOnly: true
+            {{- else if .Values.gateway.enrollAddr }}
+            - name: ca-fetch
+              mountPath: /var/lib/gateway/ca-bundle
+              readOnly: true
+            {{- end }}
+            {{- if .Values.k8sExec.enabled }}
+            - name: k8sexec-kubeconfig
+              mountPath: /var/lib/gateway/k8sexec-kubeconfig
+              readOnly: true
+            {{- end }}
+          {{- with .Values.agent.startupProbe }}
+          startupProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.agent.readinessProbe }}
+          readinessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.agent.livenessProbe }}
+          livenessProbe:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.agent.resources | nindent 12 }}
+        {{- if .Values.masking.enabled }}
+        - name: presidio-analyzer
+          image: {{ .Values.masking.analyzer.image | quote }}
+          securityContext:
+            {{- toYaml .Values.masking.securityContext | nindent 12 }}
+          env:
+            - name: HOME
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+          volumeMounts:
+            - name: presidio-analyzer-tmp
+              mountPath: /tmp
+          command:
+            - gunicorn
+            - -w
+            - "2"
+            - --threads
+            - "4"
+            - --timeout
+            - "120"
+            - --keep-alive
+            - "65"
+            - --preload
+            - -b
+            - 0.0.0.0:3000
+            - app:create_app()
+          ports:
+            - containerPort: 3000
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 3000
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 3000
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.masking.analyzer.resources | nindent 12 }}
+        - name: presidio-anonymizer
+          image: {{ .Values.masking.anonymizer.image | quote }}
+          command:
+            - gunicorn
+            - -w
+            - "2"
+            - --threads
+            - "4"
+            - --timeout
+            - "120"
+            - --keep-alive
+            - "65"
+            - --preload
+            - -b
+            - 0.0.0.0:3001
+            - app:create_app()
+          securityContext:
+            {{- toYaml .Values.masking.securityContext | nindent 12 }}
+          env:
+            - name: PORT
+              value: "3001"
+            - name: HOME
+              value: /tmp
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+          volumeMounts:
+            - name: presidio-anonymizer-tmp
+              mountPath: /tmp
+          ports:
+            - containerPort: 3001
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 3001
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 3001
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.masking.anonymizer.resources | nindent 12 }}
+        {{- end }}
+      volumes:
+        - name: identity
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: home
+          emptyDir: {}
+        {{- if .Values.masking.enabled }}
+        - name: presidio-analyzer-tmp
+          emptyDir: {}
+        - name: presidio-anonymizer-tmp
+          emptyDir: {}
+        {{- end }}
+        {{- if (include "curlix-agent.hasCaBundle" .) }}
+        - name: ca-bundle
+          secret:
+            secretName: {{ include "curlix-agent.fullname" . }}-ca-bundle
+        {{- else if .Values.gateway.enrollAddr }}
+        - name: ca-fetch
+          emptyDir: {}
+        {{- end }}
+        {{- if .Values.k8sExec.enabled }}
+        - name: k8sexec-kubeconfig
+          configMap:
+            name: {{ include "curlix-agent.fullname" . }}-k8sexec-kubeconfig
+        {{- end }}

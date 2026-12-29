@@ -1,0 +1,13 @@
+# Real curlix agent role (mongo mode), wired to a confirmed path-scoped label via
+# CURLIX_AGENT_PATH_LABEL_URL — see stub_control_plane.py.
+FROM golang:1.26 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY internal ./internal
+COPY cmd ./cmd
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -o /out/curlix ./cmd/curlix
+
+FROM gcr.io/distroless/static-debian12:nonroot
+COPY --from=build /out/curlix /usr/local/bin/curlix
+USER nonroot:nonroot
+ENTRYPOINT ["/usr/local/bin/curlix", "agent"]

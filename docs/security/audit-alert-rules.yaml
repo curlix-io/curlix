@@ -1,0 +1,28 @@
+# Audit alert thresholds — tune from baselines, record changes in AUDIT-ALERTS.md.
+# Configuration intent only; wiring to a pager is a separate approved step.
+rules:
+  - name: auth-failure-burst
+    window: 10m
+    threshold: 20
+    group_by: [identity]
+    severity: high
+  - name: cross-tenant-probing
+    window: 10m
+    threshold: 5
+    group_by: [identity]
+    severity: critical
+  - name: approval-anomaly
+    window: 1h
+    threshold: 1
+    group_by: [identity]
+    severity: high
+  - name: fail-closed-spike
+    window: 15m
+    threshold: 50
+    group_by: [tenant]
+    severity: medium
+  - name: audit-pipeline-gap
+    window: 5m
+    threshold: 1
+    group_by: [service]
+    severity: critical

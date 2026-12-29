@@ -1,0 +1,32 @@
+name: proof
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  proof-local:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.12"
+          check-latest: true
+      - name: fixture harnesses (slack, teams, mcp, idp, grpc, governance)
+        run: bash e2e/proof/run.sh all-local
+
+  proof-native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26.12"
+          check-latest: true
+      - name: native clients vs seeded databases
+        run: bash e2e/proof/run.sh native all

@@ -1,0 +1,29 @@
+title = "Curlix gitleaks config"
+
+[extend]
+useDefault = true
+
+# Narrow allowlist: test fixtures with dummy credentials/JWTs, example
+# placeholder bearer tokens, and identifier/constant false positives.
+# Real secrets in non-test code still fail the scan.
+[[allowlists]]
+description = "Test fixtures and example placeholders"
+paths = [
+  '''_test\.go$''',
+  '''^examples/http-listener/README\.md$''',
+]
+
+[[allowlists]]
+description = "Identifier and protocol-constant false positives"
+regexes = [
+  '''MarshalECPrivateKey''',
+  '''ed25519\.GenerateKey|GenerateKey''',
+  '''SCRAM-SHA-256-PLUS''',
+]
+
+[[allowlists]]
+description = "Example placeholder bearer tokens in http-listener README, absolute or relative scan path"
+targetRules = ["curl-auth-header"]
+paths = [
+  '''(^|/)examples/http-listener/README\.md$''',
+]

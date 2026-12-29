@@ -1,0 +1,20 @@
+apiVersion: v2
+name: curlix-agent
+description: >-
+  Curlix Agent — governed access agent (database wire-proxy, Kubernetes exec
+  broker, AWS reads) deployed in-cluster. The image is
+  ghcr.io/curlix-io/curlix. Same image and container shape as the
+  CloudFormation deploy (deploy/cloudformation in this repo); this chart is
+  an alternative install path for customers who'd rather run the agent as a Kubernetes workload
+  than a standalone Fargate task — most useful when the agent is meant to broker access to
+  the very cluster it runs in (see values.yaml `rbac`/`serviceAccount`).
+type: application
+version: 0.3.0
+appVersion: "0.3.0"
+home: https://curlix.io
+sources:
+  - https://github.com/curlix-io/curlix
+keywords:
+  - governed-access
+  - database-proxy
+  - kubernetes-broker

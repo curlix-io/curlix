@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 420" role="img" aria-labelledby="title desc">
+  <title id="title">Curlix data masking demo</title>
+  <desc id="desc">Sensitive email data is transformed into a redacted value by the gateway.</desc>
+  <style>
+    text{font-family:ui-sans-serif,system-ui,sans-serif}
+    .box{fill:#ffffff;stroke:#d4d4d4;stroke-width:2}
+    .gateway{fill:#111111}
+    .label{fill:#111111;font-size:25px;font-weight:700}
+    .sub{fill:#666666;font-size:19px}
+    .label-inv{fill:#ffffff;font-size:25px;font-weight:700}
+    .sub-inv{fill:#cccccc;font-size:19px}
+    .packet{fill:#111111;animation:travel 3s ease-in-out infinite}
+    .mask{animation:mask 3s ease-in-out infinite}
+    @keyframes travel{0%,20%{transform:translateX(0);opacity:0}35%{opacity:1}55%,100%{transform:translateX(430px);opacity:0}}
+    @keyframes mask{0%,48%{opacity:0}55%,100%{opacity:1}}
+    @media (prefers-reduced-motion: reduce){.packet{animation:none;opacity:0}.mask{animation:none;opacity:1}}
+  </style>
+  <rect width="1200" height="420" rx="24" fill="#ffffff" stroke="#e5e5e5"/>
+  <rect class="box" x="60" y="135" width="290" height="150" rx="18"/><text class="label" x="90" y="185">Private data</text><text class="sub" x="90" y="230">alice@example.com</text>
+  <rect class="gateway" x="455" y="105" width="290" height="210" rx="18"/><text class="label-inv" x="485" y="165">Curlix Gateway</text><text class="sub-inv" x="485" y="207">masking policy</text><text class="sub-inv" x="485" y="242">audit + governance</text>
+  <rect class="box" x="850" y="135" width="290" height="150" rx="18"/><text class="label" x="880" y="185">Safe response</text><text class="sub mask" x="880" y="230">alice@[REDACTED]</text>
+  <path d="M350 210h105M745 210h105" stroke="#bbbbbb" stroke-width="3"/><circle class="packet" cx="360" cy="210" r="7"/><circle class="packet" cx="755" cy="210" r="7"/>
+</svg>

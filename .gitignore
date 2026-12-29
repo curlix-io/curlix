@@ -1,0 +1,20 @@
+# Build output
+/dist/
+/bin/
+/curlix
+
+# Local Go build cache (kept in-tree for offline builds)
+/.gocache/
+/.gotoolchain/
+
+# Test / coverage artifacts
+*.out
+coverage.txt
+coverage.html
+
+# Editor / OS
+.DS_Store
+*.swp
+
+# Local before/after test reports
+/test-results/

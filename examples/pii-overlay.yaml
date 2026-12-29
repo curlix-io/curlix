@@ -1,0 +1,28 @@
+# Example CURLIX_AGENT_PII_OVERLAY_FILE — column name -> replacement token, matched
+# case-insensitively. Copy this, edit the columns you have, and point the agent at it:
+#
+#   CURLIX_AGENT_PII_OVERLAY_FILE=./examples/pii-overlay.yaml \
+#   CURLIX_AGENT_UPSTREAM=db.internal:5432 \
+#   go run ./cmd/curlix agent
+#
+# No Presidio, no Docker, no network calls — this layer only matches by column name (see the
+# masking pipeline in README.md for how it composes with the content-detection layer).
+#
+# Each column's value is either a plain string (full-value replacement, as below) or a partial_mask
+# rule. The partial_mask: true form keeps the last 4 characters and masks the rest. The
+# parameterized form can set keep_chars (1-128 Unicode characters), mask_char (one printable ASCII character), and
+# keep_from (start or end). Short values are always masked completely. Only this file form supports
+# partial-mask rules; the inline CURLIX_AGENT_PII_OVERLAY env var stays string-only.
+email: "[redacted]"
+ssn: "[redacted]"
+phone: "[redacted]"
+credit_card:
+  partial_mask:
+    keep_chars: 4
+    mask_char: "*"
+    keep_from: end
+phone_last3:
+  partial_mask:
+    keep_chars: 3
+    mask_char: "X"
+    keep_from: start

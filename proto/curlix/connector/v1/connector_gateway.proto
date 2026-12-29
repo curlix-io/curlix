@@ -1,0 +1,237 @@
+// Call-home (connection-reversal) contract for a Curlix Agent.
+//
+// WHY THIS SHAPE: an agent that runs inside a customer environment must NOT expose any
+// inbound port (enterprises only allow egress). So the agent DIALS OUT to the SaaS and
+// holds a single long-lived bidirectional stream open. The SaaS pushes WorkAssignments DOWN
+// that already-open stream; the agent executes locally and streams WorkEvents back UP.
+//
+// Today the same agent binary can run anywhere (customer network / SaaS-side) and "call home" to
+// the gateway. Tomorrow it is installed in the customer account with a local read-only IAM
+// role — no contract change, just a different deployment location.
+//
+// Transport: mTLS is the hardened path. The agent first calls `Enroll` over a server-TLS
+// channel using a one-time enrollment token to obtain a client certificate whose SAN encodes
+// its identity (spiffe://curlix.agent/tenant/<tenant>/agent/<id>), then opens `Connect`
+// with that client cert. Bearer-token-over-TLS remains supported for non-mTLS deployments.
+// The browser never speaks this — the SaaS chat API bridges dispatched runs to the UI over SSE.
+//
+// CONTRACT: this is a versioned service boundary (the Curlix Gateway API). The `v1` in the
+// package is part of the wire identity. Only backward-compatible (additive) changes are allowed
+// within `v1`; field numbers are permanent (use `reserved` when removing one); breaking changes go
+// in a new `curlix.connector.v2` package. NOTE: this contract imports `curlix.agent.v1`, so a
+// breaking change there breaks this too. CI (`buf breaking`) enforces both. See proto/README.md.
+//
+// Regenerate Python stubs with: scripts/gen_agent_grpc.sh
+syntax = "proto3";
+
+package curlix.connector.v1;
+
+import "curlix/agent/v1/agent_runner.proto";
+
+// ConnectorGateway lives on the SaaS side. Agents are CLIENTS that connect to it.
+service ConnectorGateway {
+  // The agent opens this stream and keeps it open. Multiplexes many concurrent agent
+  // runs over the one connection, keyed by run_id.
+  rpc Connect(stream ConnectorMessage) returns (stream GatewayMessage);
+
+  // Bootstrap mTLS: exchange a one-time enrollment token + CSR for a signed client cert.
+  // Called over a server-TLS channel (no client cert yet). Single-use; the returned cert's
+  // SAN binds the agent's tenant/agent identity for all later Connect calls.
+  rpc Enroll(EnrollRequest) returns (EnrollResponse);
+
+  // Cheap unary check the agent SHOULD call before opening the full Connect stream, so the
+  // gateway can say "not yet" (draining for a redeploy, rate-limited, revoked) without the
+  // agent paying for a full stream handshake first. Advisory only: this is additive to the
+  // v1 contract, so an agent build that predates it (or a gateway that predates it) can skip
+  // straight to Connect — the gateway still enforces revocation etc. there regardless. See
+  // docs/design/curlix-masking-architecture.md §10.
+  rpc PreConnect(PreConnectRequest) returns (PreConnectResponse);
+
+  // Proactively refresh the client cert BEFORE it expires, authenticated by the current
+  // still-valid cert on the mTLS channel — unlike Enroll, no enrollment token is needed. Callers
+  // should invoke this well ahead of expiry (independent of the Connect stream's own lifecycle,
+  // since a long-lived process may never actually reconnect) so the agent's identity never
+  // lapses to the point where it needs a human to mint a fresh one-time token. Requires mTLS
+  // (the caller's client cert on the channel IS the identity proof); bearer-mode agents have
+  // nothing to renew this way. See docs/design/curlix-masking-architecture.md §10.8.
+  rpc Renew(RenewRequest) returns (RenewResponse);
+
+  // Metadata discovery: delegated to the agent so schema queries execute locally in the
+  // customer network via the existing Connect stream (not via direct SaaS connections).
+  // Used by the metadata explorer to populate table/column lists. The gateway routes unary
+  // DescribeDatabaseConnection calls through the stream by wrapping them as MetadataDiscoveryRequest
+  // and waiting for MetadataDiscoveryResponse from the same agent that was dispatched to.
+  rpc DescribeDatabaseConnection(DescribeDatabaseConnectionRequest) returns (DescribeDatabaseConnectionResponse);
+}
+
+// ---- Enrollment (mTLS bootstrap) ----
+
+message EnrollRequest {
+  string enrollment_token = 1; // one-time secret minted by an operator
+  string tenant_id = 2;        // must match the token's bound tenant
+  string connector_id = 3;     // must match the token's bound agent
+  string csr_pem = 4;          // PEM-encoded PKCS#10 CSR (agent keeps the private key)
+  string agent_id = 5;         // optional: named agent (agents_store.py) this enrollment pack was
+                               // minted for. Empty = the org's default agent, preserving today's
+                               // one-agent-per-org behavior. Bound at mint time (operator's
+                               // choice), not trusted from the agent's own runtime claim.
+}
+
+message EnrollResponse {
+  string client_cert_pem = 1;       // signed leaf cert (identity in SAN URI)
+  string ca_bundle_pem = 2;         // CA chain the agent trusts for the gateway
+  int64 not_after_unix = 3;         // cert expiry (agent re-enrolls before this)
+}
+
+// ---- Proactive renewal (mTLS-authenticated, no enrollment token) ----
+
+message RenewRequest {
+  string csr_pem = 1; // fresh CSR for a new keypair; identity comes from the mTLS channel's
+                       // current cert, not from any field in this message
+}
+
+message RenewResponse {
+  string client_cert_pem = 1; // freshly signed leaf cert (same identity as the calling cert)
+  string ca_bundle_pem = 2;   // CA chain the agent trusts for the gateway
+  int64 not_after_unix = 3;   // new cert expiry
+}
+
+// ---- Pre-connect admission ----
+
+// Identity fields mirror Register. In mTLS mode the client cert (already presented on the
+// channel) is authoritative over these, exactly like Connect's own identity resolution; in
+// bearer mode the bound token is authoritative. This message exists so an agent that hasn't
+// opened a stream yet still has something to send.
+message PreConnectRequest {
+  string tenant_id = 1;
+  string connector_id = 2;
+}
+
+message PreConnectResponse {
+  bool ok = 1;                   // true: proceed to Connect now
+  int32 retry_after_seconds = 2; // when ok=false, how long to wait before asking again
+  string reason = 3;             // human-readable (e.g. "gateway draining", "identity revoked")
+}
+
+// ---- Agent -> Gateway (client -> server) ----
+
+message Register {
+  string tenant_id = 1;        // organization id this agent serves
+  string connector_id = 2;     // stable agent instance id
+  string version = 3;          // agent build version (for upgrade/telemetry)
+  string agent_id = 4;         // named agent (agents_store.py) this agent fulfills — must
+                               // match the enrollment record's bound agent_id (see EnrollRequest);
+                               // empty resolves to the org's default agent. Lets multiple
+                               // agents (e.g. one per in-cluster Kubernetes agent) coexist
+                               // in the same org instead of "last-writer-wins" evicting each
+                               // other in the dispatch registry (see agent/registry.py).
+  repeated string capabilities = 5; // enforced feature flags, e.g. "masking_plan_v1" (agent
+                               // enforces a per-query masking plan in-process; the control plane
+                               // must only send a plan to an agent advertising it)
+}
+
+message Heartbeat {
+  int64 unix_millis = 1;
+}
+
+// One agent event produced by a dispatched run, tagged with its run_id.
+message WorkEvent {
+  string run_id = 1;
+  curlix.agent.v1.AgentEvent event = 2;
+}
+
+// Metadata discovery result: agent responds with discovered schema info.
+// Matched with gateway's request via request_id.
+message MetadataDiscoveryResponse {
+  string request_id = 1;         // matches the request this responds to
+  bool success = 2;              // whether discovery succeeded
+  string error = 3;              // empty on success
+  repeated DatabaseObject objects = 4;  // discovered tables/views/functions/etc.
+}
+
+message ConnectorMessage {
+  oneof msg {
+    Register register = 1;
+    WorkEvent work_event = 2;
+    Heartbeat heartbeat = 3;
+    MetadataDiscoveryResponse metadata_discovery_response = 4;
+  }
+}
+
+// ---- Gateway -> Agent (server -> client) ----
+
+message Registered {
+  string session_id = 1;
+}
+
+// "Run this agent goal." Carries the resolved StartRun from the agent contract.
+message WorkAssignment {
+  string run_id = 1;
+  curlix.agent.v1.StartRun start = 2;
+}
+
+message CancelWork {
+  string run_id = 1;
+  string reason = 2;
+}
+
+message Ping {
+  int64 unix_millis = 1;
+}
+
+// Metadata discovery request: gateway asks agent to discover schema info.
+// Agent responds with MetadataDiscoveryResponse on the same stream, matched by request_id.
+message MetadataDiscoveryRequest {
+  string request_id = 1;         // unique identifier for pairing request/response
+  string account_key = 2;        // registered account identifier (aws account, env, etc.)
+  string driver = 3;             // postgres, mysql, mongo, snowflake, etc.
+  string database_name = 4;      // which database to describe
+  string object_type = 5;        // optional: "tables", "views", "functions", etc. for filtering
+}
+
+message GatewayMessage {
+  oneof msg {
+    Registered registered = 1;
+    WorkAssignment work_assignment = 2;
+    CancelWork cancel_work = 3;
+    Ping ping = 4;
+    MetadataDiscoveryRequest metadata_discovery_request = 5;
+  }
+}
+
+// ---- Metadata Discovery (unary for schema exploration) ----
+
+message DescribeDatabaseConnectionRequest {
+  string account_key = 1;       // registered account identifier (aws account, etc.)
+  string driver = 2;             // postgres, mysql, mongo, snowflake, etc.
+  string database_name = 3;      // which database to describe
+  string object_type = 4;        // optional: "tables", "views", "functions", etc. for filtering
+}
+
+message DatabaseObject {
+  string schema_name = 1;        // namespace (postgres schema, mysql database, etc.)
+  string object_name = 2;        // table, view, function, etc.
+  string kind = 3;               // r=table, v=view, m=matview, f=foreign, S=seq, etc.
+}
+
+message ColumnInfo {
+  string name = 1;
+  string type = 2;               // column type (int, varchar, etc.)
+  bool nullable = 3;
+  string default_value = 4;
+}
+
+message TableDetail {
+  string schema_name = 1;
+  string table_name = 2;
+  repeated ColumnInfo columns = 3;
+  repeated string indexes = 4;
+  repeated string constraints = 5;
+}
+
+message DescribeDatabaseConnectionResponse {
+  bool success = 1;
+  string error = 2;              // empty on success; human-readable error message on failure
+  repeated DatabaseObject objects = 3;  // for list operations (schemas, tables, views, etc.)
+  TableDetail table_detail = 4;         // for detailed schema of a specific table
+}

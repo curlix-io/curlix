@@ -1,0 +1,78 @@
+# Seeded local databases for the native-client proof harness.
+# Dummy data only. The agent runs on the host (built from this repo);
+# native clients run inside these containers and connect back to the
+# agent on the host via host.docker.internal (Docker) or
+# host.containers.internal (Podman). Published ports interpolate
+# PROOF_<DB>_PORT and the MSSQL image PROOF_MSSQL_IMAGE, both set by
+# native.py (PROOF_PORT_OFFSET / host architecture).
+name: curlix-proof-native
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: proof
+      POSTGRES_PASSWORD: proof-password
+      POSTGRES_DB: proof
+    ports:
+      - "127.0.0.1:${PROOF_POSTGRES_PORT:-15433}:5432"
+    volumes:
+      - ./seed.postgres.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U proof -d proof"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  mysql:
+    image: mysql:8.0.36
+    command: --default-authentication-plugin=mysql_native_password
+    environment:
+      MYSQL_ROOT_PASSWORD: proof-password
+      MYSQL_DATABASE: proof
+    ports:
+      - "127.0.0.1:${PROOF_MYSQL_PORT:-13307}:3306"
+    volumes:
+      - ./seed.mysql.sql:/docker-entrypoint-initdb.d/seed.sql:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -pproof-password"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  mongodb:
+    image: mongo:7.0
+    ports:
+      - "127.0.0.1:${PROOF_MONGODB_PORT:-27019}:27017"
+    volumes:
+      - ./seed.mongo.js:/docker-entrypoint-initdb.d/seed.js:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet --eval 'db.adminCommand({ping:1}).ok'"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  mssql:
+    # amd64 default; native.py selects a native arm64 image on arm64
+    # hosts (the amd64 image segfaults under arm64 emulation).
+    image: ${PROOF_MSSQL_IMAGE:-mcr.microsoft.com/mssql/server:2022-latest}
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_SA_PASSWORD: "Proof-Password-123"
+    ports:
+      - "127.0.0.1:${PROOF_MSSQL_PORT:-11434}:1433"
+    volumes:
+      - ./seed.mssql.sql:/seed.sql:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/mssql-tools18/bin/sqlcmd -S 127.0.0.1 -U sa -P 'Proof-Password-123' -C -Q 'SELECT 1' -b -o /dev/null"]
+      interval: 3s
+      timeout: 3s
+      retries: 40

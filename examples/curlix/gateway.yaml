@@ -1,0 +1,20 @@
+# Curlix Gateway (cloud role) — canonical standalone config.
+# The Cloud Control Plane is the separate SaaS service this role talks to.
+
+controlPlane:
+  url: https://api.curlix.io
+  token: {env: CURLIX_GATEWAY_CONTROL_PLANE_TOKEN}
+
+gateway:
+  agentListen: ":8010"
+  clients:
+    - {addr: ":15432", orgId: org-example, target: postgres}
+  rateLimits:
+    clientConnPerMin: 60
+    orgMaxConcurrentClients: 1000
+
+# tls:
+#   caBundleFile: /etc/curlix/ca.pem   # CA verifying Agent client certs
+
+observability:
+  logLevel: info

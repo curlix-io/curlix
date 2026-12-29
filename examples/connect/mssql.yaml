@@ -1,0 +1,44 @@
+# Connect SQL Server through Curlix — copy, set `upstream`, run.
+#
+#   cp examples/connect/mssql.yaml curlix.yaml   # then edit upstream
+#   export CURLIX_APPROVER_TOKEN="$(openssl rand -hex 32)"
+#   ./bin/curlix sidecar --config curlix.yaml --validate
+#   ./bin/curlix sidecar --config curlix.yaml
+#   sqlcmd -S 127.0.0.1,11433 -U app_user -P YOUR_PASSWORD -d appdb
+#
+# App / agent connection string (only host and port change; user,
+# password, and database stay exactly as they are today):
+#   DATABASE_URL=sqlserver://app_user:YOUR_PASSWORD@127.0.0.1:11433?database=appdb
+# SSMS: server 127.0.0.1,11433, same login/database.
+#
+# Secrets are references only ({env: NAME} or {file: /path});
+# inline secret values are rejected. Database credentials are not in
+# this file — the client presents them as it does today. Keep the
+# approver token in a secret manager or a mode-600 file, and keep
+# `listen` / `approver_listen` on loopback or a trusted interface.
+# Close direct network access to the database so this governed path
+# is the only path.
+log_level: info
+
+mask:
+  # strict: unknown lineage (for example unproven SELECT *) fails
+  # closed instead of returning unmasked rows.
+  mode: strict
+  entities: [EMAIL_ADDRESS, US_SSN, CREDIT_CARD]
+
+policy:
+  # Score at/above hold_at waits for an approver; at/above block_at
+  # is refused. Rejection and expiry never execute. At 50, a
+  # sensitive read (score 25) runs masked, while an unbounded
+  # DELETE (score 65) is held for approval.
+  hold_at: 50
+  block_at: 90
+  approver_token: {env: CURLIX_APPROVER_TOKEN}
+  approver_listen: 127.0.0.1:18094
+  approval_ttl: 15m
+
+listeners:
+  - name: localdb
+    protocol: mssql
+    listen: 127.0.0.1:11433
+    upstream: db.internal:1433   # <-- your real database host:port

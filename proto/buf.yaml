@@ -1,0 +1,29 @@
+# Buf module config for the Curlix Gateway-owned call-home contracts.
+#
+# Ownership: curlix/agent/v1 and curlix/studiogateway/v1 are owned by this repo
+# (curlix-io/curlix). curlix/agent/v1 is Curlix-owned and vendored here pinned
+# (see proto/README.md) only because agent_gateway.proto imports it.
+#
+# Buf is used for governance (lint / breaking) and for Go stub generation
+# (buf.gen.yaml at the repo root). Python stubs are generated with the pinned
+# protoc toolchain (grpcio-tools==1.62.3, protobuf>=4.25,<5) — see proto/README.md —
+# because newer protobuf stubs crash under the Curlix backend's pinned 4.x runtime.
+version: v1
+
+breaking:
+  use:
+    - FILE
+
+lint:
+  use:
+    - DEFAULT
+  except:
+    # These contracts predate buf and use streaming, hand-named messages instead of
+    # the one-request/one-response naming buf's DEFAULT set prefers. Renaming them
+    # would itself be a breaking change, so the cosmetic naming rules are skipped;
+    # the structural rules stay enforced.
+    - SERVICE_SUFFIX
+    - RPC_REQUEST_STANDARD_NAME
+    - RPC_RESPONSE_STANDARD_NAME
+    - RPC_REQUEST_RESPONSE_UNIQUE
+  enum_zero_value_suffix: _UNSPECIFIED

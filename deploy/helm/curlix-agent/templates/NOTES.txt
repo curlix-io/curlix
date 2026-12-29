@@ -1,0 +1,15 @@
+Curlix Agent installed (chart: curlix-agent, kept for upgrade compatibility) as {{ include "curlix-agent.fullname" . }} in namespace {{ .Release.Namespace }}.
+
+Verify:
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+  kubectl -n {{ .Release.Namespace }} logs -l app.kubernetes.io/instance={{ .Release.Name }} -c curlix-agent --tail=50
+
+Then confirm in Curlix Administration that this Agent shows Active, and (if
+Query dispatch is enabled) that the agent shows Connected.
+
+{{- if not .Values.rbac.create }}
+
+NOTE: rbac.create is false — this agent has no in-cluster RBAC and cannot broker access to
+this cluster's own API server. Set rbac.create=true (and serviceAccount.create=true) if this
+agent is meant to grant Curlix governed access to the cluster it's running in.
+{{- end }}

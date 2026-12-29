@@ -1,0 +1,38 @@
+# Curlix Agent — generic gRPC proxy example.
+# Callers reach this listener on 127.0.0.1:18082; it proxies any gRPC
+# service to the upstream on 127.0.0.1:50051 with caller identity,
+# method safety rules, response masking, and held writes.
+#
+#   DEMO_READER_TOKEN=... DEMO_WRITER_TOKEN=... DEMO_APPROVER_TOKEN=... \
+#     curlix agent --config examples/grpc-listener/curlix.yaml
+
+identity:
+  orgId: org-example
+  agentId: agent-example-1
+
+agent:
+  grpcListeners:
+    - name: demo-grpc
+      listen: "127.0.0.1:18082"
+      upstream: 127.0.0.1:50051
+      # upstreamToken: {env: DEMO_UPSTREAM_TOKEN}   # sent upstream; caller token never forwards
+      approverToken: {env: DEMO_APPROVER_TOKEN}     # guards /_curlix/statements/*
+      approverListen: "127.0.0.1:18083"
+      approvalTtl: 15m
+      callers:
+        - name: reader-agent
+          token: {env: DEMO_READER_TOKEN}
+          safetyRules:
+            readOnly: true
+            blockedMethods: ["/shop.Admin/*"]
+        - name: writer-agent
+          token: {env: DEMO_WRITER_TOKEN}
+          safetyRules:
+            writeAction: hold          # block (default) | hold | allow
+            blockedMethods: ["/shop.Admin/*"]
+      masking:
+        entities: [EMAIL_ADDRESS, US_SSN, PHONE_NUMBER]
+        fields: [3]                    # protobuf field numbers, any depth
+
+observability:
+  logLevel: info

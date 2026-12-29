@@ -1,0 +1,63 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "curlix-agent.fullname" . }}
+  labels:
+    {{- include "curlix-agent.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "curlix-agent.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  # Default-deny ingress. The dial-out agent needs none; add extraIngress
+  # only for an enabled k8sApi / nativeProxy listener, scoped to the exact
+  # source namespaces/pods and that listener port.
+  {{- with .Values.networkPolicy.extraIngress }}
+  ingress:
+    {{- toYaml . | nindent 4 }}
+  {{- else }}
+  ingress: []
+  {{- end }}
+  egress:
+    # DNS
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.dns.namespaceLabels | nindent 14 }}
+          podSelector:
+            matchLabels:
+              {{- toYaml .Values.networkPolicy.dns.podLabels | nindent 14 }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Curlix Gateway endpoint from the enrollment key (SNI mux).
+    - to:
+        {{- range .Values.networkPolicy.gatewayCidrs }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.networkPolicy.gatewayPort }}
+    {{- with .Values.networkPolicy.httpsCidrs }}
+    # Optional HTTPS egress (Curlix API / cloud APIs). Scope these CIDRs;
+    # 0.0.0.0/0 here defeats most of the point of the policy.
+    - to:
+        {{- range . }}
+        - ipBlock:
+            cidr: {{ . | quote }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
+    {{- with .Values.networkPolicy.extraEgress }}
+    # Operator-declared private resources this agent is meant to reach.
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+{{- end }}

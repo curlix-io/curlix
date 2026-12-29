@@ -1,0 +1,11 @@
+# Copy to terraform.tfvars (git-ignored), replace every value.
+# The enrollment key itself is NOT here: create Secret "curlix-agent-key"
+# in namespace "curlix" through your secret manager, with key
+# CURLIX_AGENT_KEY holding the DSN from Curlix enrollment.
+org_id        = "REPLACE_ME_ORG_ID"
+agent_gateway = "REPLACE_ME_ENROLL_HOST:8010"
+gateway_addr  = "REPLACE_ME_GATEWAY_HOST:8010"
+agent_id      = "REPLACE_ME_STABLE_AGENT_ID"
+gateway_cidrs = ["REPLACE_ME_GATEWAY_CIDR/32"]
+database_cidr = "REPLACE_ME_DB_CIDR/32"
+database_port = 5432

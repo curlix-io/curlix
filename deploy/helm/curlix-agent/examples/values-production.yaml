@@ -1,0 +1,97 @@
+# Curlix Agent — production example values.
+# Copy, replace every REPLACE_ME, and keep the enrollment key OUT of this
+# file: create the Secret through your secret manager / External Secrets /
+# Sealed Secrets, then reference it with connection.existingSecret.
+#
+#   helm upgrade --install curlix-agent ./deploy/helm/curlix-agent \
+#     --namespace curlix --create-namespace \
+#     -f values-production.yaml
+#
+# No Ingress and no inbound Service: the agent dials out to the Curlix
+# Gateway on TCP 8010. Pin image.tag to the release you verified; never
+# use a floating tag. The image is private until Curlix publishes it, so
+# configure imagePullSecrets through your platform if your registry
+# requires it (this chart does not create registry credentials).
+replicaCount: 1 # one enrollment key = one agent identity; chart enforces this
+image:
+  repository: ghcr.io/curlix-io/curlix
+  tag: "0.3.0" # REPLACE_ME with the verified release paired with this chart
+  pullPolicy: IfNotPresent
+logLevel: info
+connection:
+  existingSecret:
+    name: curlix-agent-key # pre-created Secret, not managed by Helm
+    key: CURLIX_AGENT_KEY
+  # With existingSecret the chart cannot derive these from the key DSN.
+  orgId: "REPLACE_ME_ORG_ID"
+  agentGateway: "REPLACE_ME_ENROLL_HOST:8010"
+  agentId: "REPLACE_ME_STABLE_AGENT_ID"
+  skipServerCertVerification: false
+gateway:
+  enabled: true
+  addr: "REPLACE_ME_GATEWAY_HOST:8010"
+  enrollAddr: "REPLACE_ME_ENROLL_HOST:8010"
+  targetsJson: "[]"
+  maxSessions: 8
+# Masking companions stay on. Mode is best-effort by chart default; set
+# strict only after you have verified the failure behavior you want for
+# eligible free-text on supported governed paths.
+masking:
+  enabled: true
+  mode: best-effort
+agent:
+  resources:
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { cpu: 500m, memory: 512Mi }
+  # No probe by default: the dial-out agent has no inbound health endpoint.
+  # Only set a probe you verified against an enabled listener.
+  startupProbe: {}
+  readinessProbe: {}
+  livenessProbe: {}
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile: { type: RuntimeDefault }
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: { drop: ["ALL"] }
+# Kubernetes-broker features are off unless this agent must broker the
+# cluster it runs in. Turning them on mounts a ServiceAccount token.
+k8sApi:
+  enabled: false
+k8sExec:
+  enabled: false
+nativeProxy:
+  enabled: false
+serviceAccount:
+  create: true
+  automountToken: false
+  annotations: {}
+rbac:
+  # Only needed with k8sApi/k8sExec. Namespace-scoped, read-only, no
+  # configmaps/secrets. Widen deliberately, one resource/verb at a time.
+  create: false
+  scope: namespace
+  rules:
+    - apiGroups: [""]
+      resources: ["pods", "pods/log", "services", "events"]
+      verbs: ["get", "list", "watch"]
+    - apiGroups: ["apps"]
+      resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+      verbs: ["get", "list", "watch"]
+networkPolicy:
+  enabled: true
+  # Exact gateway endpoint CIDR(s) for the host in your enrollment key.
+  gatewayCidrs: ["REPLACE_ME_GATEWAY_CIDR/32"]
+  gatewayPort: 8010
+  httpsCidrs: [] # add scoped CIDRs only if 443 egress is required
+  extraEgress:
+    # Example only — the one private database this agent may reach.
+    - to:
+        - ipBlock: { cidr: "REPLACE_ME_DB_CIDR/32" }
+      ports:
+        - { protocol: TCP, port: 5432 }
+  extraIngress: []

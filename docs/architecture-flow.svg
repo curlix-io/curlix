@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" role="img" aria-labelledby="title desc">
+  <title id="title">Curlix private access flow</title>
+  <desc id="desc">Animated packets travel from clients through the Curlix gateway to private resources.</desc>
+  <defs>
+    <style>
+      .label{font:600 18px ui-sans-serif,system-ui,sans-serif;fill:#111111}
+      .sub{font:400 13px ui-sans-serif,system-ui,sans-serif;fill:#666666}
+      .label-inv{font:600 18px ui-sans-serif,system-ui,sans-serif;fill:#ffffff}
+      .sub-inv{font:400 13px ui-sans-serif,system-ui,sans-serif;fill:#cccccc}
+      .box{fill:#ffffff;stroke:#d4d4d4}
+      .line{stroke:#bbbbbb;stroke-width:3;stroke-linecap:round}
+      .dot{fill:#999999}
+      .packet{fill:#111111}
+      .p1{animation:move 3.2s linear infinite}
+      .p2{animation:move 3.2s linear 1.6s infinite}
+      @keyframes move{from{transform:translateX(0);opacity:0}12%{opacity:1}88%{opacity:1}to{transform:translateX(440px);opacity:0}}
+      @media (prefers-reduced-motion: reduce){.p1,.p2{animation:none;opacity:0}}
+    </style>
+  </defs>
+  <rect width="1200" height="300" rx="24" fill="#ffffff" stroke="#e5e5e5"/>
+  <g transform="translate(70 80)"><rect class="box" width="220" height="140" rx="18"/><text x="24" y="48" class="label">Clients</text><text x="24" y="78" class="sub">psql · kubectl · MCP</text><text x="24" y="101" class="sub">CLI · agents</text></g>
+  <g transform="translate(490 55)"><rect width="220" height="190" rx="18" fill="#111111"/><text x="24" y="52" class="label-inv">Curlix Gateway</text><text x="24" y="84" class="sub-inv">policy · permits · audit</text><text x="24" y="108" class="sub-inv">mTLS · SNI routing</text><text x="24" y="132" class="sub-inv">native protocol proxy</text></g>
+  <g transform="translate(910 80)"><rect class="box" width="220" height="140" rx="18"/><text x="24" y="48" class="label">Private network</text><text x="24" y="78" class="sub">databases · Kubernetes</text><text x="24" y="101" class="sub">outbound-only agent</text></g>
+  <path d="M290 150h200M710 150h200" class="line"/><circle class="dot" cx="290" cy="150" r="5"/><circle class="dot" cx="490" cy="150" r="5"/><circle class="dot" cx="710" cy="150" r="5"/><circle class="dot" cx="910" cy="150" r="5"/>
+  <g class="p1"><circle class="packet" cx="300" cy="150" r="6"/></g><g class="p2"><circle class="packet" cx="720" cy="150" r="6"/></g>
+</svg>

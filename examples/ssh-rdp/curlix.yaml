@@ -1,0 +1,49 @@
+# Curlix Agent — governed SSH + RDP listeners with a WASM plugin.
+# SSH callers reach 127.0.0.1:12222; the agent dials the upstream
+# SSH server with its own credentials, blocks/holds risky commands,
+# and records decisions. RDP clients reach 127.0.0.1:13389; the
+# agent enforces connection-request policy and records session
+# metadata. Build the plugin first (examples/wasm-plugin/README.md).
+#
+#   UPSTREAM_SSH_PASSWORD=... APPROVER_TOKEN=... \
+#     curlix agent --config examples/ssh-rdp/curlix.yaml
+
+identity:
+  orgId: org-example
+  agentId: agent-example-1
+
+agent:
+  recording:
+    enabled: true
+    dir: /var/lib/curlix/recordings
+  plugins:
+    - name: safety-rule
+      path: /etc/curlix/safetyRule.wasm
+      hooks: [safety-rule, mask]
+      enforced: true
+      timeout: 1s
+  sshListeners:
+    - name: bastion
+      listen: "127.0.0.1:12222"
+      upstream: host.internal:22
+      upstreamUser: svc
+      upstreamPassword: {env: UPSTREAM_SSH_PASSWORD}
+      upstreamHostKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+      hostKeyFile: /etc/curlix/ssh_host_ed25519_key
+      callers:
+        - name: alice
+          authorizedKeys: ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl alice"]
+      blockedPatterns: ['rm\s+-rf\s+/']
+      holdPatterns: ['systemctl\s+(stop|restart)']
+      analyzer: {holdAt: 30, blockAt: 70}
+      approverToken: {env: APPROVER_TOKEN}
+      approverListen: "127.0.0.1:18091"
+      allowedSubsystems: [sftp]
+  rdpListeners:
+    - name: desktop
+      listen: "127.0.0.1:13389"
+      upstream: desktop.internal:3389
+      allowedUsers: ['^alice$']
+      requireNla: true
+      idleTimeout: 30m
+      maxSessionDuration: 8h

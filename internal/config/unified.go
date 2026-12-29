@@ -1,0 +1,2060 @@
+package config
+
+// Curlix: one binary (curlix) with roles sidecar (Curlix Sidecar, the
+// default: one process next to the resource, local listeners only, no
+// Gateway or control plane), agent (Curlix Agent, customer network,
+// dials out), and gateway (Curlix Gateway, central). Curlix Cloud is the
+// separate managed service the Gateway talks to; it is not a role of
+// this binary.
+//
+// Configuration precedence, highest first:
+//
+//	CLI flags > CURLIX_AGENT_*/CURLIX_GATEWAY_* env
+//	          > YAML config file (curlix.yaml, simple schema)
+//	          > built-in defaults
+//
+// Canonical names only: no aliases for the binary, roles, env,
+// YAML, DSN scheme (curlix://?agent_id=), or image.
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Canonical roles.
+const (
+	RoleSidecar = "sidecar"
+	RoleAgent   = "agent"
+	RoleGateway = "gateway"
+)
+
+// NormalizeRole validates a role argument: sidecar, agent, or gateway
+// only. ok=false for anything else.
+func NormalizeRole(role string) (canonical string, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "sidecar":
+		return RoleSidecar, true
+	case "agent":
+		return RoleAgent, true
+	case "gateway":
+		return RoleGateway, true
+	}
+	return "", false
+}
+
+// CanonicalEnvName reports whether name is a canonical
+// CURLIX_AGENT_*/CURLIX_GATEWAY_* env name.
+func CanonicalEnvName(name string) (string, bool) {
+	name = strings.TrimSpace(name)
+	if strings.HasPrefix(name, "CURLIX_AGENT_") || strings.HasPrefix(name, "CURLIX_GATEWAY_") {
+		return name, true
+	}
+	return "", false
+}
+
+// --- resolution state -------------------------------------------------------
+
+type sourcedValue struct {
+	value  string
+	source string // human-readable origin, e.g. "yaml identity.orgId"
+}
+
+var (
+	resolveMu    sync.Mutex
+	cliOverrides = map[string]sourcedValue{}
+	yamlValues   = map[string]sourcedValue{}
+	yamlRole     string
+	yamlPath     string
+	yamlWarnings []string
+	resolvedSrc  = map[string]string{}
+)
+
+// SetCLIOverrides installs CLI-flag values (highest precedence). Keys are
+// env names; sources describe the flag, e.g. "cli --org-id".
+func SetCLIOverrides(values map[string]string, sources map[string]string) {
+	resolveMu.Lock()
+	defer resolveMu.Unlock()
+	for k, v := range values {
+		if strings.TrimSpace(v) == "" {
+			continue
+		}
+		src := sources[k]
+		if src == "" {
+			src = "cli"
+		}
+		cliOverrides[k] = sourcedValue{value: v, source: src}
+	}
+}
+
+// ResetResolutionForTest clears CLI/YAML resolution state. Test helper.
+func ResetResolutionForTest() {
+	resolveMu.Lock()
+	defer resolveMu.Unlock()
+	cliOverrides = map[string]sourcedValue{}
+	yamlValues = map[string]sourcedValue{}
+	yamlRole, yamlPath = "", ""
+	yamlWarnings = nil
+	resolvedSrc = map[string]string{}
+}
+
+// ConfigFileFromEnv returns the config path named by env, if any:
+// CURLIX_AGENT_CONFIG, then
+// CURLIX_GATEWAY_CONFIG.
+func ConfigFileFromEnv() string {
+	for _, n := range []string{"CURLIX_AGENT_CONFIG", "CURLIX_GATEWAY_CONFIG"} {
+		if v := strings.TrimSpace(os.Getenv(n)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// ConfigWarnings returns operator warnings collected so far (secrets in YAML, ...).
+func ConfigWarnings() []string {
+	resolveMu.Lock()
+	defer resolveMu.Unlock()
+	return append([]string(nil), yamlWarnings...)
+}
+
+// resolveEnv is the single lookup behind env()/pemFromEnv()/LookupEnv.
+func resolveEnv(key string) (string, string, bool) {
+	resolveMu.Lock()
+	defer resolveMu.Unlock()
+	if v, ok := cliOverrides[key]; ok {
+		resolvedSrc[key] = v.source
+		return v.value, v.source, true
+	}
+	for _, name := range []string{key} {
+		if raw, ok := os.LookupEnv(name); ok && strings.TrimSpace(raw) != "" {
+			src := "env " + name
+			resolvedSrc[key] = src
+			return strings.TrimSpace(raw), src, true
+		}
+	}
+	if v, ok := yamlValues[key]; ok {
+		resolvedSrc[key] = v.source
+		return v.value, v.source, true
+	}
+	return "", "", false
+}
+
+// LookupEnv resolves a env key through CLI > agent env > env >
+// YAML. Exported for internal/dispatch, which reads its own env names.
+func LookupEnv(key string) string {
+	v, _, _ := resolveEnv(key)
+	return v
+}
+
+// YAMLRole returns the role inferred from the loaded YAML file, if any.
+func YAMLRole() string {
+	resolveMu.Lock()
+	defer resolveMu.Unlock()
+	return yamlRole
+}
+
+// --- YAML loading -----------------------------------------------------------
+
+// secretRef is a YAML secret reference: exactly one of env/file. Inline
+// secret strings are rejected in the nested schema.
+type secretRef struct {
+	Env  string `yaml:"env"`
+	File string `yaml:"file"`
+}
+
+func (s *secretRef) UnmarshalYAML(node *yaml.Node) error {
+	if node.Kind != yaml.MappingNode {
+		return fmt.Errorf("secrets must be a reference ({env: NAME} or {file: /path}), not an inline value")
+	}
+	type plain secretRef
+	dec := yaml.NewDecoder(bytes.NewReader(mustMarshalNode(node)))
+	dec.KnownFields(true)
+	var p plain
+	if err := dec.Decode(&p); err != nil {
+		return err
+	}
+	*s = secretRef(p)
+	if (s.Env == "") == (s.File == "") {
+		return fmt.Errorf("secret reference must set exactly one of env/file")
+	}
+	return nil
+}
+
+func mustMarshalNode(node *yaml.Node) []byte {
+	b, err := yaml.Marshal(node)
+	if err != nil {
+		return nil
+	}
+	return b
+}
+
+func (s *secretRef) resolve() (string, error) {
+	if s == nil {
+		return "", nil
+	}
+	if s.Env != "" {
+		v, ok := os.LookupEnv(s.Env)
+		if !ok || strings.TrimSpace(v) == "" {
+			return "", fmt.Errorf("secret env var %s is not set", s.Env)
+		}
+		return strings.TrimSpace(v), nil
+	}
+	b, err := os.ReadFile(s.File)
+	if err != nil {
+		return "", fmt.Errorf("read secret file: %w", err)
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+// oidcYAML is the YAML shape of an OIDC caller/approver trust.
+type oidcYAML struct {
+	Issuer            string   `yaml:"issuer"`
+	Audience          string   `yaml:"audience"`
+	JWKSURL           string   `yaml:"jwksUrl"`
+	Groups            []string `yaml:"groups"`
+	GroupClaim        string   `yaml:"groupClaim"`
+	AllowInsecureHTTP bool     `yaml:"allowInsecureHttp"`
+}
+
+// samlYAML is the YAML shape of a SAML login trust (agent.auth.saml).
+// Certificates are public files; there is no inline PEM in YAML.
+type samlYAML struct {
+	EntityID          string   `yaml:"entityId"`
+	ACSURL            string   `yaml:"acsUrl"`
+	IdPEntityID       string   `yaml:"idpEntityId"`
+	IdPSSOURL         string   `yaml:"idpSsoUrl"`
+	IdPCertFile       string   `yaml:"idpCertFile"`
+	SPCertFile        string   `yaml:"spCertFile"`
+	Groups            []string `yaml:"groups"`
+	GroupAttribute    string   `yaml:"groupAttribute"`
+	AllowInsecureHTTP bool     `yaml:"allowInsecureHttp"`
+}
+
+type nestedConfig struct {
+	// Simple schema (canonical user-facing form): log_level, mask,
+	// policy, listeners. No apiVersion/kind/role/mode boilerplate:
+	// the CLI subcommand picks the role and the sections present
+	// imply listener vs tunnel. Advanced sections below stay
+	// optional for gateway/identity/protocol listeners.
+	LogLevel string `yaml:"log_level"`
+	Mask     *struct {
+		Enabled  *bool    `yaml:"enabled"`
+		Mode     string   `yaml:"mode"` // strict (default) | best-effort | off
+		Entities []string `yaml:"entities"`
+		Rules    []struct {
+			Name     string   `yaml:"name"`
+			Entity   string   `yaml:"entity"`
+			Entities []string `yaml:"entities"`
+			Strategy string   `yaml:"strategy"` // redact (only supported strategy)
+		} `yaml:"rules"`
+	} `yaml:"mask"`
+	Policy *struct {
+		HoldAt         *int       `yaml:"hold_at"`
+		BlockAt        *int       `yaml:"block_at"`
+		ApproverToken  *secretRef `yaml:"approver_token"`
+		ApproverListen string     `yaml:"approver_listen"`
+		ApprovalTTL    string     `yaml:"approval_ttl"`
+		MaxPending     *int       `yaml:"max_pending"`
+	} `yaml:"policy"`
+	Listeners []struct {
+		Name     string `yaml:"name"`
+		Protocol string `yaml:"protocol"` // postgres | mysql | mongodb | mssql | snowflake
+		Listen   string `yaml:"listen"`
+		Upstream string `yaml:"upstream"`
+	} `yaml:"listeners"`
+	Identity struct {
+		OrgID       string     `yaml:"orgId"`
+		AgentID     string     `yaml:"agentId"`
+		Key         *secretRef `yaml:"key"`
+		Token       *secretRef `yaml:"token"`
+		TrustDomain string     `yaml:"trustDomain"`
+		TLSDir      string     `yaml:"tlsDir"`
+	} `yaml:"identity"`
+	ControlPlane struct {
+		URL   string     `yaml:"url"`
+		Token *secretRef `yaml:"token"`
+	} `yaml:"controlPlane"`
+	Gateway struct {
+		Addr         string     `yaml:"addr"`         // Agent call-home (enroll) endpoint
+		EnrollAddr   string     `yaml:"enrollAddr"`   // enroll endpoint override
+		DispatchAddr string     `yaml:"dispatchAddr"` // Gateway dispatch endpoint
+		NativeAddr   string     `yaml:"nativeAddr"`   // native tunnel endpoint
+		CABundleFile string     `yaml:"caBundleFile"`
+		CABundle     *secretRef `yaml:"caBundle"` // public CA cert; ref form for consistency
+		Insecure     *bool      `yaml:"insecure"`
+
+		AgentListen      string `yaml:"agentListen"`
+		RequireOrgID     *bool  `yaml:"requireOrgId"`
+		SNIOrgResolution *bool  `yaml:"sniOrgResolution"`
+		SNIOrgSuffix     string `yaml:"sniOrgSuffix"`
+		MuxListen        string `yaml:"muxListen"`
+		MuxRoutes        string `yaml:"muxRoutes"`
+		Clients          []struct {
+			Addr   string `yaml:"addr"`
+			OrgID  string `yaml:"orgId"`
+			Target string `yaml:"target"`
+		} `yaml:"clients"`
+		RateLimits struct {
+			ClientConnPerMin *int `yaml:"clientConnPerMin"`
+			OrgConnPerMin    *int `yaml:"orgConnPerMin"`
+			OrgMaxConcurrent *int `yaml:"orgMaxConcurrentClients"`
+			AgentConnPerMin  *int `yaml:"agentConnPerMin"`
+		} `yaml:"rateLimits"`
+		RedisURL *secretRef `yaml:"redisUrl"`
+	} `yaml:"gateway"`
+	Agent struct {
+		Listen   string `yaml:"listen"`
+		Upstream string `yaml:"upstream"`
+		DBType   string `yaml:"dbType"`
+		Inject   *bool  `yaml:"injectCredentials"`
+		Exchange string `yaml:"credentialExchangeUrl"`
+		K8s      struct {
+			Kubeconfig      string `yaml:"kubeconfig"`
+			Context         string `yaml:"context"`
+			Binary          string `yaml:"binary"`
+			APIListenAddr   string `yaml:"apiListenAddr"`
+			APIUpstreamAddr string `yaml:"apiUpstreamAddr"`
+		} `yaml:"k8s"`
+		Dispatch struct {
+			TargetsJSON string     `yaml:"targetsJson"`
+			MaxSessions *int       `yaml:"maxSessions"`
+			DBUser      string     `yaml:"dbUser"`
+			DBPassword  *secretRef `yaml:"dbPassword"`
+		} `yaml:"dispatch"`
+		// HTTPListeners are managed-agent HTTP listeners (agent REST
+		// proxy with caller identity, safety rules, response masking, and
+		// local write approvals). See docs/http-listener.md.
+		HTTPListeners []struct {
+			Name          string     `yaml:"name"`
+			Listen        string     `yaml:"listen"`
+			Upstream      string     `yaml:"upstream"`
+			UpstreamToken *secretRef `yaml:"upstreamToken"`
+			Callers       []struct {
+				Name         string     `yaml:"name"`
+				Token        *secretRef `yaml:"token"`
+				OIDC         *oidcYAML  `yaml:"oidc"`
+				RequireGrant *bool      `yaml:"requireGrant"`
+				SafetyRules  struct {
+					ReadOnly       *bool    `yaml:"readOnly"`
+					WriteAction    string   `yaml:"writeAction"` // block (default) | hold | allow
+					AllowedPaths   []string `yaml:"allowedPaths"`
+					BlockedPaths   []string `yaml:"blockedPaths"`
+					AllowedMethods []string `yaml:"allowedMethods"`
+					DenyWords      []string `yaml:"denyWords"`
+				} `yaml:"safetyRules"`
+			} `yaml:"callers"`
+			Masking struct {
+				Enabled  *bool    `yaml:"enabled"`
+				Entities []string `yaml:"entities"`
+				Fields   []string `yaml:"fields"`
+			} `yaml:"masking"`
+			// Analyzer: local risk-score thresholds (1..100). Scoring
+			// always runs into the audit record; holdAt/blockAt only
+			// tighten safetyRules. See docs/http-listener.md.
+			Analyzer struct {
+				HoldAt  *int `yaml:"holdAt"`
+				BlockAt *int `yaml:"blockAt"`
+			} `yaml:"analyzer"`
+			ApproverToken              *secretRef `yaml:"approverToken"`
+			ApproverOIDC               *oidcYAML  `yaml:"approverOidc"`
+			ApprovalTTL                string     `yaml:"approvalTtl"`
+			MaxPending                 *int       `yaml:"maxPending"`
+			MaxRequestBytes            *int64     `yaml:"maxRequestBytes"`
+			MaxResponseBytes           *int64     `yaml:"maxResponseBytes"`
+			UpstreamTimeout            string     `yaml:"upstreamTimeout"`
+			UpstreamInsecureSkipVerify *bool      `yaml:"upstreamInsecureSkipVerify"`
+		} `yaml:"httpListeners"`
+		// MCPListeners are governed MCP listeners (tool policy
+		// allow/block/hold, exact-call approvals, response masking,
+		// optional Slack/Teams approvals). See docs/mcp-listener.md.
+		MCPListeners []struct {
+			Name          string     `yaml:"name"`
+			Listen        string     `yaml:"listen"`
+			Upstream      string     `yaml:"upstream"`
+			UpstreamToken *secretRef `yaml:"upstreamToken"`
+			Callers       []struct {
+				Name         string     `yaml:"name"`
+				Token        *secretRef `yaml:"token"`
+				RequireGrant *bool      `yaml:"requireGrant"`
+			} `yaml:"callers"`
+			Tools []struct {
+				Name   string `yaml:"name"`
+				Action string `yaml:"action"` // allow | block | hold
+			} `yaml:"tools"`
+			DefaultAction string `yaml:"defaultAction"` // block (default) | hold | allow
+			// Analyzer: risk-score thresholds (1..100) tightening
+			// tool policy; holdAt holds an allowed call for
+			// exact-call approval, blockAt blocks it.
+			Analyzer struct {
+				HoldAt  *int `yaml:"holdAt"`
+				BlockAt *int `yaml:"blockAt"`
+			} `yaml:"analyzer"`
+			Masking struct {
+				Enabled  *bool    `yaml:"enabled"`
+				Entities []string `yaml:"entities"`
+				Fields   []string `yaml:"fields"`
+			} `yaml:"masking"`
+			ApproverToken *secretRef `yaml:"approverToken"`
+			Slack         *struct {
+				BotToken        *secretRef `yaml:"botToken"`
+				SigningSecret   *secretRef `yaml:"signingSecret"`
+				Channel         string     `yaml:"channel"`
+				ApproverUserIDs []string   `yaml:"approverUserIds"`
+				APIBaseURL      string     `yaml:"apiBaseUrl"`
+			} `yaml:"slack"`
+			Teams *struct {
+				AppID          string     `yaml:"appId"`
+				AppPassword    *secretRef `yaml:"appPassword"`
+				ServiceURL     string     `yaml:"serviceUrl"`
+				ConversationID string     `yaml:"conversationId"`
+				ApproverIDs    []string   `yaml:"approverIds"`
+				TokenURL       string     `yaml:"tokenUrl"`
+				Issuer         string     `yaml:"issuer"`
+				JWKSURL        string     `yaml:"jwksUrl"`
+			} `yaml:"teams"`
+			ApprovalTTL                string `yaml:"approvalTtl"`
+			MaxPending                 *int   `yaml:"maxPending"`
+			MaxRequestBytes            *int64 `yaml:"maxRequestBytes"`
+			MaxResponseBytes           *int64 `yaml:"maxResponseBytes"`
+			UpstreamTimeout            string `yaml:"upstreamTimeout"`
+			UpstreamInsecureSkipVerify *bool  `yaml:"upstreamInsecureSkipVerify"`
+		} `yaml:"mcpListeners"`
+		// GRPCListeners are generic gRPC proxy listeners (agent
+		// proxy for any gRPC service: caller identity, method
+		// safety rules, response masking, local write approvals).
+		// See docs/grpc-listener.md.
+		GRPCListeners []struct {
+			Name          string     `yaml:"name"`
+			Listen        string     `yaml:"listen"`
+			Upstream      string     `yaml:"upstream"`
+			UpstreamToken *secretRef `yaml:"upstreamToken"`
+			Callers       []struct {
+				Name         string     `yaml:"name"`
+				Token        *secretRef `yaml:"token"`
+				RequireGrant *bool      `yaml:"requireGrant"`
+				SafetyRules  struct {
+					ReadOnly       *bool    `yaml:"readOnly"`
+					WriteAction    string   `yaml:"writeAction"` // block (default) | hold | allow
+					AllowedMethods []string `yaml:"allowedMethods"`
+					BlockedMethods []string `yaml:"blockedMethods"`
+				} `yaml:"safetyRules"`
+			} `yaml:"callers"`
+			Masking struct {
+				Enabled  *bool    `yaml:"enabled"`
+				Entities []string `yaml:"entities"`
+				Fields   []int    `yaml:"fields"` // protobuf field numbers, any depth
+				Strict   *bool    `yaml:"strict"`
+			} `yaml:"masking"`
+			Analyzer struct {
+				HoldAt  *int `yaml:"holdAt"`
+				BlockAt *int `yaml:"blockAt"`
+			} `yaml:"analyzer"`
+			ApproverToken              *secretRef `yaml:"approverToken"`
+			ApproverListen             string     `yaml:"approverListen"`
+			ApprovalTTL                string     `yaml:"approvalTtl"`
+			MaxPending                 *int       `yaml:"maxPending"`
+			MaxMessageBytes            *int       `yaml:"maxMessageBytes"`
+			UpstreamTLS                *bool      `yaml:"upstreamTls"`
+			UpstreamCAFile             string     `yaml:"upstreamCaFile"`
+			UpstreamServerName         string     `yaml:"upstreamServerName"`
+			UpstreamInsecureSkipVerify *bool      `yaml:"upstreamInsecureSkipVerify"`
+			ListenCertFile             string     `yaml:"listenCertFile"`
+			ListenKeyFile              string     `yaml:"listenKeyFile"`
+		} `yaml:"grpcListeners"`
+		// SQLListeners are statement-gated SQL listeners for engines
+		// reached over HTTP/REST statement interfaces (clickhouse,
+		// oracle, spanner). See docs/sql-listeners.md.
+		SQLListeners []struct {
+			Name             string     `yaml:"name"`
+			Dialect          string     `yaml:"dialect"` // clickhouse | oracle | spanner
+			Listen           string     `yaml:"listen"`
+			Upstream         string     `yaml:"upstream"`
+			ClientToken      *secretRef `yaml:"clientToken"`
+			UpstreamUser     string     `yaml:"upstreamUser"`
+			UpstreamPassword *secretRef `yaml:"upstreamPassword"`
+			UpstreamToken    *secretRef `yaml:"upstreamToken"`
+			UpstreamDatabase string     `yaml:"upstreamDatabase"`
+			WriteAction      string     `yaml:"writeAction"` // block (default) | hold | allow
+			Masking          struct {
+				Enabled  *bool    `yaml:"enabled"`
+				Entities []string `yaml:"entities"`
+				Fields   []string `yaml:"fields"`
+			} `yaml:"masking"`
+			StatementGate *struct {
+				HoldAt         *int       `yaml:"holdAt"`
+				BlockAt        *int       `yaml:"blockAt"`
+				ApproverToken  *secretRef `yaml:"approverToken"`
+				ApproverListen string     `yaml:"approverListen"`
+				ApprovalTTL    string     `yaml:"approvalTtl"`
+				MaxPending     *int       `yaml:"maxPending"`
+			} `yaml:"statementGate"`
+			MaxRequestBytes            *int64 `yaml:"maxRequestBytes"`
+			MaxResponseBytes           *int64 `yaml:"maxResponseBytes"`
+			UpstreamTimeout            string `yaml:"upstreamTimeout"`
+			UpstreamInsecureSkipVerify *bool  `yaml:"upstreamInsecureSkipVerify"`
+		} `yaml:"sqlListeners"`
+		// SSHListeners are governed SSH proxy listeners (caller
+		// auth, command safety rules/holds, session recording).
+		// See docs/ssh-rdp-wasm.md.
+		SSHListeners []struct {
+			Name                       string     `yaml:"name"`
+			Listen                     string     `yaml:"listen"`
+			Upstream                   string     `yaml:"upstream"`
+			UpstreamUser               string     `yaml:"upstreamUser"`
+			UpstreamPassword           *secretRef `yaml:"upstreamPassword"`
+			UpstreamKeyFile            string     `yaml:"upstreamKeyFile"`
+			UpstreamHostKey            string     `yaml:"upstreamHostKey"`
+			UpstreamInsecureSkipVerify *bool      `yaml:"upstreamInsecureSkipVerify"`
+			HostKeyFile                string     `yaml:"hostKeyFile"`
+			Callers                    []struct {
+				Name           string     `yaml:"name"`
+				AuthorizedKeys []string   `yaml:"authorizedKeys"`
+				Password       *secretRef `yaml:"password"`
+			} `yaml:"callers"`
+			BlockedPatterns []string `yaml:"blockedPatterns"`
+			HoldPatterns    []string `yaml:"holdPatterns"`
+			Analyzer        struct {
+				HoldAt  *int `yaml:"holdAt"`
+				BlockAt *int `yaml:"blockAt"`
+			} `yaml:"analyzer"`
+			ApproverToken     *secretRef `yaml:"approverToken"`
+			ApproverListen    string     `yaml:"approverListen"`
+			ApprovalTTL       string     `yaml:"approvalTtl"`
+			MaxPending        *int       `yaml:"maxPending"`
+			AllowedSubsystems []string   `yaml:"allowedSubsystems"`
+			AllowPortForward  *bool      `yaml:"allowPortForward"`
+			DialTimeout       string     `yaml:"dialTimeout"`
+			MaxSessions       *int       `yaml:"maxSessions"`
+		} `yaml:"sshListeners"`
+		// RDPListeners are governed RDP TCP proxy listeners
+		// (connection-request policy, session metadata recording).
+		// See docs/ssh-rdp-wasm.md.
+		RDPListeners []struct {
+			Name               string   `yaml:"name"`
+			Listen             string   `yaml:"listen"`
+			Upstream           string   `yaml:"upstream"`
+			AllowedUsers       []string `yaml:"allowedUsers"`
+			BlockedUsers       []string `yaml:"blockedUsers"`
+			RequireNLA         *bool    `yaml:"requireNla"`
+			Strict             *bool    `yaml:"strict"`
+			HandshakeTimeout   string   `yaml:"handshakeTimeout"`
+			DialTimeout        string   `yaml:"dialTimeout"`
+			IdleTimeout        string   `yaml:"idleTimeout"`
+			MaxSessionDuration string   `yaml:"maxSessionDuration"`
+			MaxSessions        *int     `yaml:"maxSessions"`
+		} `yaml:"rdpListeners"`
+		// Plugins are WASM safety rule/masking hooks loaded by the
+		// agent (see docs/ssh-rdp-wasm.md).
+		Plugins []struct {
+			Name           string   `yaml:"name"`
+			Path           string   `yaml:"path"`
+			Hooks          []string `yaml:"hooks"`
+			Enforced       *bool    `yaml:"enforced"`
+			Timeout        string   `yaml:"timeout"`
+			MemoryPages    *uint32  `yaml:"memoryPages"`
+			MaxOutputBytes *int     `yaml:"maxOutputBytes"`
+		} `yaml:"plugins"`
+		// StatementGate holds risky native DB statements for local
+		// approval (see docs/native-protocols.md).
+		StatementGate *struct {
+			HoldAt         *int       `yaml:"holdAt"`
+			BlockAt        *int       `yaml:"blockAt"`
+			ApproverToken  *secretRef `yaml:"approverToken"`
+			ApproverListen string     `yaml:"approverListen"`
+			ApprovalTTL    string     `yaml:"approvalTtl"`
+			MaxPending     *int       `yaml:"maxPending"`
+			StoreDir       string     `yaml:"storeDir"`
+		} `yaml:"statementGate"`
+		// Recording captures governed calls to a local hash-chained
+		// session log (see docs/recording-and-grants.md).
+		Recording *struct {
+			Enabled         *bool  `yaml:"enabled"`
+			Dir             string `yaml:"dir"`
+			Retention       string `yaml:"retention"`
+			MaxSummaryBytes *int   `yaml:"maxSummaryBytes"`
+		} `yaml:"recording"`
+		// AccessGrants is the time-bound grant service: request,
+		// approve/reject, expiry/revoke, fail-closed enforcement.
+		AccessGrants *struct {
+			Enabled        *bool      `yaml:"enabled"`
+			Listen         string     `yaml:"listen"`
+			Dir            string     `yaml:"dir"`
+			ApproverToken  *secretRef `yaml:"approverToken"`
+			RequesterToken *secretRef `yaml:"requesterToken"`
+			ApproverOIDC   *oidcYAML  `yaml:"approverOidc"`
+			MaxTTL         string     `yaml:"maxTtl"`
+			DefaultTTL     string     `yaml:"defaultTtl"`
+			RequestTTL     string     `yaml:"requestTtl"`
+			Resources      []string   `yaml:"resources"`
+		} `yaml:"accessGrants"`
+		// Auth serves SAML login and SCIM provisioning on one listener
+		// (see docs/identity.md). The SCIM token is a secret ref only.
+		Auth *struct {
+			Listen string    `yaml:"listen"`
+			SAML   *samlYAML `yaml:"saml"`
+			SCIM   *struct {
+				Token *secretRef `yaml:"token"`
+			} `yaml:"scim"`
+		} `yaml:"auth"`
+	} `yaml:"agent"`
+	Targets []struct {
+		Name   string `yaml:"name"`
+		Addr   string `yaml:"addr"`
+		Type   string `yaml:"type"`
+		DBType string `yaml:"dbType"`
+		Listen string `yaml:"listen"`
+	} `yaml:"targets"`
+	TLS struct {
+		CABundleFile       string `yaml:"caBundleFile"`
+		CertFile           string `yaml:"certFile"`
+		KeyFile            string `yaml:"keyFile"`
+		InsecureSkipVerify *bool  `yaml:"insecureSkipVerify"`
+		UpstreamMode       string `yaml:"upstreamMode"`
+		UpstreamCAFile     string `yaml:"upstreamCaFile"`
+		UpstreamServerName string `yaml:"upstreamServerName"`
+	} `yaml:"tls"`
+	Masking struct {
+		Mode            string   `yaml:"mode"`
+		AnalyzeURL      string   `yaml:"analyzeUrl"`
+		AnonymizeURL    string   `yaml:"anonymizeUrl"`
+		Language        string   `yaml:"language"`
+		Entities        []string `yaml:"entities"`
+		AllowList       []string `yaml:"allowList"`
+		OverlayFile     string   `yaml:"overlayFile"`
+		RecognizersFile string   `yaml:"recognizersFile"`
+	} `yaml:"masking"`
+	Observability struct {
+		LogLevel              string `yaml:"logLevel"`
+		SessionReplayEnabled  *bool  `yaml:"sessionReplayEnabled"`
+		SessionReplayMaxBytes *int   `yaml:"sessionReplayMaxBytes"`
+	} `yaml:"observability"`
+	// Env is the escape hatch: env-name map inside the nested schema.
+	Env map[string]string `yaml:"env"`
+}
+
+var nestedTopKeys = map[string]bool{
+	"log_level": true, "mask": true, "policy": true, "listeners": true,
+	"identity": true, "controlPlane": true, "gateway": true, "agent": true,
+	"targets": true, "tls": true, "masking": true, "observability": true,
+	"env": true,
+}
+
+// LoadConfigFile reads a curlix.yaml config file (simple schema)
+// and installs it below env vars in precedence. A specified
+// file that cannot be read or parsed is a startup error.
+func LoadConfigFile(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("read config file: %w", err)
+	}
+	values, role, warnings, err := ParseConfigYAML(raw)
+	if err != nil {
+		return fmt.Errorf("config file %s: %w", path, err)
+	}
+	if info, err := os.Stat(path); err == nil && info.Mode().Perm()&0o077 != 0 {
+		for _, w := range warnings {
+			if strings.Contains(w, "secret") {
+				warnings = append(warnings, fmt.Sprintf(
+					"config file %s is group/world-readable and contains secret values; chmod 600 it", path))
+				break
+			}
+		}
+	}
+	resolveMu.Lock()
+	defer resolveMu.Unlock()
+	yamlValues = values
+	yamlRole = role
+	yamlPath = path
+	yamlWarnings = warnings
+	return nil
+}
+
+// ParseConfigYAML parses curlix.yaml (simple schema) into env-key values
+// with sources. Exported for tests and --validate.
+func ParseConfigYAML(raw []byte) (map[string]sourcedValue, string, []string, error) {
+	var top map[string]yaml.Node
+	if err := yaml.Unmarshal(raw, &top); err != nil {
+		return nil, "", nil, err
+	}
+	if len(top) == 0 {
+		return map[string]sourcedValue{}, "", nil, nil
+	}
+	for k := range top {
+		if !nestedTopKeys[k] {
+			return nil, "", nil, fmt.Errorf("unknown top-level field %q (fields: log_level, mask, policy, listeners, identity, controlPlane, gateway, agent, targets, tls, masking, observability, env)", k)
+		}
+	}
+	return parseNestedYAML(raw)
+}
+
+func isSecretKey(key string) bool {
+	for _, frag := range []string{"_KEY", "_TOKEN", "_PASSWORD", "_SECRET", "_API_KEY", "ENROLLMENT_TOKENS", "_DSN", "_HTTP_LISTENERS", "_MCP_LISTENERS", "_GRPC_LISTENERS", "_SQL_LISTENERS", "_SSH_LISTENERS", "_RDP_LISTENERS", "_PLUGINS", "_STATEMENT_GATE", "_ACCESS_GRANTS"} {
+		if strings.Contains(key, frag) {
+			return true
+		}
+	}
+	return strings.HasSuffix(key, "_KEY_PEM") || key == "CURLIX_AGENT_AUTH"
+}
+
+func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, error) {
+	var cfg nestedConfig
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil {
+		return nil, "", nil, err
+	}
+	// Role is inferred, never declared: listener sections with no
+	// Gateway/control-plane identity mean sidecar (the default);
+	// identity or a Gateway dial address means agent;
+	// gateway/control-plane sections mean gateway. The CLI
+	// subcommand remains authoritative.
+	role := ""
+	hasListener := len(cfg.Listeners) > 0 || cfg.Agent.Listen != "" ||
+		cfg.Agent.Upstream != "" || cfg.Agent.K8s.APIListenAddr != "" ||
+		len(cfg.Agent.HTTPListeners) > 0 || len(cfg.Agent.MCPListeners) > 0 ||
+		len(cfg.Agent.GRPCListeners) > 0 || len(cfg.Agent.SQLListeners) > 0 ||
+		len(cfg.Agent.SSHListeners) > 0 || len(cfg.Agent.RDPListeners) > 0
+	hasGatewayIdentity := cfg.Identity.OrgID != "" || cfg.Identity.AgentID != "" ||
+		cfg.Identity.Key != nil || cfg.Identity.Token != nil ||
+		cfg.Gateway.Addr != "" || cfg.Gateway.EnrollAddr != "" ||
+		cfg.Gateway.DispatchAddr != "" || cfg.Gateway.NativeAddr != ""
+	// Fallback-only features also infer agent: recording/replay,
+	// access grants, SAML/SCIM identity, and RDP are not Sidecar.
+	hasGatewayIdentity = hasGatewayIdentity || cfg.Agent.Recording != nil ||
+		cfg.Agent.AccessGrants != nil || cfg.Agent.Auth != nil ||
+		len(cfg.Agent.RDPListeners) > 0
+	switch {
+	case cfg.Gateway.AgentListen != "" || len(cfg.Gateway.Clients) > 0 ||
+		cfg.ControlPlane.URL != "":
+		role = RoleGateway
+	case hasGatewayIdentity:
+		role = RoleAgent
+	case hasListener || cfg.Mask != nil || cfg.Policy != nil ||
+		len(cfg.Targets) > 0 || cfg.Masking.Mode != "" ||
+		len(cfg.Masking.Entities) > 0:
+		role = RoleSidecar
+	}
+	values := map[string]sourcedValue{}
+	var warnings []string
+	set := func(key, value, source string) error {
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return nil
+		}
+		if prev, dup := values[key]; dup && prev.value != value {
+			return fmt.Errorf("conflicting YAML values for %s (%s and %s)", key, prev.source, source)
+		}
+		values[key] = sourcedValue{value: value, source: "yaml " + source}
+		return nil
+	}
+	setBool := func(key string, v *bool, source string) error {
+		if v == nil {
+			return nil
+		}
+		return set(key, strconv.FormatBool(*v), source)
+	}
+	setInt := func(key string, v *int, source string) error {
+		if v == nil {
+			return nil
+		}
+		return set(key, strconv.Itoa(*v), source)
+	}
+	setSecret := func(key string, ref *secretRef, source string) error {
+		if ref == nil {
+			return nil
+		}
+		v, err := ref.resolve()
+		if err != nil {
+			return fmt.Errorf("%s: %w", source, err)
+		}
+		return set(key, v, source+" (secret ref)")
+	}
+	steps := []func() error{
+		func() error { return set("CURLIX_AGENT_ORG_ID", cfg.Identity.OrgID, "identity.orgId") },
+		func() error {
+			id := cfg.Identity.AgentID
+			_ = set("CURLIX_AGENT_ID", id, "identity.agentId") // first writer: cannot conflict
+			return set("CURLIX_AGENT_AGENT_ID", id, "identity.agentId")
+		},
+		func() error { return setSecret("CURLIX_AGENT_KEY", cfg.Identity.Key, "identity.key") },
+		func() error { return setSecret("CURLIX_AGENT_TOKEN", cfg.Identity.Token, "identity.token") },
+		func() error {
+			return set("CURLIX_AGENT_TRUST_DOMAIN", cfg.Identity.TrustDomain, "identity.trustDomain")
+		},
+		func() error { return set("CURLIX_AGENT_TLS_DIR", cfg.Identity.TLSDir, "identity.tlsDir") },
+		func() error { return set("CURLIX_GATEWAY_CONTROL_PLANE_URL", cfg.ControlPlane.URL, "controlPlane.url") },
+		func() error {
+			return setSecret("CURLIX_GATEWAY_CONTROL_PLANE_TOKEN", cfg.ControlPlane.Token, "controlPlane.token")
+		},
+		func() error { return set("CURLIX_AGENT_GATEWAY", cfg.Gateway.Addr, "gateway.addr") },
+		func() error {
+			return set("CURLIX_AGENT_ENROLL_GATEWAY", cfg.Gateway.EnrollAddr, "gateway.enrollAddr")
+		},
+		func() error {
+			return set("CURLIX_AGENT_GATEWAY_ADDR", cfg.Gateway.DispatchAddr, "gateway.dispatchAddr")
+		},
+		func() error {
+			return set("CURLIX_AGENT_NATIVE_GATEWAY", cfg.Gateway.NativeAddr, "gateway.nativeAddr")
+		},
+		func() error {
+			return set("CURLIX_AGENT_CA_BUNDLE_FILE", cfg.Gateway.CABundleFile, "gateway.caBundleFile")
+		},
+		func() error {
+			return setSecret("CURLIX_AGENT_CA_BUNDLE_PEM", cfg.Gateway.CABundle, "gateway.caBundle")
+		},
+		func() error { return setBool("CURLIX_AGENT_INSECURE", cfg.Gateway.Insecure, "gateway.insecure") },
+		func() error { return set("CURLIX_AGENT_LISTEN", cfg.Agent.Listen, "agent.listen") },
+		func() error { return set("CURLIX_AGENT_UPSTREAM", cfg.Agent.Upstream, "agent.upstream") },
+		func() error { return set("CURLIX_AGENT_DB_TYPE", cfg.Agent.DBType, "agent.dbType") },
+		func() error {
+			return setBool("CURLIX_AGENT_INJECT_CREDENTIALS", cfg.Agent.Inject, "agent.injectCredentials")
+		},
+		func() error {
+			return set("CURLIX_AGENT_CREDENTIAL_EXCHANGE_URL", cfg.Agent.Exchange, "agent.credentialExchangeUrl")
+		},
+		func() error {
+			return set("CURLIX_AGENT_K8S_KUBECONFIG", cfg.Agent.K8s.Kubeconfig, "agent.k8s.kubeconfig")
+		},
+		func() error { return set("CURLIX_AGENT_K8S_CONTEXT", cfg.Agent.K8s.Context, "agent.k8s.context") },
+		func() error { return set("CURLIX_AGENT_K8S_BINARY", cfg.Agent.K8s.Binary, "agent.k8s.binary") },
+		func() error {
+			return set("CURLIX_AGENT_K8S_API_LISTEN_ADDR", cfg.Agent.K8s.APIListenAddr, "agent.k8s.apiListenAddr")
+		},
+		func() error {
+			return set("CURLIX_AGENT_K8S_API_UPSTREAM_ADDR", cfg.Agent.K8s.APIUpstreamAddr, "agent.k8s.apiUpstreamAddr")
+		},
+		func() error {
+			return set("CURLIX_AGENT_GATEWAY_TARGETS", cfg.Agent.Dispatch.TargetsJSON, "agent.dispatch.targetsJson")
+		},
+		func() error {
+			return setInt("CURLIX_AGENT_GATEWAY_MAX_SESSIONS", cfg.Agent.Dispatch.MaxSessions, "agent.dispatch.maxSessions")
+		},
+		func() error {
+			return set("CURLIX_AGENT_GATEWAY_DB_USER", cfg.Agent.Dispatch.DBUser, "agent.dispatch.dbUser")
+		},
+		func() error {
+			return setSecret("CURLIX_AGENT_GATEWAY_DB_PASSWORD", cfg.Agent.Dispatch.DBPassword, "agent.dispatch.dbPassword")
+		},
+		func() error {
+			return set("CURLIX_GATEWAY_AGENT_LISTEN", cfg.Gateway.AgentListen, "gateway.agentListen")
+		},
+		func() error {
+			return setBool("CURLIX_GATEWAY_REQUIRE_ORG_ID", cfg.Gateway.RequireOrgID, "gateway.requireOrgId")
+		},
+		func() error {
+			return setBool("CURLIX_GATEWAY_SNI_ORG_RESOLUTION", cfg.Gateway.SNIOrgResolution, "gateway.sniOrgResolution")
+		},
+		func() error {
+			return set("CURLIX_GATEWAY_SNI_ORG_SUFFIX", cfg.Gateway.SNIOrgSuffix, "gateway.sniOrgSuffix")
+		},
+		func() error {
+			return set("CURLIX_GATEWAY_MUX_LISTEN", cfg.Gateway.MuxListen, "gateway.muxListen")
+		},
+		func() error {
+			return set("CURLIX_GATEWAY_MUX_ROUTES", cfg.Gateway.MuxRoutes, "gateway.muxRoutes")
+		},
+		func() error {
+			return setInt("CURLIX_GATEWAY_CLIENT_CONN_PER_MIN", cfg.Gateway.RateLimits.ClientConnPerMin, "gateway.rateLimits.clientConnPerMin")
+		},
+		func() error {
+			return setInt("CURLIX_GATEWAY_ORG_CONN_PER_MIN", cfg.Gateway.RateLimits.OrgConnPerMin, "gateway.rateLimits.orgConnPerMin")
+		},
+		func() error {
+			return setInt("CURLIX_GATEWAY_ORG_MAX_CONCURRENT_CLIENTS", cfg.Gateway.RateLimits.OrgMaxConcurrent, "gateway.rateLimits.orgMaxConcurrentClients")
+		},
+		func() error {
+			return setInt("CURLIX_GATEWAY_AGENT_CONN_PER_MIN", cfg.Gateway.RateLimits.AgentConnPerMin, "gateway.rateLimits.agentConnPerMin")
+		},
+		func() error { return setSecret("CURLIX_GATEWAY_REDIS_URL", cfg.Gateway.RedisURL, "gateway.redisUrl") },
+		func() error {
+			return set("CURLIX_GATEWAY_MTLS_CA_BUNDLE_FILE", cfg.TLS.CABundleFile, "tls.caBundleFile")
+		},
+		func() error { return set("CURLIX_GATEWAY_MTLS_SERVER_CERT_FILE", cfg.TLS.CertFile, "tls.certFile") },
+		func() error { return set("CURLIX_GATEWAY_MTLS_SERVER_KEY_FILE", cfg.TLS.KeyFile, "tls.keyFile") },
+		func() error {
+			return setBool("CURLIX_AGENT_INSECURE_TLS", cfg.TLS.InsecureSkipVerify, "tls.insecureSkipVerify")
+		},
+		func() error { return set("CURLIX_AGENT_UPSTREAM_TLS", cfg.TLS.UpstreamMode, "tls.upstreamMode") },
+		func() error {
+			return set("CURLIX_AGENT_UPSTREAM_TLS_CA_FILE", cfg.TLS.UpstreamCAFile, "tls.upstreamCaFile")
+		},
+		func() error {
+			return set("CURLIX_AGENT_UPSTREAM_TLS_SERVER_NAME", cfg.TLS.UpstreamServerName, "tls.upstreamServerName")
+		},
+		func() error { return set("CURLIX_AGENT_MASK_MODE", cfg.Masking.Mode, "masking.mode") },
+		func() error {
+			return set("CURLIX_AGENT_MASK_ANALYZE_URL", cfg.Masking.AnalyzeURL, "masking.analyzeUrl")
+		},
+		func() error {
+			return set("CURLIX_AGENT_MASK_ANONYMIZE_URL", cfg.Masking.AnonymizeURL, "masking.anonymizeUrl")
+		},
+		func() error { return set("CURLIX_AGENT_MASK_LANGUAGE", cfg.Masking.Language, "masking.language") },
+		func() error {
+			return set("CURLIX_AGENT_MASK_ENTITIES", strings.Join(cfg.Masking.Entities, ","), "masking.entities")
+		},
+		func() error {
+			return set("CURLIX_AGENT_MASK_ALLOW_LIST", strings.Join(cfg.Masking.AllowList, ","), "masking.allowList")
+		},
+		func() error {
+			return set("CURLIX_AGENT_PII_OVERLAY_FILE", cfg.Masking.OverlayFile, "masking.overlayFile")
+		},
+		func() error {
+			return set("CURLIX_AGENT_MASK_RECOGNIZERS_FILE", cfg.Masking.RecognizersFile, "masking.recognizersFile")
+		},
+		func() error {
+			return set("CURLIX_AGENT_LOG_LEVEL", cfg.Observability.LogLevel, "observability.logLevel")
+		},
+		func() error {
+			return setBool("CURLIX_AGENT_SESSION_REPLAY_ENABLED", cfg.Observability.SessionReplayEnabled, "observability.sessionReplayEnabled")
+		},
+		func() error {
+			return setInt("CURLIX_AGENT_SESSION_REPLAY_MAX_BYTES", cfg.Observability.SessionReplayMaxBytes, "observability.sessionReplayMaxBytes")
+		},
+	}
+	for _, step := range steps {
+		if err := step(); err != nil {
+			return nil, "", nil, err
+		}
+	}
+	if len(cfg.Gateway.Clients) > 0 {
+		clients := make([]map[string]string, 0, len(cfg.Gateway.Clients))
+		for _, c := range cfg.Gateway.Clients {
+			clients = append(clients, map[string]string{"addr": c.Addr, "org_id": c.OrgID, "target": c.Target})
+		}
+		b, _ := json.Marshal(clients)
+		_ = set("CURLIX_GATEWAY_CLIENTS", string(b), "gateway.clients") // first writer
+
+	}
+	if len(cfg.Targets) > 0 {
+		targets := make([]map[string]string, 0, len(cfg.Targets))
+		for i, t := range cfg.Targets {
+			dbType := t.DBType
+			if dbType == "" {
+				dbType = t.Type
+			}
+			if t.DBType != "" && t.Type != "" && t.DBType != t.Type {
+				return nil, "", nil, fmt.Errorf("targets[%d]: type and dbType differ", i)
+			}
+			targets = append(targets, map[string]string{"name": t.Name, "addr": t.Addr, "db_type": dbType})
+			if i == 0 {
+				// First target also seeds the single-target listener settings.
+				for _, pair := range [][2]string{
+					{"CURLIX_AGENT_UPSTREAM", t.Addr},
+					{"CURLIX_AGENT_DB_TYPE", dbType},
+					{"CURLIX_AGENT_LISTEN", t.Listen},
+				} {
+					if err := set(pair[0], pair[1], "targets[0]"); err != nil {
+						return nil, "", nil, err
+					}
+				}
+			}
+		}
+		b, _ := json.Marshal(targets)
+		_ = set("CURLIX_AGENT_TARGETS", string(b), "targets") // first writer
+
+	}
+	// Simple schema: log_level / mask / policy / listeners translate
+	// onto the same resolved values as the advanced sections.
+	if err := set("CURLIX_AGENT_LOG_LEVEL", cfg.LogLevel, "log_level"); err != nil {
+		return nil, "", nil, err
+	}
+	if cfg.Mask != nil {
+		mode := cfg.Mask.Mode
+		if cfg.Mask.Enabled != nil && !*cfg.Mask.Enabled {
+			mode = ModeOff
+		}
+		if err := set("CURLIX_AGENT_MASK_MODE", mode, "mask.mode"); err != nil {
+			return nil, "", nil, err
+		}
+		entities := append([]string{}, cfg.Mask.Entities...)
+		for i, r := range cfg.Mask.Rules {
+			if r.Strategy != "" && r.Strategy != "redact" {
+				return nil, "", nil, fmt.Errorf("mask.rules[%d]: unsupported strategy %q (want redact)", i, r.Strategy)
+			}
+			if r.Entity != "" {
+				entities = append(entities, r.Entity)
+			}
+			entities = append(entities, r.Entities...)
+		}
+		if err := set("CURLIX_AGENT_MASK_ENTITIES", strings.Join(entities, ","), "mask.entities"); err != nil {
+			return nil, "", nil, err
+		}
+	}
+	if cfg.Policy != nil {
+		if cfg.Agent.StatementGate != nil {
+			return nil, "", nil, fmt.Errorf("policy and agent.statementGate both set; keep one")
+		}
+		gate, err := marshalPolicy(cfg)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		_ = set("CURLIX_AGENT_STATEMENT_GATE", gate, "policy")
+	}
+	if len(cfg.Listeners) > 0 {
+		if len(cfg.Targets) > 0 {
+			return nil, "", nil, fmt.Errorf("listeners and targets both set; keep one")
+		}
+		targets := make([]map[string]string, 0, len(cfg.Listeners))
+		for i, l := range cfg.Listeners {
+			protocol := strings.ToLower(strings.TrimSpace(l.Protocol))
+			switch protocol {
+			case "postgres", "mysql", "mongodb", "mongo", "mssql", "snowflake":
+			default:
+				return nil, "", nil, fmt.Errorf("listeners[%d]: unsupported protocol %q (want postgres, mysql, mongodb, mssql, or snowflake; other protocols use agent.*Listeners)", i, l.Protocol)
+			}
+			if l.Listen == "" || l.Upstream == "" {
+				return nil, "", nil, fmt.Errorf("listeners[%d]: listen and upstream are required", i)
+			}
+			name := l.Name
+			if name == "" {
+				name = protocol
+			}
+			targets = append(targets, map[string]string{"name": name, "addr": l.Upstream, "db_type": protocol})
+			if i == 0 {
+				for _, pair := range [][2]string{
+					{"CURLIX_AGENT_UPSTREAM", l.Upstream},
+					{"CURLIX_AGENT_DB_TYPE", protocol},
+					{"CURLIX_AGENT_LISTEN", l.Listen},
+				} {
+					if err := set(pair[0], pair[1], "listeners[0]"); err != nil {
+						return nil, "", nil, err
+					}
+				}
+			}
+		}
+		b, _ := json.Marshal(targets)
+		_ = set("CURLIX_AGENT_TARGETS", string(b), "listeners")
+	}
+	// Mode is inferred, never declared: a gateway address or identity
+	// with no local listener/upstream means tunnel; anything else is
+	// the listener default.
+	if len(cfg.Listeners) == 0 && cfg.Agent.Listen == "" && cfg.Agent.Upstream == "" &&
+		len(cfg.Agent.HTTPListeners) == 0 && len(cfg.Agent.MCPListeners) == 0 &&
+		len(cfg.Agent.GRPCListeners) == 0 && len(cfg.Agent.SQLListeners) == 0 &&
+		len(cfg.Agent.SSHListeners) == 0 && len(cfg.Agent.RDPListeners) == 0 &&
+		(cfg.Gateway.Addr != "" || cfg.Identity.Key != nil || cfg.Identity.Token != nil) {
+		_ = set("CURLIX_AGENT_MODE", ModeTunnel, "inferred from gateway/identity")
+	}
+	if cfg.Agent.StatementGate != nil {
+		gate, err := marshalStatementGate(cfg)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		_ = set("CURLIX_AGENT_STATEMENT_GATE", gate, "agent.statementGate")
+	}
+	if cfg.Agent.Recording != nil {
+		_ = set("CURLIX_AGENT_RECORDING", marshalRecording(cfg), "agent.recording")
+	}
+	if cfg.Agent.AccessGrants != nil {
+		grants, err := marshalAccessGrants(cfg)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		_ = set("CURLIX_AGENT_ACCESS_GRANTS", grants, "agent.accessGrants")
+	}
+	if len(cfg.Agent.HTTPListeners) > 0 {
+		listeners, err := marshalHTTPListeners(cfg)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		_ = set("CURLIX_AGENT_HTTP_LISTENERS", listeners, "agent.httpListeners") // first writer
+	}
+	if len(cfg.Agent.MCPListeners) > 0 {
+		listeners, err := marshalMCPListeners(cfg)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		_ = set("CURLIX_AGENT_MCP_LISTENERS", listeners, "agent.mcpListeners") // first writer
+	}
+	if len(cfg.Agent.GRPCListeners) > 0 {
+		listeners, err := marshalGRPCListeners(cfg)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		_ = set("CURLIX_AGENT_GRPC_LISTENERS", listeners, "agent.grpcListeners") // first writer
+	}
+	if len(cfg.Agent.SQLListeners) > 0 {
+		listeners, err := marshalSQLListeners(cfg)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		_ = set("CURLIX_AGENT_SQL_LISTENERS", listeners, "agent.sqlListeners") // first writer
+	}
+	if len(cfg.Agent.SSHListeners) > 0 {
+		listeners, err := marshalSSHListeners(cfg)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		_ = set("CURLIX_AGENT_SSH_LISTENERS", listeners, "agent.sshListeners") // first writer
+	}
+	if len(cfg.Agent.RDPListeners) > 0 {
+		_ = set("CURLIX_AGENT_RDP_LISTENERS", marshalRDPListeners(cfg), "agent.rdpListeners") // first writer
+	}
+	if len(cfg.Agent.Plugins) > 0 {
+		_ = set("CURLIX_AGENT_PLUGINS", marshalPlugins(cfg), "agent.plugins") // first writer
+	}
+	if cfg.Agent.Auth != nil {
+		auth, err := marshalAuth(cfg)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		_ = set("CURLIX_AGENT_AUTH", auth, "agent.auth") // first writer
+	}
+	// env: escape hatch (env-name map inside nested schema).
+	envKeys := make([]string, 0, len(cfg.Env))
+	for k := range cfg.Env {
+		envKeys = append(envKeys, k)
+	}
+	sort.Strings(envKeys)
+	for _, k := range envKeys {
+		key, ok := CanonicalEnvName(k)
+		if !ok {
+			return nil, "", nil, fmt.Errorf("env.%s: not a recognized CURLIX_AGENT_*/CURLIX_GATEWAY_* name", k)
+		}
+		if _, known := knownEnvKeySet[key]; !known {
+			return nil, "", nil, fmt.Errorf("env.%s: unknown environment variable", k)
+		}
+		if err := set(key, cfg.Env[k], "env."+k); err != nil {
+			return nil, "", nil, err
+		}
+		if isSecretKey(key) && strings.TrimSpace(cfg.Env[k]) != "" {
+			warnings = append(warnings, fmt.Sprintf(
+				"secret value for %s is stored inline under env: in the YAML config; prefer an {env:}/{file:} reference", k))
+		}
+	}
+	return values, role, warnings, nil
+}
+
+// marshalHTTPListeners resolves agent.httpListeners secret refs and encodes
+// the listeners as JSON for CURLIX_AGENT_HTTP_LISTENERS (parsed and
+// validated by internal/httplistener at startup). The value contains caller
+// tokens, so the key is treated as secret everywhere (redacted in
+// `config print`, inline-secret warnings in YAML).
+func marshalHTTPListeners(cfg nestedConfig) (string, error) {
+	resolve := func(ref *secretRef, source string) (string, error) {
+		if ref == nil {
+			return "", nil
+		}
+		v, err := ref.resolve()
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", source, err)
+		}
+		return v, nil
+	}
+	type safetyRules struct {
+		ReadOnly       bool     `json:"readOnly,omitempty"`
+		WriteAction    string   `json:"writeAction,omitempty"`
+		AllowedPaths   []string `json:"allowedPaths,omitempty"`
+		BlockedPaths   []string `json:"blockedPaths,omitempty"`
+		AllowedMethods []string `json:"allowedMethods,omitempty"`
+		DenyWords      []string `json:"denyWords,omitempty"`
+	}
+	type caller struct {
+		Name         string      `json:"name"`
+		Token        string      `json:"token,omitempty"`
+		OIDC         *oidcJSON   `json:"oidc,omitempty"`
+		RequireGrant bool        `json:"requireGrant,omitempty"`
+		SafetyRules  safetyRules `json:"safetyRules,omitempty"`
+	}
+	type analyzer struct {
+		HoldAt  int `json:"holdAt,omitempty"`
+		BlockAt int `json:"blockAt,omitempty"`
+	}
+	type masking struct {
+		Enabled  *bool    `json:"enabled,omitempty"`
+		Entities []string `json:"entities,omitempty"`
+		Fields   []string `json:"fields,omitempty"`
+	}
+	type listener struct {
+		Name                       string    `json:"name"`
+		Listen                     string    `json:"listen"`
+		Upstream                   string    `json:"upstream"`
+		UpstreamToken              string    `json:"upstreamToken,omitempty"`
+		Callers                    []caller  `json:"callers"`
+		Masking                    masking   `json:"masking,omitempty"`
+		Analyzer                   analyzer  `json:"analyzer,omitempty"`
+		ApproverToken              string    `json:"approverToken,omitempty"`
+		ApproverOIDC               *oidcJSON `json:"approverOidc,omitempty"`
+		ApprovalTTL                string    `json:"approvalTtl,omitempty"`
+		MaxPending                 int       `json:"maxPending,omitempty"`
+		MaxRequestBytes            int64     `json:"maxRequestBytes,omitempty"`
+		MaxResponseBytes           int64     `json:"maxResponseBytes,omitempty"`
+		UpstreamTimeout            string    `json:"upstreamTimeout,omitempty"`
+		UpstreamInsecureSkipVerify bool      `json:"upstreamInsecureSkipVerify,omitempty"`
+	}
+	out := make([]listener, 0, len(cfg.Agent.HTTPListeners))
+	for i, l := range cfg.Agent.HTTPListeners {
+		src := fmt.Sprintf("agent.httpListeners[%d]", i)
+		upstreamToken, err := resolve(l.UpstreamToken, src+".upstreamToken")
+		if err != nil {
+			return "", err
+		}
+		approverToken, err := resolve(l.ApproverToken, src+".approverToken")
+		if err != nil {
+			return "", err
+		}
+		entry := listener{
+			Name: l.Name, Listen: l.Listen, Upstream: l.Upstream,
+			UpstreamToken: upstreamToken, ApproverToken: approverToken,
+			ApproverOIDC: convertOIDC(l.ApproverOIDC),
+			ApprovalTTL:  l.ApprovalTTL, UpstreamTimeout: l.UpstreamTimeout,
+			Masking: masking{Enabled: l.Masking.Enabled, Entities: l.Masking.Entities, Fields: l.Masking.Fields},
+		}
+		if l.Analyzer.HoldAt != nil {
+			entry.Analyzer.HoldAt = *l.Analyzer.HoldAt
+		}
+		if l.Analyzer.BlockAt != nil {
+			entry.Analyzer.BlockAt = *l.Analyzer.BlockAt
+		}
+		if l.MaxPending != nil {
+			entry.MaxPending = *l.MaxPending
+		}
+		if l.MaxRequestBytes != nil {
+			entry.MaxRequestBytes = *l.MaxRequestBytes
+		}
+		if l.MaxResponseBytes != nil {
+			entry.MaxResponseBytes = *l.MaxResponseBytes
+		}
+		if l.UpstreamInsecureSkipVerify != nil {
+			entry.UpstreamInsecureSkipVerify = *l.UpstreamInsecureSkipVerify
+		}
+		for j, c := range l.Callers {
+			token, err := resolve(c.Token, fmt.Sprintf("%s.callers[%d].token", src, j))
+			if err != nil {
+				return "", err
+			}
+			g := safetyRules{
+				WriteAction:    c.SafetyRules.WriteAction,
+				AllowedPaths:   c.SafetyRules.AllowedPaths,
+				BlockedPaths:   c.SafetyRules.BlockedPaths,
+				AllowedMethods: c.SafetyRules.AllowedMethods,
+				DenyWords:      c.SafetyRules.DenyWords,
+			}
+			if c.SafetyRules.ReadOnly != nil {
+				g.ReadOnly = *c.SafetyRules.ReadOnly
+			}
+			entry.Callers = append(entry.Callers, caller{
+				Name: c.Name, Token: token, OIDC: convertOIDC(c.OIDC),
+				RequireGrant: c.RequireGrant != nil && *c.RequireGrant, SafetyRules: g,
+			})
+		}
+		out = append(out, entry)
+	}
+	b, _ := json.Marshal(out) // plain strings/numbers/bools: cannot fail
+	return string(b), nil
+}
+
+// marshalGRPCListeners resolves agent.grpcListeners secret refs and
+// encodes the listeners as JSON for CURLIX_AGENT_GRPC_LISTENERS
+// (parsed and validated by internal/grpclistener at startup). The
+// value contains caller tokens, so the key is treated as secret
+// everywhere (redacted in `config print`, inline-secret warnings).
+func marshalGRPCListeners(cfg nestedConfig) (string, error) {
+	resolve := func(ref *secretRef, source string) (string, error) {
+		if ref == nil {
+			return "", nil
+		}
+		v, err := ref.resolve()
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", source, err)
+		}
+		return v, nil
+	}
+	type safetyRules struct {
+		ReadOnly       bool     `json:"readOnly,omitempty"`
+		WriteAction    string   `json:"writeAction,omitempty"`
+		AllowedMethods []string `json:"allowedMethods,omitempty"`
+		BlockedMethods []string `json:"blockedMethods,omitempty"`
+	}
+	type caller struct {
+		Name         string      `json:"name"`
+		Token        string      `json:"token"`
+		SafetyRules  safetyRules `json:"safetyRules,omitempty"`
+		RequireGrant bool        `json:"requireGrant,omitempty"`
+	}
+	type masking struct {
+		Enabled  *bool    `json:"enabled,omitempty"`
+		Entities []string `json:"entities,omitempty"`
+		Fields   []int    `json:"fields,omitempty"`
+		Strict   bool     `json:"strict,omitempty"`
+	}
+	type analyzer struct {
+		HoldAt  int `json:"holdAt,omitempty"`
+		BlockAt int `json:"blockAt,omitempty"`
+	}
+	type listener struct {
+		Name                       string   `json:"name"`
+		Listen                     string   `json:"listen"`
+		Upstream                   string   `json:"upstream"`
+		UpstreamToken              string   `json:"upstreamToken,omitempty"`
+		Callers                    []caller `json:"callers"`
+		Masking                    masking  `json:"masking,omitempty"`
+		Analyzer                   analyzer `json:"analyzer,omitempty"`
+		ApproverToken              string   `json:"approverToken,omitempty"`
+		ApproverListen             string   `json:"approverListen,omitempty"`
+		ApprovalTTL                string   `json:"approvalTtl,omitempty"`
+		MaxPending                 int      `json:"maxPending,omitempty"`
+		MaxMessageBytes            int      `json:"maxMessageBytes,omitempty"`
+		UpstreamTLS                bool     `json:"upstreamTls,omitempty"`
+		UpstreamCAFile             string   `json:"upstreamCaFile,omitempty"`
+		UpstreamServerName         string   `json:"upstreamServerName,omitempty"`
+		UpstreamInsecureSkipVerify bool     `json:"upstreamInsecureSkipVerify,omitempty"`
+		ListenCertFile             string   `json:"listenCertFile,omitempty"`
+		ListenKeyFile              string   `json:"listenKeyFile,omitempty"`
+	}
+	out := make([]listener, 0, len(cfg.Agent.GRPCListeners))
+	for i, l := range cfg.Agent.GRPCListeners {
+		src := fmt.Sprintf("agent.grpcListeners[%d]", i)
+		upstreamToken, err := resolve(l.UpstreamToken, src+".upstreamToken")
+		if err != nil {
+			return "", err
+		}
+		approverToken, err := resolve(l.ApproverToken, src+".approverToken")
+		if err != nil {
+			return "", err
+		}
+		entry := listener{
+			Name: l.Name, Listen: l.Listen, Upstream: l.Upstream,
+			UpstreamToken: upstreamToken, ApproverToken: approverToken,
+			ApproverListen: l.ApproverListen, ApprovalTTL: l.ApprovalTTL,
+			UpstreamCAFile: l.UpstreamCAFile, UpstreamServerName: l.UpstreamServerName,
+			ListenCertFile: l.ListenCertFile, ListenKeyFile: l.ListenKeyFile,
+			Masking: masking{Enabled: l.Masking.Enabled, Entities: l.Masking.Entities, Fields: l.Masking.Fields},
+		}
+		if l.Masking.Strict != nil {
+			entry.Masking.Strict = *l.Masking.Strict
+		}
+		if l.Analyzer.HoldAt != nil {
+			entry.Analyzer.HoldAt = *l.Analyzer.HoldAt
+		}
+		if l.Analyzer.BlockAt != nil {
+			entry.Analyzer.BlockAt = *l.Analyzer.BlockAt
+		}
+		if l.MaxPending != nil {
+			entry.MaxPending = *l.MaxPending
+		}
+		if l.MaxMessageBytes != nil {
+			entry.MaxMessageBytes = *l.MaxMessageBytes
+		}
+		if l.UpstreamTLS != nil {
+			entry.UpstreamTLS = *l.UpstreamTLS
+		}
+		if l.UpstreamInsecureSkipVerify != nil {
+			entry.UpstreamInsecureSkipVerify = *l.UpstreamInsecureSkipVerify
+		}
+		for j, c := range l.Callers {
+			token, err := resolve(c.Token, fmt.Sprintf("%s.callers[%d].token", src, j))
+			if err != nil {
+				return "", err
+			}
+			g := safetyRules{
+				WriteAction:    c.SafetyRules.WriteAction,
+				AllowedMethods: c.SafetyRules.AllowedMethods,
+				BlockedMethods: c.SafetyRules.BlockedMethods,
+			}
+			if c.SafetyRules.ReadOnly != nil {
+				g.ReadOnly = *c.SafetyRules.ReadOnly
+			}
+			entry.Callers = append(entry.Callers, caller{
+				Name: c.Name, Token: token, SafetyRules: g,
+				RequireGrant: c.RequireGrant != nil && *c.RequireGrant,
+			})
+		}
+		out = append(out, entry)
+	}
+	b, _ := json.Marshal(out) // plain strings/numbers/bools: cannot fail
+	return string(b), nil
+}
+
+// marshalMCPListeners resolves agent.mcpListeners secret refs and encodes
+// the listeners as JSON for CURLIX_AGENT_MCP_LISTENERS (parsed and
+// validated by internal/mcplistener at startup). The value contains caller
+// tokens and Slack/Teams secrets, so the key is treated as secret everywhere
+// (redacted in `config print`, inline-secret warnings in YAML).
+// Secrets only ever arrive through {env:}/{file:} references here.
+func marshalMCPListeners(cfg nestedConfig) (string, error) {
+	resolve := func(ref *secretRef, source string) (string, error) {
+		if ref == nil {
+			return "", nil
+		}
+		v, err := ref.resolve()
+		if err != nil {
+			return "", fmt.Errorf("%s: %w", source, err)
+		}
+		return v, nil
+	}
+	type caller struct {
+		Name         string `json:"name"`
+		Token        string `json:"token"`
+		RequireGrant bool   `json:"requireGrant,omitempty"`
+	}
+	type tool struct {
+		Name   string `json:"name"`
+		Action string `json:"action"`
+	}
+	type masking struct {
+		Enabled  *bool    `json:"enabled,omitempty"`
+		Entities []string `json:"entities,omitempty"`
+		Fields   []string `json:"fields,omitempty"`
+	}
+	type analyzer struct {
+		HoldAt  int `json:"holdAt,omitempty"`
+		BlockAt int `json:"blockAt,omitempty"`
+	}
+	type slack struct {
+		BotToken        string   `json:"botToken"`
+		SigningSecret   string   `json:"signingSecret"`
+		Channel         string   `json:"channel"`
+		ApproverUserIDs []string `json:"approverUserIds"`
+		APIBaseURL      string   `json:"apiBaseUrl,omitempty"`
+	}
+	type teams struct {
+		AppID          string   `json:"appId"`
+		AppPassword    string   `json:"appPassword"`
+		ServiceURL     string   `json:"serviceUrl"`
+		ConversationID string   `json:"conversationId"`
+		ApproverIDs    []string `json:"approverIds"`
+		TokenURL       string   `json:"tokenUrl,omitempty"`
+		Issuer         string   `json:"issuer,omitempty"`
+		JWKSURL        string   `json:"jwksUrl,omitempty"`
+	}
+	type listener struct {
+		Name                       string   `json:"name"`
+		Listen                     string   `json:"listen"`
+		Upstream                   string   `json:"upstream"`
+		UpstreamToken              string   `json:"upstreamToken,omitempty"`
+		Callers                    []caller `json:"callers"`
+		Tools                      []tool   `json:"tools,omitempty"`
+		DefaultAction              string   `json:"defaultAction,omitempty"`
+		Analyzer                   analyzer `json:"analyzer,omitempty"`
+		Masking                    masking  `json:"masking,omitempty"`
+		ApproverToken              string   `json:"approverToken,omitempty"`
+		Slack                      *slack   `json:"slack,omitempty"`
+		Teams                      *teams   `json:"teams,omitempty"`
+		ApprovalTTL                string   `json:"approvalTtl,omitempty"`
+		MaxPending                 int      `json:"maxPending,omitempty"`
+		MaxRequestBytes            int64    `json:"maxRequestBytes,omitempty"`
+		MaxResponseBytes           int64    `json:"maxResponseBytes,omitempty"`
+		UpstreamTimeout            string   `json:"upstreamTimeout,omitempty"`
+		UpstreamInsecureSkipVerify bool     `json:"upstreamInsecureSkipVerify,omitempty"`
+	}
+	out := make([]listener, 0, len(cfg.Agent.MCPListeners))
+	for i, l := range cfg.Agent.MCPListeners {
+		src := fmt.Sprintf("agent.mcpListeners[%d]", i)
+		upstreamToken, err := resolve(l.UpstreamToken, src+".upstreamToken")
+		if err != nil {
+			return "", err
+		}
+		approverToken, err := resolve(l.ApproverToken, src+".approverToken")
+		if err != nil {
+			return "", err
+		}
+		entry := listener{
+			Name: l.Name, Listen: l.Listen, Upstream: l.Upstream,
+			UpstreamToken: upstreamToken, ApproverToken: approverToken,
+			DefaultAction: l.DefaultAction,
+			ApprovalTTL:   l.ApprovalTTL, UpstreamTimeout: l.UpstreamTimeout,
+			Masking: masking{Enabled: l.Masking.Enabled, Entities: l.Masking.Entities, Fields: l.Masking.Fields},
+		}
+		if l.Analyzer.HoldAt != nil {
+			entry.Analyzer.HoldAt = *l.Analyzer.HoldAt
+		}
+		if l.Analyzer.BlockAt != nil {
+			entry.Analyzer.BlockAt = *l.Analyzer.BlockAt
+		}
+		if l.MaxPending != nil {
+			entry.MaxPending = *l.MaxPending
+		}
+		if l.MaxRequestBytes != nil {
+			entry.MaxRequestBytes = *l.MaxRequestBytes
+		}
+		if l.MaxResponseBytes != nil {
+			entry.MaxResponseBytes = *l.MaxResponseBytes
+		}
+		if l.UpstreamInsecureSkipVerify != nil {
+			entry.UpstreamInsecureSkipVerify = *l.UpstreamInsecureSkipVerify
+		}
+		for j, c := range l.Callers {
+			token, err := resolve(c.Token, fmt.Sprintf("%s.callers[%d].token", src, j))
+			if err != nil {
+				return "", err
+			}
+			entry.Callers = append(entry.Callers, caller{
+				Name: c.Name, Token: token,
+				RequireGrant: c.RequireGrant != nil && *c.RequireGrant,
+			})
+		}
+		for _, t := range l.Tools {
+			entry.Tools = append(entry.Tools, tool{Name: t.Name, Action: t.Action})
+		}
+		if l.Slack != nil {
+			botToken, err := resolve(l.Slack.BotToken, src+".slack.botToken")
+			if err != nil {
+				return "", err
+			}
+			signingSecret, err := resolve(l.Slack.SigningSecret, src+".slack.signingSecret")
+			if err != nil {
+				return "", err
+			}
+			entry.Slack = &slack{
+				BotToken: botToken, SigningSecret: signingSecret,
+				Channel: l.Slack.Channel, ApproverUserIDs: l.Slack.ApproverUserIDs,
+				APIBaseURL: l.Slack.APIBaseURL,
+			}
+		}
+		if l.Teams != nil {
+			appPassword, err := resolve(l.Teams.AppPassword, src+".teams.appPassword")
+			if err != nil {
+				return "", err
+			}
+			entry.Teams = &teams{
+				AppID: l.Teams.AppID, AppPassword: appPassword,
+				ServiceURL: l.Teams.ServiceURL, ConversationID: l.Teams.ConversationID,
+				ApproverIDs: l.Teams.ApproverIDs, TokenURL: l.Teams.TokenURL,
+				Issuer: l.Teams.Issuer, JWKSURL: l.Teams.JWKSURL,
+			}
+		}
+		out = append(out, entry)
+	}
+	b, _ := json.Marshal(out) // plain strings/numbers/bools: cannot fail
+	return string(b), nil
+}
+
+// oidcJSON is the JSON shape internal/identity.Config decodes.
+type oidcJSON struct {
+	Issuer            string   `json:"issuer"`
+	Audience          string   `json:"audience,omitempty"`
+	JWKSURL           string   `json:"jwksUrl,omitempty"`
+	Groups            []string `json:"groups,omitempty"`
+	GroupClaim        string   `json:"groupClaim,omitempty"`
+	AllowInsecureHTTP bool     `json:"allowInsecureHttp,omitempty"`
+}
+
+func convertOIDC(in *oidcYAML) *oidcJSON {
+	if in == nil {
+		return nil
+	}
+	return &oidcJSON{
+		Issuer: in.Issuer, Audience: in.Audience, JWKSURL: in.JWKSURL,
+		Groups: in.Groups, GroupClaim: in.GroupClaim,
+		AllowInsecureHTTP: in.AllowInsecureHTTP,
+	}
+}
+
+// marshalAuth resolves agent.auth secret refs and encodes it as JSON
+// for CURLIX_AGENT_AUTH (parsed and validated by internal/identity at
+// startup). The value contains the SCIM token, so the key is treated
+// as secret everywhere.
+func marshalAuth(cfg nestedConfig) (string, error) {
+	a := cfg.Agent.Auth
+	out := map[string]any{"listen": a.Listen}
+	if a.SAML != nil {
+		out["saml"] = map[string]any{
+			"entityId": a.SAML.EntityID, "acsUrl": a.SAML.ACSURL,
+			"idpEntityId": a.SAML.IdPEntityID, "idpSsoUrl": a.SAML.IdPSSOURL,
+			"idpCertFile": a.SAML.IdPCertFile, "spCertFile": a.SAML.SPCertFile,
+			"groups": a.SAML.Groups, "groupAttribute": a.SAML.GroupAttribute,
+			"allowInsecureHttp": a.SAML.AllowInsecureHTTP,
+		}
+	}
+	if a.SCIM != nil {
+		token, err := a.SCIM.Token.resolve()
+		if err != nil {
+			return "", fmt.Errorf("agent.auth.scim.token: %w", err)
+		}
+		out["scim"] = map[string]any{"token": token}
+	}
+	b, _ := json.Marshal(out) // plain strings/bools: cannot fail
+	return string(b), nil
+}
+
+// marshalPolicy encodes the simple policy section as the same JSON
+// statement-gate value agent.statementGate produces.
+func marshalPolicy(cfg nestedConfig) (string, error) {
+	g := cfg.Policy
+	out := map[string]any{}
+	if g.HoldAt != nil {
+		out["holdAt"] = *g.HoldAt
+	}
+	if g.BlockAt != nil {
+		out["blockAt"] = *g.BlockAt
+	}
+	if g.ApproverToken != nil {
+		v, err := g.ApproverToken.resolve()
+		if err != nil {
+			return "", fmt.Errorf("policy.approver_token: %w", err)
+		}
+		out["approverToken"] = v
+	}
+	if g.ApproverListen != "" {
+		out["approverListen"] = g.ApproverListen
+	}
+	if g.ApprovalTTL != "" {
+		out["approvalTtl"] = g.ApprovalTTL
+	}
+	if g.MaxPending != nil {
+		out["maxPending"] = *g.MaxPending
+	}
+	b, _ := json.Marshal(out) // plain strings/numbers: cannot fail
+	return string(b), nil
+}
+
+// marshalStatementGate encodes agent.statementGate as JSON for
+// CURLIX_AGENT_STATEMENT_GATE (parsed by internal/statementgate).
+func marshalStatementGate(cfg nestedConfig) (string, error) {
+	g := cfg.Agent.StatementGate
+	out := map[string]any{}
+	if g.HoldAt != nil {
+		out["holdAt"] = *g.HoldAt
+	}
+	if g.BlockAt != nil {
+		out["blockAt"] = *g.BlockAt
+	}
+	if g.ApproverToken != nil {
+		v, err := g.ApproverToken.resolve()
+		if err != nil {
+			return "", fmt.Errorf("agent.statementGate.approverToken: %w", err)
+		}
+		out["approverToken"] = v
+	}
+	if g.ApproverListen != "" {
+		out["approverListen"] = g.ApproverListen
+	}
+	if g.ApprovalTTL != "" {
+		out["approvalTtl"] = g.ApprovalTTL
+	}
+	if g.MaxPending != nil {
+		out["maxPending"] = *g.MaxPending
+	}
+	if g.StoreDir != "" {
+		out["storeDir"] = g.StoreDir
+	}
+	b, _ := json.Marshal(out) // plain strings/numbers: cannot fail
+	return string(b), nil
+}
+
+// marshalRecording encodes agent.recording as JSON for
+// CURLIX_AGENT_RECORDING (parsed by internal/recording). Presence of
+// the block enables recording unless enabled: false is explicit.
+func marshalRecording(cfg nestedConfig) string {
+	r := cfg.Agent.Recording
+	out := map[string]any{"enabled": r.Enabled == nil || *r.Enabled}
+	if r.Dir != "" {
+		out["dir"] = r.Dir
+	}
+	if r.Retention != "" {
+		out["retention"] = r.Retention
+	}
+	if r.MaxSummaryBytes != nil {
+		out["maxSummaryBytes"] = *r.MaxSummaryBytes
+	}
+	b, _ := json.Marshal(out)
+	return string(b)
+}
+
+// marshalAccessGrants encodes agent.accessGrants as JSON for
+// CURLIX_AGENT_ACCESS_GRANTS (parsed by internal/accessgrant). The
+// value contains approver/requester tokens, so the key is treated
+// as secret everywhere.
+func marshalAccessGrants(cfg nestedConfig) (string, error) {
+	g := cfg.Agent.AccessGrants
+	out := map[string]any{"enabled": g.Enabled == nil || *g.Enabled}
+	if g.Listen != "" {
+		out["listen"] = g.Listen
+	}
+	if g.Dir != "" {
+		out["dir"] = g.Dir
+	}
+	if g.ApproverToken != nil {
+		v, err := g.ApproverToken.resolve()
+		if err != nil {
+			return "", fmt.Errorf("agent.accessGrants.approverToken: %w", err)
+		}
+		out["approverToken"] = v
+	}
+	if g.RequesterToken != nil {
+		v, err := g.RequesterToken.resolve()
+		if err != nil {
+			return "", fmt.Errorf("agent.accessGrants.requesterToken: %w", err)
+		}
+		out["requesterToken"] = v
+	}
+	if g.ApproverOIDC != nil {
+		out["approverOidc"] = convertOIDC(g.ApproverOIDC)
+	}
+	if g.MaxTTL != "" {
+		out["maxTtl"] = g.MaxTTL
+	}
+	if g.DefaultTTL != "" {
+		out["defaultTtl"] = g.DefaultTTL
+	}
+	if g.RequestTTL != "" {
+		out["requestTtl"] = g.RequestTTL
+	}
+	if len(g.Resources) > 0 {
+		out["resources"] = g.Resources
+	}
+	b, _ := json.Marshal(out)
+	return string(b), nil
+}
+
+// --- print / doctor ---------------------------------------------------------
+
+// ResolvedField is one row of `config print --redacted`.
+type ResolvedField struct {
+	Name   string // canonical env name
+	Value  string // redacted for secrets
+	Source string
+}
+
+// curatedDefaults are shown by config print even when unset.
+var curatedDefaults = []struct{ key, def string }{
+	{"CURLIX_AGENT_LOG_LEVEL", "(info)"},
+	{"CURLIX_AGENT_MODE", ModeListener},
+	{"CURLIX_AGENT_DB_TYPE", "postgres"},
+	{"CURLIX_AGENT_MASK_MODE", ModeStrict},
+	{"CURLIX_GATEWAY_AGENT_LISTEN", ":8010"},
+	{"CURLIX_GATEWAY_SNI_ORG_SUFFIX", "gateway.curlix.io"},
+}
+
+// ResolvedFields returns every configured field with its source, secrets
+// redacted, plus curated defaults. Sorted by canonical name.
+func ResolvedFields() []ResolvedField {
+	var out []ResolvedField
+	add := func(key string) {
+		name := key
+		if v, src, ok := resolveEnv(key); ok {
+			if isSecretKey(key) || strings.Contains(key, "_PEM") {
+				v = "<redacted>"
+			}
+			out = append(out, ResolvedField{Name: name, Value: v, Source: src})
+			return
+		}
+		for _, d := range curatedDefaults {
+			if d.key == key {
+				out = append(out, ResolvedField{Name: name, Value: d.def, Source: "default"})
+			}
+		}
+	}
+	for _, key := range knownEnvKeys {
+		add(key)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// Check is one doctor/preflight result.
+type Check struct {
+	Name   string
+	Status string // ok | warn | error
+	Detail string
+}
+
+// Doctor runs offline preflight checks for a role: config conflicts, DSN
+// shape, required identity/addresses, enum values, address syntax, and
+// referenced files. It opens no network connections.
+func Doctor(role string) []Check {
+	var checks []Check
+	add := func(name, status, detail string) {
+		checks = append(checks, Check{Name: name, Status: status, Detail: detail})
+	}
+	resolveMu.Lock()
+	path, warnings := yamlPath, append([]string(nil), yamlWarnings...)
+	resolveMu.Unlock()
+	if path != "" {
+		add("config file", "ok", path)
+	} else {
+		add("config file", "ok", "none (env/CLI only)")
+	}
+	for _, w := range warnings {
+		add("config warning", "warn", w)
+	}
+
+	checkAddr := func(name, addr string) {
+		if addr == "" {
+			return
+		}
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			// Bare host (port added later) is acceptable for dial targets.
+			if strings.Contains(addr, " ") {
+				add(name, "error", fmt.Sprintf("%q is not a valid host:port", addr))
+			}
+		}
+	}
+	checkFile := func(name, key string) {
+		if p := LookupEnv(key); p != "" {
+			if _, err := os.Stat(p); err != nil {
+				add(name, "error", fmt.Sprintf("%s=%s: %v", key, p, err))
+			} else {
+				add(name, "ok", p)
+			}
+		}
+	}
+
+	switch role {
+	case RoleSidecar, RoleAgent:
+		key := LookupEnv("CURLIX_AGENT_KEY")
+		orgID := LookupEnv("CURLIX_AGENT_ORG_ID")
+		gatewayAddr := LookupEnv("CURLIX_AGENT_GATEWAY")
+		if key != "" {
+			dsn, err := parseAgentKey(key)
+			if err != nil {
+				add("identity key", "error", err.Error())
+			} else {
+				add("identity key", "ok", "DSN parses (org/agent/host derived; secret redacted)")
+				if orgID == "" {
+					orgID = dsn.OrgID
+				}
+				if gatewayAddr == "" {
+					gatewayAddr = muxAddr(dsn.GatewayHost, "enroll")
+				}
+			}
+		} else if LookupEnv("CURLIX_AGENT_TOKEN") != "" || LookupEnv("CURLIX_AGENT_ENROLLMENT_TOKEN") != "" {
+			add("identity key", "ok", "token-based identity configured")
+		} else if role == RoleSidecar {
+			add("identity key", "ok", "none (sidecar needs no Gateway identity or control plane)")
+		} else {
+			add("identity key", "warn", "no CURLIX_AGENT_KEY/token set; standalone listener-only mode only")
+		}
+		if role == RoleSidecar {
+			// Fail closed: Sidecar is local listeners only. Gateway /
+			// control-plane identity, tunnel/query dispatch, RDP,
+			// recording/replay, access grants, and SAML/SCIM identity
+			// belong to the Agent+Gateway fallback; never silently
+			// change mode because they are present in the config.
+			for _, item := range []struct{ name, key, hint string }{
+				{"gateway identity", "CURLIX_AGENT_KEY", "remove identity.key / CURLIX_AGENT_KEY, or run curlix agent"},
+				{"gateway identity", "CURLIX_AGENT_TOKEN", "remove identity.token / CURLIX_AGENT_TOKEN, or run curlix agent"},
+				{"gateway identity", "CURLIX_AGENT_ENROLLMENT_TOKEN", "remove the enrollment token, or run curlix agent"},
+				{"gateway address", "CURLIX_AGENT_GATEWAY", "remove gateway.addr / CURLIX_AGENT_GATEWAY, or run curlix agent"},
+				{"gateway address", "CURLIX_AGENT_ENROLL_GATEWAY", "remove gateway.enrollAddr, or run curlix agent"},
+				{"gateway address", "CURLIX_AGENT_GATEWAY_ADDR", "remove gateway.dispatchAddr / CURLIX_AGENT_GATEWAY_ADDR, or run curlix agent"},
+				{"gateway address", "CURLIX_AGENT_NATIVE_GATEWAY", "remove gateway.nativeAddr / CURLIX_AGENT_NATIVE_GATEWAY, or run curlix agent"},
+				{"control plane", "CURLIX_GATEWAY_CONTROL_PLANE_URL", "remove controlPlane.url, or run curlix gateway"},
+				{"gateway identity", "CURLIX_AGENT_ORG_ID", "remove identity.orgId / CURLIX_AGENT_ORG_ID, or run curlix agent"},
+				{"gateway identity", "CURLIX_AGENT_ID", "remove identity.agentId / CURLIX_AGENT_ID, or run curlix agent"},
+				{"gateway identity", "CURLIX_AGENT_AGENT_ID", "remove identity.agentId / CURLIX_AGENT_AGENT_ID, or run curlix agent"},
+				{"control plane", "CURLIX_AGENT_PATH_LABEL_URL", "path labelling reports to a control plane; remove it, or run curlix agent"},
+				{"rdp listeners", "CURLIX_AGENT_RDP_LISTENERS", "RDP needs curlix agent + curlix gateway"},
+				{"grpc listeners", "CURLIX_AGENT_GRPC_LISTENERS", "gRPC listeners need curlix agent + curlix gateway"},
+				{"sql listeners", "CURLIX_AGENT_SQL_LISTENERS", "SQL listeners need curlix agent + curlix gateway"},
+				{"recording", "CURLIX_AGENT_RECORDING", "session recording/replay needs curlix agent + curlix gateway"},
+				{"access grants", "CURLIX_AGENT_ACCESS_GRANTS", "access grants need curlix agent + curlix gateway"},
+				{"identity auth", "CURLIX_AGENT_AUTH", "SAML/SCIM identity needs curlix agent + curlix gateway"},
+			} {
+				if LookupEnv(item.key) != "" {
+					add(item.name, "error", "sidecar is local listeners only: "+item.hint)
+				}
+			}
+			if raw := LookupEnv("CURLIX_AGENT_TARGETS"); raw != "" {
+				var targets []struct {
+					Name string `json:"name"`
+				}
+				if err := json.Unmarshal([]byte(raw), &targets); err == nil && len(targets) > 1 {
+					add("listeners", "error", "sidecar binds one native database listener per process; run one sidecar per database listener, or use curlix agent + curlix gateway")
+				}
+			}
+		}
+		mode := strings.ToLower(LookupEnv("CURLIX_AGENT_MODE"))
+		if mode == "" {
+			mode = ModeListener
+		}
+		if role == RoleSidecar && mode == ModeTunnel {
+			add("agent mode", "error", "tunnel mode needs curlix agent + curlix gateway; sidecar is listener-only")
+		} else if mode != ModeListener && mode != ModeTunnel {
+			add("agent mode", "error", fmt.Sprintf("mode %q (want listener or tunnel)", mode))
+		} else {
+			add("agent mode", "ok", mode)
+		}
+		if mode == ModeTunnel && gatewayAddr == "" && LookupEnv("CURLIX_AGENT_NATIVE_GATEWAY") == "" {
+			add("gateway address", "error", "tunnel mode needs gateway.addr / CURLIX_AGENT_GATEWAY / a key DSN")
+		} else if gatewayAddr != "" {
+			add("gateway address", "ok", gatewayAddr)
+			checkAddr("gateway address", gatewayAddr)
+		}
+		if mode == ModeListener && LookupEnv("CURLIX_AGENT_UPSTREAM") == "" && LookupEnv("CURLIX_AGENT_TARGETS") == "" && LookupEnv("CURLIX_AGENT_HTTP_LISTENERS") == "" && LookupEnv("CURLIX_AGENT_MCP_LISTENERS") == "" && LookupEnv("CURLIX_AGENT_GRPC_LISTENERS") == "" && LookupEnv("CURLIX_AGENT_SQL_LISTENERS") == "" && LookupEnv("CURLIX_AGENT_SSH_LISTENERS") == "" && LookupEnv("CURLIX_AGENT_RDP_LISTENERS") == "" && LookupEnv("CURLIX_AGENT_K8S_API_LISTEN_ADDR") == "" && key == "" {
+			if role == RoleSidecar {
+				add("upstream", "error", "sidecar needs at least one listener (listeners: in curlix.yaml, or agent.httpListeners/mcpListeners/sshListeners/k8s.apiListenAddr)")
+			} else {
+				add("upstream", "warn", "listener mode with no upstream/targets configured")
+			}
+		}
+		if orgID == "" && key != "" {
+			add("org id", "warn", "org id not set and not derivable from key")
+		}
+		dbType := strings.ToLower(LookupEnv("CURLIX_AGENT_DB_TYPE"))
+		switch dbType {
+		case "", "postgres", "mysql", "mongodb", "mongo", "snowflake", "mssql":
+		default:
+			add("db type", "error", fmt.Sprintf("dbType %q", dbType))
+		}
+		maskMode := strings.ToLower(LookupEnv("CURLIX_AGENT_MASK_MODE"))
+		switch maskMode {
+		case "", ModeStrict, ModeBestEffort, ModeOff:
+			if maskMode == ModeOff {
+				add("masking", "warn", "masking mode off (explicit opt-out)")
+			}
+		default:
+			add("masking", "error", fmt.Sprintf("masking mode %q (want strict, best-effort, or off)", maskMode))
+		}
+		if truthy(LookupEnv("CURLIX_AGENT_INSECURE")) || truthy(LookupEnv("CURLIX_AGENT_INSECURE_TLS")) {
+			add("tls", "warn", "insecure TLS/plaintext enabled (development only)")
+		}
+		checkAddr("listen", LookupEnv("CURLIX_AGENT_LISTEN"))
+		checkAddr("upstream", LookupEnv("CURLIX_AGENT_UPSTREAM"))
+		if raw := LookupEnv("CURLIX_AGENT_HTTP_LISTENERS"); raw != "" {
+			var listeners []struct {
+				Name   string `json:"name"`
+				Listen string `json:"listen"`
+			}
+			if err := json.Unmarshal([]byte(raw), &listeners); err != nil {
+				add("http listeners", "error", "agent.httpListeners does not parse: "+err.Error())
+			} else {
+				names := make([]string, 0, len(listeners))
+				for _, l := range listeners {
+					names = append(names, l.Name+" on "+l.Listen)
+				}
+				add("http listeners", "ok", strings.Join(names, ", ")+" (full validation at agent startup)")
+			}
+		}
+		for _, item := range []struct{ label, key, yaml string }{
+			{"mcp listeners", "CURLIX_AGENT_MCP_LISTENERS", "agent.mcpListeners"},
+			{"grpc listeners", "CURLIX_AGENT_GRPC_LISTENERS", "agent.grpcListeners"},
+			{"ssh listeners", "CURLIX_AGENT_SSH_LISTENERS", "agent.sshListeners"},
+			{"rdp listeners", "CURLIX_AGENT_RDP_LISTENERS", "agent.rdpListeners"},
+			{"wasm plugins", "CURLIX_AGENT_PLUGINS", "agent.plugins"},
+		} {
+			raw := LookupEnv(item.key)
+			if raw == "" {
+				continue
+			}
+			var listeners []struct {
+				Name   string `json:"name"`
+				Listen string `json:"listen"`
+				Path   string `json:"path"`
+			}
+			if err := json.Unmarshal([]byte(raw), &listeners); err != nil {
+				add(item.label, "error", item.yaml+" does not parse: "+err.Error())
+				continue
+			}
+			names := make([]string, 0, len(listeners))
+			for _, l := range listeners {
+				where := l.Listen
+				if where == "" {
+					where = l.Path
+				}
+				names = append(names, l.Name+" on "+where)
+			}
+			add(item.label, "ok", strings.Join(names, ", ")+" (full validation at agent startup)")
+		}
+		for _, item := range []struct{ name, key string }{
+			{"recording", "CURLIX_AGENT_RECORDING"},
+			{"access grants", "CURLIX_AGENT_ACCESS_GRANTS"},
+		} {
+			if raw := LookupEnv(item.key); raw != "" {
+				var parsed struct {
+					Enabled bool   `json:"enabled"`
+					Dir     string `json:"dir"`
+					Listen  string `json:"listen"`
+				}
+				if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+					add(item.name, "error", item.key+" does not parse: "+err.Error())
+				} else if parsed.Enabled && parsed.Dir == "" {
+					add(item.name, "error", item.name+" enabled but dir is empty")
+				} else if parsed.Enabled {
+					add(item.name, "ok", "dir "+parsed.Dir+" (full validation at agent startup)")
+				} else {
+					add(item.name, "ok", "disabled")
+				}
+			}
+		}
+		if raw := LookupEnv("CURLIX_AGENT_AUTH"); raw != "" {
+			var auth struct {
+				Listen string          `json:"listen"`
+				SAML   json.RawMessage `json:"saml"`
+				SCIM   json.RawMessage `json:"scim"`
+			}
+			if err := json.Unmarshal([]byte(raw), &auth); err != nil {
+				add("identity auth", "error", "agent.auth does not parse: "+err.Error())
+			} else {
+				protocols := []string{}
+				if auth.SAML != nil {
+					protocols = append(protocols, "saml")
+				}
+				if auth.SCIM != nil {
+					protocols = append(protocols, "scim")
+				}
+				add("identity auth", "ok", strings.Join(protocols, "+")+" on "+auth.Listen+" (full validation at agent startup)")
+			}
+		}
+		if raw := LookupEnv("CURLIX_AGENT_SQL_LISTENERS"); raw != "" {
+			var listeners []struct {
+				Name    string `json:"name"`
+				Dialect string `json:"dialect"`
+				Listen  string `json:"listen"`
+			}
+			if err := json.Unmarshal([]byte(raw), &listeners); err != nil {
+				add("sql listeners", "error", "agent.sqlListeners does not parse: "+err.Error())
+			} else {
+				names := make([]string, 0, len(listeners))
+				for _, l := range listeners {
+					names = append(names, l.Name+" ("+l.Dialect+") on "+l.Listen)
+				}
+				add("sql listeners", "ok", strings.Join(names, ", ")+" (full validation at agent startup)")
+			}
+		}
+		checkFile("ca bundle file", "CURLIX_AGENT_CA_BUNDLE_FILE")
+		checkFile("masking overlay file", "CURLIX_AGENT_PII_OVERLAY_FILE")
+		checkFile("recognizers file", "CURLIX_AGENT_MASK_RECOGNIZERS_FILE")
+		checkFile("kubeconfig", "CURLIX_AGENT_K8S_KUBECONFIG")
+	case RoleGateway:
+		listen := LookupEnv("CURLIX_GATEWAY_AGENT_LISTEN")
+		if listen == "" {
+			listen = ":8010"
+		}
+		if _, _, err := net.SplitHostPort(listen); err != nil {
+			add("agent listen", "error", fmt.Sprintf("%q is not a valid listen address", listen))
+		} else {
+			add("agent listen", "ok", listen)
+		}
+		cpURL := LookupEnv("CURLIX_GATEWAY_CONTROL_PLANE_URL")
+		cpToken := LookupEnv("CURLIX_GATEWAY_CONTROL_PLANE_TOKEN")
+		switch {
+		case cpURL != "" && cpToken == "":
+			add("control plane", "error", "controlPlane.url set but no token (controlPlane.token / CURLIX_GATEWAY_CONTROL_PLANE_TOKEN)")
+		case cpURL != "":
+			add("control plane", "ok", cpURL)
+		default:
+			add("control plane", "warn", "no Cloud Control Plane URL; client connections fail closed")
+		}
+		if LookupEnv("CURLIX_GATEWAY_MTLS_CA_BUNDLE_PEM") == "" && LookupEnv("CURLIX_GATEWAY_MTLS_CA_BUNDLE_FILE") == "" &&
+			LookupEnv("CURLIX_AGENT_CA_CERT_PEM") == "" && LookupEnv("CURLIX_AGENT_CA_CERT_FILE") == "" {
+			add("agent mTLS CA", "warn", "no CA bundle configured; agent listener may refuse to start")
+		} else {
+			add("agent mTLS CA", "ok", "CA bundle configured")
+		}
+		if raw := LookupEnv("CURLIX_GATEWAY_CLIENTS"); raw != "" {
+			var clients []ClientListener
+			if err := json.Unmarshal([]byte(raw), &clients); err != nil {
+				add("clients", "error", "gateway.clients does not parse: "+err.Error())
+			} else {
+				add("clients", "ok", fmt.Sprintf("%d client listener(s)", len(clients)))
+			}
+		}
+		checkAddr("mux listen", LookupEnv("CURLIX_GATEWAY_MUX_LISTEN"))
+		checkFile("mtls ca bundle file", "CURLIX_GATEWAY_MTLS_CA_BUNDLE_FILE")
+		checkFile("mtls server cert file", "CURLIX_GATEWAY_MTLS_SERVER_CERT_FILE")
+		checkFile("mtls server key file", "CURLIX_GATEWAY_MTLS_SERVER_KEY_FILE")
+	default:
+		add("role", "error", fmt.Sprintf("unknown role %q (want sidecar, agent, or gateway)", role))
+	}
+	return checks
+}

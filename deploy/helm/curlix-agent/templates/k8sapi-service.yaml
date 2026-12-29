@@ -1,0 +1,20 @@
+{{- if .Values.k8sApi.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "curlix-agent.fullname" . }}-k8s-api
+  labels:
+    {{- include "curlix-agent.labels" . | nindent 4 }}
+spec:
+  # This is the governed-access-parity listener (docs/design/kubernetes-access-broker.md §11.1)
+  # kubectl actually connects to, so it needs a real ClusterIP/LoadBalancer/NodePort. SANs on the
+  # self-signed cert in secret.yaml match this Service's name exactly — renaming it invalidates
+  # that cert.
+  type: {{ .Values.k8sApi.service.type }}
+  selector:
+    {{- include "curlix-agent.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: k8s-api
+      port: {{ .Values.k8sApi.containerPort }}
+      targetPort: k8s-api
+{{- end }}

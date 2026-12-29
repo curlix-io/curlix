@@ -1,0 +1,377 @@
+# Default values for curlix-agent.
+# See deploy/README.md in this repo for the install contract (one CURLIX_AGENT_KEY,
+# outbound :8010 SNI mux) and the CURLIX_AGENT_* env vars this chart wires up
+# this chart wires up — every value below maps 1:1 to a documented env var, same as the Docker
+# and CloudFormation install paths minted by Curlix's Administration → Agents enroll flow.
+
+image:
+  repository: ghcr.io/curlix-io/curlix
+  tag: "0.3.0" # pinned to the chart/app release version — scripts/check-version.sh enforces this
+  pullPolicy: IfNotPresent
+
+replicaCount: 1
+
+logLevel: info
+
+# --- Connection (required) ---------------------------------------------------------------------
+# connection.agentKey is the Agent's whole identity: a long-lived, reusable bearer
+# credential presented fresh on
+# every boot — never self-issued or persisted to disk. There is no cert-based enrollment
+# alternative (see docs/design/kubernetes-access-broker.md §12.1). This chart derives connection.orgId, connection.agentId,
+# connection.agentGateway, and connection.caBundlePem from agentKey's DSN when the discrete
+# field below is left empty — see curlix-agent.primaryDsn and its
+# dsnOrgId/dsnAgentId/dsnHost/dsnCaBundlePem helpers in templates/_helpers.tpl. Every discrete
+# field below works as an explicit override (and always wins over the derived value) for
+# deployments that need a different value than what's embedded in the DSN.
+connection:
+  orgId: "" # Derived from agentKey's DSN when empty. Required (directly or via derivation)
+    # whenever nativeProxy.enabled AND nativeProxy.mode=tunnel — the tunnel agent config path
+    # (config.LoadNativeProxy) reads CURLIX_AGENT_ORG_ID with no other fallback. Leaving both empty while
+    # tunnel mode is on sends an empty tenant_id, which the control plane rejects — the chart
+    # fails fast on this instead (see the nativeProxy.enabled check below). Not needed for
+    # nativeProxy.mode=listener — that mode never enrolls with any gateway.
+  agentKey: "" # CURLIX_AGENT_KEY — required. Single-string
+    # curlix://org:token@host?agent_id=..&ca=.. DSN minted by Curlix Administration →
+    # Agents. Mutually exclusive in effect with replicaCount > 1 — the chart fails fast if
+    # both are set (a shared static credential across replicas causes gateway-side connection
+    # flapping).
+  agentGateway: "" # host:port override. Egress contract: outbound TCP :8010 to the
+    # gateway SNI mux (enroll.*/gateway.*) — see deploy/README.md. When empty the
+    # chart derives the bearer dispatch address from agentKey's DSN host at data-plane
+    # enroll.* :8010 mux endpoint from the DSN when empty (enroll.curlix.io:8010) —
+    # override only if the tunnel needs a different host:port than the DSN's own.
+  agentId: "" # stable agent instance id. Derived from agentKey's agent_id= query param when
+    # empty; falls back to the release name if neither is set.
+  caBundlePem: "" # SaaS CA public cert (PEM) — not secret, but still stored in the Secret for
+    # convenience. Derived from agentKey's ca= query param when empty (see
+    # curlix-agent.hasCaBundle) — this is the agent-gateway CA specifically, a
+    # different CA than nativeProxy.caBundlePem below (see curlix-io/curlix#90).
+  # Preferred in production: reference a Secret you manage outside Helm
+  # (External Secrets, Sealed Secrets, Vault injector, or kubectl) instead of
+  # putting agentKey in values / the Helm release record. The Secret must
+  # contain the enrollment DSN under existingSecret.key. Set exactly one of
+  # agentKey / existingSecret.name. With existingSecret the chart cannot
+  # derive org/gateway/CA from the DSN, so set the discrete connection.* /
+  # gateway.* overrides your deployment needs (validation fails closed for
+  # nativeProxy tunnel without connection.orgId).
+  existingSecret:
+    name: ""
+    key: CURLIX_AGENT_KEY
+  skipServerCertVerification: false # CURLIX_AGENT_INSECURE_TLS — DANGEROUS: disables TLS server certificate verification
+    # Only for development/testing. Accepting any certificate is a MITM vulnerability in production.
+    # Default: false (safe). Must never be true in production.
+
+apiBaseUrl: "https://api.curlix.io"
+
+# When true (default, matches CloudFormation's EnableSessionReplay), curlix-agent streams a masked
+# replay transcript (already-redacted input/output wire bytes, never raw values) of each
+# native-access session up to the control plane for the session detail page's "Replay" view.
+sessionReplayEnabled: true
+
+# Local session recording + access grants (docs/recording-and-grants.md). Empty = disabled.
+# configJson is the JSON form of agent.recording / agent.accessGrants, wired to
+# CURLIX_AGENT_RECORDING / CURLIX_AGENT_ACCESS_GRANTS via the chart Secret (the grants
+# value contains approver/requester tokens). Point dir under /var/lib/gateway (the
+# writable emptyDir) or a mounted volume; emptyDir contents do not survive pod deletion.
+recording:
+  configJson: "" # e.g. '{"enabled":true,"dir":"/var/lib/gateway/recordings","retention":"720h"}'
+accessGrants:
+  configJson: "" # e.g. '{"enabled":true,"listen":"127.0.0.1:18091","dir":"/var/lib/gateway/grants","approverToken":"...","resources":["demo-api"]}'
+
+# --- Gateway dispatch (Query SQL/Mongo execution through this agent) ----------------
+gateway:
+  enabled: true
+  addr: "" # host:port (CURLIX_AGENT_GATEWAY_ADDR). Derived from agentKey's DSN host:
+    # gateway.* :8010 mux endpoint derived from the DSN when empty (gateway.curlix.io:8010).
+  enrollAddr: "" # host:port override for the gateway enroll endpoint; empty derives like addr.
+  targetsJson: "[]" # CURLIX_AGENT_GATEWAY_TARGETS — usually left "[]"; databases resolve dynamically per call
+  maxSessions: 8
+
+# --- Native DB wire-proxy (optional; only needed for native psql/DBeaver/mysql-CLI access) -----
+# Two mutually exclusive modes, picked by `mode`:
+#   "tunnel"   — dials enroll.curlix.io:8010 (ALPN curlix-native-tunnel) to the shared gateway; native clients reach it via <org>.gateway.curlix.io protocol ports (the org
+#                pinned to that gateway gets it; every other org gets nothing — see
+#                docs/design/kubernetes-access-broker.md §11.1). Kept for CloudFormation/ECS
+#                parity and orgs reaching a database this agent isn't running alongside.
+#   "listener" — governed-access-parity mode, mirroring k8sApi below: the agent serves the
+#                native wire protocol directly off its own Service, no gateway hop, no single-org
+#                bottleneck. One db type per release (the agent binary's listener mode is
+#                single-target by design — deploy this chart again with a different
+#                `nativeProxy.listener.dbType` for a second database).
+nativeProxy:
+  enabled: false
+  mode: "" # CURLIX_AGENT_MODE — "tunnel" or "listener"
+
+  # --- mode: tunnel ------------------------------------------------------------------------------
+  gateway: "" # CURLIX_AGENT_NATIVE_GATEWAY
+  caBundlePem: "" # CURLIX_AGENT_NATIVE_MTLS_CA_BUNDLE_PEM — the native gateway's CA (distinct from
+  serverCaBundlePem: "" # CURLIX_AGENT_NATIVE_MTLS_SERVER_CA_BUNDLE_PEM — dedicated gateway server CA
+  serverName: "" # CURLIX_AGENT_NATIVE_MTLS_SERVER_NAME — expected gateway certificate name
+    # connection.caBundlePem/agentKey's embedded ca=, which is the agent-gateway CA — see
+    # curlix-io/curlix#90). The bearer-only tunnel connection presents no client cert, so
+    # server verification here is not optional whenever the native gateway's cert isn't
+    # publicly-trusted — required in that case, matching CloudFormation's NativeProxyCaBundlePem.
+  skipServerCertVerification: false # CURLIX_AGENT_NATIVE_MTLS_INSECURE — DANGEROUS: disables TLS verification for tunnel mode
+    # Only for development/testing. Accepting any certificate is a MITM vulnerability in production.
+    # Default: false (safe). Must never be true in production.
+
+  # --- mode: listener (governed-access-parity, no gateway.curlix.io hop) ----------------------------
+  listener:
+    dbType: postgres # CURLIX_AGENT_DB_TYPE — postgres | mysql | mongo
+    upstreamAddr: "" # CURLIX_AGENT_UPSTREAM — required, e.g. "my-postgres.svc.cluster.local:5432"
+    containerPort: 0 # CURLIX_AGENT_LISTEN port — 0 = the agent binary's own per-dbType default
+      # (15432 postgres, 13306 mysql, 27018 mongo), same convention the shared gateway's ports use.
+    service:
+      type: ClusterIP # ClusterIP for cluster-internal reach; LoadBalancer/NodePort for external
+        # native clients — a deliberate exposure decision for the operator, not a chart default.
+    tls:
+      certPem: "" # CURLIX_AGENT_CLIENT_TLS_CERT_PEM — empty generates a self-signed cert at install
+        # time (persisted across upgrades via a Secret lookup, same as k8sApi.tls below — shares
+        # the same generated cert/Secret when both are enabled).
+      keyPem: "" # CURLIX_AGENT_CLIENT_TLS_KEY_PEM
+
+# --- In-cluster Kubernetes API proxy (kubectl, no gateway.curlix.io hop) --------------------------
+# governed-access-parity path (docs/design/kubernetes-access-broker.md §11.1): when this agent
+# runs INSIDE the cluster it's granting access to (the common Helm case), it serves kubectl
+# directly off its own in-cluster Service instead of tunneling out to the shared, single-org-pinned
+# gateway.curlix.io gateway and back in. Independent of nativeProxy above (that's for native DB access
+# only) — enable this one for Kubernetes specifically. Requires serviceAccount.create=true +
+# rbac.create=true (or an equivalent externally-managed ServiceAccount) so the credential exchange
+# below (CURLIX_AGENT_K8S_CREDENTIAL_EXCHANGE_URL, e.g. k8s_token_request mode) can actually mint a
+# scoped token — see the RBAC section further down.
+k8sApi:
+  enabled: false
+  containerPort: 8443
+  upstreamAddr: "" # CURLIX_AGENT_K8S_API_UPSTREAM_ADDR — empty defaults to "kubernetes.default.svc:443"
+    # (this cluster's own API server), correct for the overwhelmingly common case. Override only
+    # for an unusual topology.
+  service:
+    type: ClusterIP # ClusterIP for cluster-internal reach (e.g. a jump host/CI runner in the same
+      # cluster/VPC); set to LoadBalancer or NodePort for external kubectl clients — that's a
+      # deliberate network-exposure decision for the operator, not a chart default.
+  tls:
+    certPem: "" # CURLIX_AGENT_K8S_CLIENT_TLS_CERT_PEM — empty generates a self-signed cert at install
+      # time (persisted across upgrades via a Secret lookup), matching the DB wire listener's
+      # CURLIX_AGENT_CLIENT_TLS_SELF_SIGNED fallback. `curlix k8s proxy` (the CLI) still verifies real
+      # TLS on its kubectl-facing leg regardless — this cert is only the agent<->CLI leg, which
+      # needs `--insecure` unless you override this with a cert your kubectl already trusts.
+    keyPem: "" # CURLIX_AGENT_K8S_CLIENT_TLS_KEY_PEM
+
+# --- Governed kubectl exec (AI-agent tool dispatch: kubectl_exec / k8s_token_request) -----------
+# Separate from k8sApi above: k8sApi is the agent's own in-cluster kubectl-facing listener
+# (curlix k8s proxy). This section is what makes the agent (curlix-agent, Go) register the
+# kubectl_exec/k8s_token_request AI-agent tools at all — per curlix-io/curlix's
+# cmd/curlix/agent.go, the agent only registers those tools when CURLIX_AGENT_K8S_KUBECONFIG or
+# CURLIX_AGENT_K8S_CONTEXT is set; there is no dedicated "in-cluster ServiceAccount, no kubeconfig"
+# gate upstream yet (see agent.go's own comment: that story "hasn't been scoped"). Until upstream
+# adds a native in-cluster mode, this chart works around the gap the standard way any pod
+# authenticates to its own API server: it renders a kubeconfig that points at
+# "https://kubernetes.default.svc", trusts the cluster CA from the pod's own projected
+# ServiceAccount volume, and reads the bearer token live from that same volume's `token` file via
+# `tokenFile` (so token rotation is handled by kubelet, not baked into the ConfigMap) — then points
+# CURLIX_AGENT_K8S_KUBECONFIG at that rendered file. No literal credential is stored in the ConfigMap.
+# Requires serviceAccount.create=true + rbac.create=true (same ServiceAccount/RBAC k8sApi uses) —
+# this is what the mounted token authenticates as, so exec dispatch is scoped by rbac.rules exactly
+# like k8sApi's credential exchange. Off by default: enabling governed kubectl exec dispatch is a
+# real capability decision, not something a chart should turn on silently.
+k8sExec:
+  enabled: false
+  contextName: in-cluster # CURLIX_AGENT_K8S_CONTEXT — only matters if you override kubeconfigYaml
+    # below with a multi-context kubeconfig; the generated single-context kubeconfig ignores this.
+  kubeconfigYaml: "" # Escape hatch: supply a complete kubeconfig verbatim (e.g. for an agent
+    # that dispatches to a DIFFERENT cluster than the one it runs in) instead of the generated
+    # in-cluster one. If set, this exact content is used and contextName above is passed through.
+
+# --- PII masking (Presidio companion containers) ------------------------------------------------------------
+# Always-on by default, matching the CloudFormation deploy's posture (see
+# docs/operations/customer-onboarding.md "PII masking (always on — 3 containers)") — this is a
+# product policy decision, not just an engineering default. Set masking.enabled=false only for a
+# deliberate, reviewed exception.
+masking:
+  enabled: true
+  mode: best-effort # CURLIX_AGENT_MASK_MODE
+  entities: "" # CURLIX_AGENT_MASK_ENTITIES — empty = all supported entity types
+  analyzer:
+    image: mcr.microsoft.com/presidio-analyzer:2.2.362
+    resources:
+      requests:
+        cpu: "1"
+        memory: 2Gi
+      limits:
+        cpu: "1"
+        memory: 2Gi
+  anonymizer:
+    image: mcr.microsoft.com/presidio-anonymizer:2.2.362
+    resources:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        cpu: 250m
+        memory: 512Mi
+  # Container securityContext for both Presidio companion containers. They run as the pod's
+  # 10001:10001 (see podSecurityContext below) with a read-only root filesystem and a
+  # writable emptyDir on /tmp (gunicorn worker heartbeat files); HOME and
+  # PYTHONDONTWRITEBYTECODE are set in the template so nothing needs to write into the
+  # image. The upstream Presidio images' own default user is not pinned by this chart,
+  # so if a future upstream image cannot run as an arbitrary UID, relax this block
+  # (and podSecurityContext) rather than the agent's.
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop:
+        - ALL
+
+agent:
+  # The dial-out agent opens no inbound listener by default, so the chart
+  # ships no HTTP probe and does not invent one. Set these only to a probe
+  # you have verified against your enabled listeners, e.g. a tcpSocket probe
+  # on k8sApi.containerPort / the native listener port. Presidio companion
+  # containers keep their own /health probes in the template.
+  startupProbe: {}
+  readinessProbe: {}
+  livenessProbe: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: 250m
+      memory: 256Mi
+
+# --- Pod/container security ---------------------------------------------------------------------
+# Every container in the pod (agent, CA-fetch init container, Presidio companion containers) runs as
+# the fixed non-root user 10001:10001 with all capabilities dropped, no privilege escalation,
+# the RuntimeDefault seccomp profile, and a read-only root filesystem. Writable paths are
+# explicit emptyDir mounts: /tmp, /home/curlix (awscli/kubectl caches), and /var/lib/gateway
+# (identity/TLS material). fsGroup makes those emptyDirs writable by 10001.
+#
+# WARNING: image.tag above still pins 0.3.0, which was published before the image gained its
+# USER 10001:10001 — that image runs as root, so runAsNonRoot will refuse to start it. Do not
+# roll this chart out against 0.3.0; it needs the first image release that carries the
+# non-root user, or podSecurityContext/securityContext relaxed until then.
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+# Container securityContext for the agent and the CA-fetch init container.
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+# --- Identity (no PersistentVolumeClaim — see connection.agentKey above) --------------------
+# This chart is a plain Deployment with no PVC: connection.agentKey (required) is presented
+# fresh on every boot — nothing is ever written to disk at all.
+
+# --- In-cluster Kubernetes access broker RBAC ---------------------------------------------------
+# When this agent is meant to broker access to the cluster it runs IN (the common case for
+# Helm installs — see docs/design/kubernetes-access-broker.md §10), it needs its own ServiceAccount
+# and RBAC rather than an external kubeconfig. Off by default: enabling broad in-cluster RBAC is a
+# real security decision, not a default a chart should choose silently.
+serviceAccount:
+  create: false
+  name: ""
+  annotations: {}
+  # Least privilege: no API token is mounted unless a Kubernetes-broker
+  # feature (k8sApi / k8sExec) is enabled or you explicitly opt in here.
+  automountToken: false
+
+rbac:
+  create: false
+  # "namespace" renders a Role/RoleBinding in the release namespace (least
+  # privilege; use it when the agent brokers only its own namespace).
+  # "cluster" renders the ClusterRole/ClusterRoleBinding the chart shipped
+  # originally. Default stays "cluster" for upgrade compatibility; the
+  # production example selects "namespace" with trimmed rules.
+  scope: cluster
+  # Minimal read-only cluster access by default when rbac.create=true — expand via Curlix's own
+  # resource_roles/command-policy layer (server-side authZ), not by widening this ClusterRole.
+  # See docs/design/kubernetes-access-broker.md §5.
+  rules:
+    - apiGroups: [""]
+      resources: ["pods", "pods/log", "services", "namespaces", "events", "configmaps"]
+      verbs: ["get", "list", "watch"]
+    - apiGroups: ["apps"]
+      resources: ["deployments", "replicasets", "statefulsets", "daemonsets"]
+      verbs: ["get", "list", "watch"]
+
+# --- Generic gRPC proxy listeners (optional) ---------------------------------------------------
+# JSON list for CURLIX_AGENT_GRPC_LISTENERS (docs/grpc-listener.md): caller
+# identity, method safety rules, response masking, held writes. The JSON
+# contains caller/approver tokens, so it is rendered into the chart Secret,
+# never a ConfigMap. Prefer the YAML agent.grpcListeners form with
+# {env:}/{file:} secret refs outside Helm. Empty disables the listeners.
+grpcListeners:
+  listenersJson: ""
+
+# --- SQL listeners (optional) ------------------------------------------------------------------
+# JSON list for CURLIX_AGENT_SQL_LISTENERS (docs/sql-listeners.md):
+# statement-gated clickhouse/oracle/spanner HTTP-REST listeners with write
+# safety rules, statement-gate hold/block, and response masking. The JSON
+# contains client/upstream tokens and passwords, so it is rendered into the
+# chart Secret, never a ConfigMap. Prefer the YAML agent.sqlListeners form
+# with {env:}/{file:} secret refs outside Helm. Empty disables the listeners.
+sqlListeners:
+  listenersJson: ""
+# --- SSH / RDP listeners + WASM plugins (optional) ---------------------------------------------
+# JSON lists for CURLIX_AGENT_SSH_LISTENERS / CURLIX_AGENT_RDP_LISTENERS /
+# CURLIX_AGENT_PLUGINS (docs/ssh-rdp-wasm.md): SSH command safety rules and
+# holds, RDP connection-request policy, sandboxed WASM policy hooks
+# (safety rules also judge database statements; mask hooks transform
+# already-masked result cells). The
+# SSH JSON contains caller/upstream passwords, so all three render into
+# the chart Secret, never a ConfigMap. Prefer the YAML
+# agent.sshListeners / agent.rdpListeners / agent.plugins forms with
+# {env:}/{file:} secret refs outside Helm. Plugin .wasm files and SSH
+# host keys must be mounted into the pod by the operator. Empty disables.
+sshListeners:
+  listenersJson: ""
+rdpListeners:
+  listenersJson: ""
+plugins:
+  configJson: ""
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+# --- NetworkPolicy (opt-in, egress-first) ---------------------------------------------------
+# The agent dials out; it needs no Ingress and no inbound Service for the
+# default path. Enabling this renders a default-deny NetworkPolicy for the
+# agent pods: no ingress except the optional listener ports below, egress
+# only to DNS, the gateway CIDRs on 8010, optional HTTPS CIDRs on 443, and
+# explicit extraEgress rules you add for the private resources this agent is
+# meant to reach (databases, Kubernetes API, tools). NetworkPolicy is only
+# enforced if your CNI enforces it — verify, do not assume.
+# Fail closed: enabling without gatewayCidrs is a template error, because a
+# policy that silently blocks the gateway (or silently allows everything)
+# is worse than no policy.
+networkPolicy:
+  enabled: false
+  # CIDRs of the gateway endpoint from your enrollment key, e.g. ["203.0.113.10/32"].
+  # Resolve the exact host Curlix gave you; do not widen to 0.0.0.0/0 in production.
+  gatewayCidrs: []
+  gatewayPort: 8010
+  # Optional: Curlix API / image-pull / cloud APIs on 443. Empty = no 443 egress.
+  httpsCidrs: []
+  dns:
+    namespaceLabels:
+      kubernetes.io/metadata.name: kube-system
+    podLabels:
+      k8s-app: kube-dns
+  # Raw NetworkPolicy egress rules for private resources, e.g.
+  #   - to: [{ ipBlock: { cidr: 10.0.3.20/32 } }]
+  #     ports: [{ protocol: TCP, port: 5432 }]
+  extraEgress: []
+  # Raw ingress rules, only needed when k8sApi / nativeProxy listener is on.
+  # Empty = no ingress at all.
+  extraIngress: []

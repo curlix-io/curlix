@@ -1,0 +1,40 @@
+# Curlix Agent — managed-agent HTTP listener example.
+# The vendor sandbox's only allowed host is this listener (127.0.0.1:18080);
+# it proxies to the demo API on 127.0.0.1:18081 with caller identity,
+# safety rules, response masking, and held writes.
+#
+#   python3 examples/http-listener/demo_api.py
+#   DEMO_READER_TOKEN=reader-token-0123456789abcdef \
+#   DEMO_WRITER_TOKEN=writer-token-0123456789abcdef \
+#   DEMO_APPROVER_TOKEN=approver-token-0123456789abcd \
+#     curlix sidecar --config examples/http-listener/curlix.yaml
+
+identity:
+  orgId: org-example
+  agentId: agent-example-1
+
+agent:
+  httpListeners:
+    - name: demo-api
+      listen: "127.0.0.1:18080"
+      upstream: http://127.0.0.1:18081
+      # upstreamToken: {env: DEMO_UPSTREAM_TOKEN}   # sent upstream; caller token never forwards
+      approverToken: {env: DEMO_APPROVER_TOKEN}     # guards /_curlix/approvals/*
+      approvalTtl: 15m
+      callers:
+        - name: reader-agent
+          token: {env: DEMO_READER_TOKEN}
+          safetyRules:
+            readOnly: true
+            blockedPaths: ["/admin/*"]
+        - name: writer-agent
+          token: {env: DEMO_WRITER_TOKEN}
+          safetyRules:
+            writeAction: hold          # block (default) | hold | allow
+            blockedPaths: ["/admin/*"]
+      masking:
+        entities: [EMAIL_ADDRESS, US_SSN, PHONE_NUMBER]
+        fields: [ssn]
+
+observability:
+  logLevel: info

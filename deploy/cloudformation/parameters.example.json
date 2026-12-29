@@ -1,0 +1,46 @@
+[
+  {
+    "ParameterKey": "VpcId",
+    "ParameterValue": "vpc-xxxxxxxxxxxxxxxxx"
+  },
+  {
+    "ParameterKey": "PrivateSubnetIds",
+    "ParameterValue": "subnet-xxxxxxxxxxxxxxxxx,subnet-yyyyyyyyyyyyyyyyy"
+  },
+  {
+    "ParameterKey": "CreateNatGateway",
+    "ParameterValue": "false"
+  },
+  {
+    "ParameterKey": "NatGatewaySubnetId",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "PrivateRouteTableIdA",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "PrivateRouteTableIdB",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "CurlixConnectionKey",
+    "ParameterValue": "curlix://<org-id>:<token>@<gateway-host>?agent_id=<agent-id>"
+  },
+  {
+    "ParameterKey": "CurlixGatewayHost",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "EnableQueryDispatch",
+    "ParameterValue": "true"
+  },
+  {
+    "ParameterKey": "CurlixGatewayTargetsJson",
+    "ParameterValue": "[]"
+  },
+  {
+    "ParameterKey": "AgentImage",
+    "ParameterValue": "ghcr.io/curlix-io/curlix:0.3.0"
+  }
+]

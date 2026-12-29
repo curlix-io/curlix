@@ -1,0 +1,62 @@
+# Curlix agent — governed MCP listener example.
+# An MCP client calls tools through this listener (127.0.0.1:18090); the
+# listener judges every tools/call against tool policy before anything
+# reaches the upstream MCP server, masks responses, and holds export calls
+# for exact-call approval (local approver token, Slack buttons when the
+# slack block is configured, or a Teams card when the teams block is).
+#
+#   DEMO_MCP_CALLER_TOKEN=<redacted>
+#   DEMO_MCP_APPROVER_TOKEN=<redacted>
+#     curlix sidecar --config examples/mcp-listener/curlix.yaml
+
+identity:
+  orgId: org-example
+  agentId: agent-example-1
+
+agent:
+  mcpListeners:
+    - name: tools
+      listen: "127.0.0.1:18090"
+      upstream: https://tools.internal/mcp
+      # upstreamToken: {env: DEMO_MCP_UPSTREAM_TOKEN}  # sent upstream; caller token never forwards
+      approverToken: {env: DEMO_MCP_APPROVER_TOKEN}    # guards /_curlix/approvals/*
+      approvalTtl: 15m
+      defaultAction: block                             # unlisted tools are blocked
+      analyzer:                                        # risk score only tightens policy
+        holdAt: 50                                     # risky allowed call -> exact-call approval
+        blockAt: 90                                    # critical risk -> blocked
+      callers:
+        - name: agent-1
+          token: {env: DEMO_MCP_CALLER_TOKEN}
+      tools:
+        - name: "read_*"
+          action: allow
+        - name: "export_*"
+          action: hold                                 # exact-call approval, then one identical retry
+        - name: "delete_*"
+          action: block
+      masking:
+        entities: [EMAIL_ADDRESS, US_SSN, PHONE_NUMBER]
+        fields: [ssn]
+      # Slack approvals (optional): held calls are posted with
+      # Approve/Reject buttons; callbacks are signature-verified and
+      # only approverUserIds may decide. Point the Slack app's
+      # interactivity request URL at /_curlix/slack/callback.
+      # slack:
+      #   botToken: {env: DEMO_SLACK_BOT_TOKEN}
+      #   signingSecret: {env: DEMO_SLACK_SIGNING_SECRET}
+      #   channel: C0123456789
+      #   approverUserIds: [U0123456789]
+      # Teams approvals (optional): held calls are posted as an
+      # Adaptive Card; callbacks are Bot Framework JWT-verified and
+      # only approverIds may decide. Point the bot app's messaging
+      # endpoint at /_curlix/teams/callback.
+      # teams:
+      #   appId: 00000000-0000-0000-0000-000000000000
+      #   appPassword: {env: DEMO_TEAMS_APP_PASSWORD}
+      #   serviceUrl: https://smba.trafficmanager.net/teams
+      #   conversationId: 19:example@thread.tacv2
+      #   approverIds: ["29:example-user-id"]
+
+observability:
+  logLevel: info

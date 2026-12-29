@@ -1,0 +1,57 @@
+# Helm chart + CloudFormation install artifacts under deploy/.
+name: helm
+
+on:
+  push:
+    branches: [main]
+    paths: ["deploy/**", "scripts/check-version.sh", ".github/workflows/helm.yml"]
+  pull_request:
+    paths: ["deploy/**", "scripts/check-version.sh", ".github/workflows/helm.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  helm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v4
+      - name: version consistency
+        run: bash scripts/check-version.sh
+      - name: helm lint
+        run: helm lint deploy/helm/curlix-agent
+      - name: helm template (dummy key, render only)
+        run: |
+          helm template test-release deploy/helm/curlix-agent \
+            --namespace curlix \
+            --set connection.agentKey="curlix://org-1:dummy-token@enroll.example.invalid?agent_id=test-1" \
+            > /tmp/rendered.yaml
+          grep -q "ghcr.io/curlix-io/curlix:0.3.0" /tmp/rendered.yaml
+          ! grep -Eq "ghcr.io/curlix-io/curlix:latest" /tmp/rendered.yaml
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: chart render tests
+        run: |
+          pip install pytest pyyaml
+          python -m pytest deploy/helm/curlix-agent/tests/test_render.py -q
+      - name: CloudFormation YAML parses, no committed parameters with values
+        run: |
+          python - <<'PY'
+          import json, pathlib
+          import yaml
+          class CfnLoader(yaml.SafeLoader):
+              pass
+          CfnLoader.add_multi_constructor("!", lambda loader, suffix, node: None)
+          for f in ["deploy/cloudformation/curlix-agent.yaml",
+                    "deploy/cloudformation/curlix-agent-network.yaml"]:
+              yaml.load(pathlib.Path(f).read_text(), Loader=CfnLoader)
+              print("parsed", f)
+          params = json.loads(pathlib.Path(
+              "deploy/cloudformation/parameters.example.json").read_text())
+          assert all("ParameterKey" in p and "ParameterValue" in p for p in params)
+          assert not pathlib.Path("deploy/cloudformation/parameters.json").exists()
+          assert not pathlib.Path("deploy/cloudformation/parameters.dev.json").exists()
+          print("parameters.example.json OK, no parameters.json/dev committed")
+          PY

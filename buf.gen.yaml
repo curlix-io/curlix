@@ -1,0 +1,22 @@
+# Go code generation for the Curlix Gateway contracts in ./proto (this repo).
+# Agent + Query are Curlix Gateway-owned; agent_runner.proto is the vendored,
+# Curlix-owned copy (see proto/README.md) and is generated too because the
+# agent contract imports it and internal/genpb carries all three.
+#
+#   make gen
+#   # = buf generate proto --template buf.gen.yaml \
+#   #     --path proto/curlix/agent/v1/agent_runner.proto \
+#   #     --path proto/curlix/connector/v1/connector_gateway.proto \
+#   #     --path proto/curlix/studiogateway/v1/studio_gateway.proto
+version: v1
+managed:
+  enabled: true
+  go_package_prefix:
+    default: github.com/curlix-io/curlix/internal/genpb
+plugins:
+  - plugin: go
+    out: internal/genpb
+    opt: paths=source_relative
+  - plugin: go-grpc
+    out: internal/genpb
+    opt: paths=source_relative

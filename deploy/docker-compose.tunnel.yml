@@ -1,0 +1,275 @@
+# Local smoke test for the TUNNEL deployment shape: agent and agent-2 each dial
+# out to curlix (internal/tunnel), which relays already-masked native-client wire
+# connections to whichever one is registered for an org. Contrast with deploy/docker-compose.yml,
+# which runs curlix-agent in direct LISTENER mode with no gateway in front of it.
+#
+# curlix fails closed on every client connection with no TargetResolver configured
+# (internal/gateway/httptarget.go's NoopTargetResolver) — CURLIX_GATEWAY_CONTROL_PLANE_URL is not
+# optional here, only session recording and native-admit are best-effort without one. stub-control-
+# plane below implements just the native-targets GET route so relaying works with no real control
+# plane. No mTLS: CURLIX_GATEWAY_MTLS_CA_BUNDLE_PEM/CURLIX_AGENT_NATIVE_MTLS_* are unset on both sides, so
+# gateway<->agent falls back to plaintext + shared-bearer-token auth (CURLIX_GATEWAY_TOKEN /
+# CURLIX_AGENT_TOKEN) — fine for a local smoke test, not for production (see CONTRACT.md).
+#
+# agent and agent-2 each register under a different org so both can be tunneled and relayed
+# side-by-side without one's registration overwriting the other's (internal/gateway/gateway.go's
+# orgAgents map is keyed one-agent-per-org).
+#
+#   cd curlix/deploy
+#   docker compose -f docker-compose.tunnel.yml up --build
+#   psql "postgres://user:pass@localhost:25433/appdb"   # relayed via agent   (org: org-agent)
+#   psql "postgres://user:pass@localhost:25434/appdb"   # relayed via agent-2 (org: org-agent-2)
+name: curlix-tunnel
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: curlix-tunnel-postgres
+    environment:
+      - POSTGRES_USER=user
+      - POSTGRES_PASSWORD=pass
+      - POSTGRES_DB=appdb
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U user -d appdb"]
+      interval: 2s
+      timeout: 3s
+      start_period: 10s
+      retries: 20
+
+  stub-control-plane:
+    build:
+      context: ./tunnel
+      dockerfile: Dockerfile.stub-control-plane
+    container_name: curlix-tunnel-cp
+    environment:
+      - UPSTREAM_ADDR=postgres:5432
+      - UPSTREAM_DB_TYPE=postgres
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import socket; socket.create_connection(('localhost', 8091), timeout=2)"]
+      interval: 2s
+      timeout: 2s
+      start_period: 5s
+      retries: 10
+
+  presidio-analyzer:
+    image: mcr.microsoft.com/presidio-analyzer:${PRESIDIO_VERSION:-2.2.362}
+    container_name: curlix-tunnel-presidio-analyzer
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,mode=1777
+    environment:
+      # Upstream Presidio image's own default user is not pinned here; it runs as
+      # arbitrary UID 10001, so HOME points at the writable tmpfs and bytecode writes
+      # into the read-only image are disabled. If a future upstream image cannot run
+      # as an arbitrary UID, relax user/read_only on the two Presidio services only.
+      - HOME=/tmp
+      - PYTHONDONTWRITEBYTECODE=1
+    command: ["gunicorn", "-c", "/gunicorn.conf.py", "app:create_app()"]
+    volumes:
+      - ./presidio-analyzer-gunicorn.conf.py:/gunicorn.conf.py:ro
+    cpus: "2.5"
+    mem_limit: "2048m"
+    mem_reservation: "1024m"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 3s
+      start_period: 30s
+      retries: 3
+
+  presidio-anonymizer:
+    image: mcr.microsoft.com/presidio-anonymizer:${PRESIDIO_VERSION:-2.2.362}
+    container_name: curlix-tunnel-presidio-anonymizer
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,mode=1777
+    environment:
+      # Upstream Presidio image's own default user is not pinned here; it runs as
+      # arbitrary UID 10001, so HOME points at the writable tmpfs and bytecode writes
+      # into the read-only image are disabled. If a future upstream image cannot run
+      # as an arbitrary UID, relax user/read_only on the two Presidio services only.
+      - HOME=/tmp
+      - PYTHONDONTWRITEBYTECODE=1
+    command: ["gunicorn", "-c", "/gunicorn.conf.py", "app:create_app()"]
+    volumes:
+      - ./presidio-anonymizer-gunicorn.conf.py:/gunicorn.conf.py:ro
+    cpus: "2.0"
+    mem_limit: "1024m"
+    mem_reservation: "512m"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 3s
+      start_period: 30s
+      retries: 3
+
+  gateway:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["gateway"]
+    container_name: curlix-tunnel-gateway
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,mode=1777
+      - /home/curlix:rw,noexec,nosuid,uid=10001,gid=10001,mode=755
+    depends_on:
+      stub-control-plane:
+        condition: service_healthy
+    environment:
+      - CURLIX_GATEWAY_AGENT_LISTEN=:8010
+      - CURLIX_GATEWAY_TOKEN=${CURLIX_AGENT_TOKEN:-local-tunnel-test-token}
+      - CURLIX_GATEWAY_CONTROL_PLANE_URL=http://stub-control-plane:8091
+      # Two client listeners, one per org, both routed to the same Postgres target name (resolved
+      # by stub-control-plane regardless of which org asks) — org-agent's traffic is relayed
+      # through agent, org-agent-2's through agent-2.
+      - CURLIX_GATEWAY_CLIENTS=[{"addr":":25433","org_id":"org-agent","target":"postgres"},{"addr":":25434","org_id":"org-agent-2","target":"postgres"}]
+    ports:
+      - "25433:25433"
+      - "25434:25434"
+
+  agent:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["agent"]
+    container_name: curlix-agent-tunnel-agent
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,mode=1777
+      - /home/curlix:rw,noexec,nosuid,uid=10001,gid=10001,mode=755
+    depends_on:
+      gateway:
+        condition: service_started
+      presidio-analyzer:
+        condition: service_healthy
+      presidio-anonymizer:
+        condition: service_healthy
+    environment:
+      - CURLIX_AGENT_MODE=tunnel
+      - CURLIX_AGENT_NATIVE_GATEWAY=gateway:8010
+      - CURLIX_AGENT_AGENT_ID=agent-1
+      - CURLIX_AGENT_ORG_ID=org-agent
+      - CURLIX_AGENT_TOKEN=${CURLIX_AGENT_TOKEN:-local-tunnel-test-token}
+      - CURLIX_AGENT_DB_TYPE=postgres
+      - CURLIX_AGENT_MASK_ANALYZE_URL=http://presidio-analyzer:3000/analyze
+      - CURLIX_AGENT_MASK_ANONYMIZE_URL=http://presidio-anonymizer:3000/anonymize
+      - CURLIX_AGENT_MASK_ALLOW_LIST=${CURLIX_AGENT_MASK_ALLOW_LIST:-}
+      - CURLIX_AGENT_MASK_ALLOW_LIST_MATCH=${CURLIX_AGENT_MASK_ALLOW_LIST_MATCH:-exact}
+      - CURLIX_AGENT_MASK_REGEX_FLAGS=${CURLIX_AGENT_MASK_REGEX_FLAGS:-}
+      - CURLIX_AGENT_MASK_MODE=${CURLIX_AGENT_MASK_MODE:-best-effort}
+
+  agent-2:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["agent"]
+    container_name: curlix-agent-tunnel
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,mode=1777
+      - /home/curlix:rw,noexec,nosuid,uid=10001,gid=10001,mode=755
+    depends_on:
+      gateway:
+        condition: service_started
+      presidio-analyzer:
+        condition: service_healthy
+      presidio-anonymizer:
+        condition: service_healthy
+    environment:
+      # Agent's co-located native protocol proxy (config.Agent.WireProxy is a full config.NativeProxy — see
+      # internal/config/config.go) reuses the exact same CURLIX_AGENT_MODE/CURLIX_AGENT_GATEWAY tunnel
+      # path as the standalone agent above (cmd/curlix/agent.go calls nativeproxy.RunTunnel).
+      - CURLIX_AGENT_MODE=tunnel
+      - CURLIX_AGENT_NATIVE_GATEWAY=gateway:8010
+      - CURLIX_AGENT_AGENT_ID=agent-2
+      - CURLIX_AGENT_ORG_ID=org-agent-2
+      - CURLIX_AGENT_TOKEN=${CURLIX_AGENT_TOKEN:-local-tunnel-test-token}
+      - CURLIX_AGENT_DB_TYPE=postgres
+      - CURLIX_AGENT_MASK_ANALYZE_URL=http://presidio-analyzer:3000/analyze
+      - CURLIX_AGENT_MASK_ANONYMIZE_URL=http://presidio-anonymizer:3000/anonymize
+      - CURLIX_AGENT_MASK_ALLOW_LIST=${CURLIX_AGENT_MASK_ALLOW_LIST:-}
+      - CURLIX_AGENT_MASK_ALLOW_LIST_MATCH=${CURLIX_AGENT_MASK_ALLOW_LIST_MATCH:-exact}
+      - CURLIX_AGENT_MASK_REGEX_FLAGS=${CURLIX_AGENT_MASK_REGEX_FLAGS:-}
+      - CURLIX_AGENT_MASK_MODE=${CURLIX_AGENT_MASK_MODE:-best-effort}
+      # Leave CURLIX_AGENT_GATEWAY unset: agent would otherwise also try to dial a Agent
+      # Gateway for AWS/k8s tool dispatch, which this smoke test doesn't stand up. With it unset
+      # and no AWS/k8s config, main.go's cfg.GatewayAddr=="" branch just blocks on ctx.Done() after
+      # the wire proxy starts (cmd/curlix/agent.go) — the wire tunnel above is unaffected,
+      # since it reads CURLIX_AGENT_GATEWAY (NativeProxy.GatewayAddr), a separate field from
+      # cfg.GatewayAddr (CURLIX_AGENT_GATEWAY, defaulting to CURLIX_AGENT_GATEWAY only when
+      # CURLIX_AGENT_GATEWAY itself is unset — see LoadAgent in internal/config/config.go). Since
+      # CURLIX_AGENT_GATEWAY is set here for the wire proxy, agent WILL also try to dial it as a
+      # Agent Gateway; that dial will just sit retrying harmlessly (Insecure/CABundle unset),
+      # since this smoke test has no real Agent Gateway listening on :8010 for agent protocol —
+      # only curlix's agent registration protocol. Set CURLIX_AGENT_INSECURE=true and
+      # point CURLIX_AGENT_GATEWAY at a real Agent Gateway to exercise AWS/k8s dispatch too.
+
+  # curlix-agent-labeller: opt-in (docker compose -f docker-compose.tunnel.yml --profile labeller up),
+  # pointed at this same stack's real Postgres (the "postgres" service above), so ListTables'
+  # information_schema crawl and internal/labeller's scan-scheduling (MaxObjectsPerScan/
+  # RescanIntervalSeconds) run against genuine catalog data — see ../docs/AI_PATH_LABELLING_DESIGN.md
+  # and ../TUNNEL_TESTING.md for what this proves vs. what it doesn't. CURLIX_AGENT_LABELLER_LLM_ENDPOINT
+  # has no working default here (no real LLM API in this smoke test) — Classify calls against the
+  # placeholder below fail closed (best-effort: logged, never fatal, per aiclassifier.Classifier's
+  # contract), so this proves discovery+scheduling, not real classification, unless you override it
+  # with a real endpoint/key.
+  labeller:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    command: ["agent"]
+    container_name: curlix-tunnel-labeller
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,mode=1777
+      - /home/curlix:rw,noexec,nosuid,uid=10001,gid=10001,mode=755
+    profiles:
+      - labeller
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      - CURLIX_AGENT_ORG_ID=org-labeller
+      - CURLIX_AGENT_TOKEN=${CURLIX_AGENT_TOKEN:-local-tunnel-test-token}
+      - CURLIX_AGENT_LABELLER_DB_TYPE=postgres
+      - CURLIX_AGENT_LABELLER_DSN=postgres://user:pass@postgres:5432/appdb
+      - CURLIX_AGENT_LABELLER_DATABASE=appdb
+      # Tables left unset on purpose — exercises dynamic discovery (sqlsampler.ListTables) rather
+      # than an operator-maintained list.
+      - CURLIX_AGENT_LABELLER_TABLES=${CURLIX_AGENT_LABELLER_TABLES:-}
+      - CURLIX_AGENT_LABELLER_LLM_ENDPOINT=${CURLIX_AGENT_LABELLER_LLM_ENDPOINT:-http://localhost:0/no-llm-configured}
+      - CURLIX_AGENT_LABELLER_LLM_API_KEY=${CURLIX_AGENT_LABELLER_LLM_API_KEY:-}
+      - CURLIX_AGENT_LABELLER_LLM_CATEGORIES=${CURLIX_AGENT_LABELLER_LLM_CATEGORIES:-email_fields,phone_fields}
+      - CURLIX_AGENT_LABELLER_MAX_OBJECTS_PER_SCAN=${CURLIX_AGENT_LABELLER_MAX_OBJECTS_PER_SCAN:-50}
+      - CURLIX_AGENT_LABELLER_RESCAN_INTERVAL_SECONDS=${CURLIX_AGENT_LABELLER_RESCAN_INTERVAL_SECONDS:-86400}
+      - CURLIX_AGENT_LABELLER_SCAN_INTERVAL_SECONDS=${CURLIX_AGENT_LABELLER_SCAN_INTERVAL_SECONDS:-300}
+      # labeller.go's validate() requires a non-empty PathLabelURL (this job only ever proposes
+      # through it), but stub-control-plane doesn't implement the pii-path-labels routes — every
+      # pull/push against it 404s, which remotestore.Store treats as a best-effort sync failure
+      # (logged, retried next interval, never fatal — same contract as a real outage). That's
+      # enough to let the container start and prove discovery+scheduling; point this at a real
+      # control-plane pii-path-labels URL to see proposals actually land somewhere.
+      - CURLIX_AGENT_PATH_LABEL_URL=${CURLIX_AGENT_PATH_LABEL_URL:-http://stub-control-plane:8091/api/v1/pii-path-labels}
