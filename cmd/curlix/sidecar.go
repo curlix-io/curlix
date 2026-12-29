@@ -25,8 +25,9 @@ env vars, or CLI flags (--listen, --upstream, --db-type, --mask-mode,
   listeners:
     - {name: localdb, protocol: postgres, listen: 127.0.0.1:15432, upstream: db.internal:5432}
 
-  listeners: protocol is postgres | mysql | mongodb | mssql (one native
-  database listener per Sidecar process). HTTP APIs, MCP, SSH, and
+  listeners: protocol is postgres | mysql | mongodb | mssql. Add one
+  entry per database — one Sidecar binds them all, sharing masking,
+  Safety Rules, and the local approver. HTTP APIs, MCP, SSH, and
   Kubernetes use agent.httpListeners / agent.mcpListeners /
   agent.sshListeners / agent.k8s.apiListenAddr in the same file; see
   docs/sidecar.md, docs/http-listener.md, docs/mcp-listener.md,

@@ -203,7 +203,7 @@ curlix agent
 Put the Sidecar next to the database. Your client keeps its native driver
 and credentials; it changes only the host and port it dials.
 
-Save as `curlix.yaml` — one listener, one upstream:
+Save as `curlix.yaml` — one listener per database, one upstream each; add more `listeners:` entries to front more databases from the same Sidecar:
 
 ```yaml
 log_level: info

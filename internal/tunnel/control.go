@@ -78,6 +78,10 @@ type Target struct {
 	Name   string `json:"name"`    // logical name clients select (e.g. "prod-users")
 	Addr   string `json:"addr"`    // upstream host:port the agent dials
 	DBType string `json:"db_type"` // postgres | mysql | mongodb
+	// Listen is the local address native clients connect to in
+	// listener (Sidecar) mode; empty in tunnel mode, where the
+	// gateway routes streams instead of a local socket.
+	Listen string `json:"listen,omitempty"`
 
 	// Attribution (optional). A target usually fronts a single Query resource role; declaring it
 	// here lets the gateway attribute relayed sessions to that role (and, via the role's native-client
