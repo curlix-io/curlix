@@ -15,7 +15,7 @@
 replicaCount: 1 # one enrollment key = one agent identity; chart enforces this
 image:
   repository: ghcr.io/curlix-io/curlix
-  tag: "0.3.1" # REPLACE_ME with the verified release paired with this chart
+  tag: "0.3.2" # REPLACE_ME with the verified release paired with this chart
   pullPolicy: IfNotPresent
 logLevel: info
 connection:
