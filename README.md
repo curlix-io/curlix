@@ -155,7 +155,7 @@ sample app, Docker or Podman)? See [docs/demo.md](docs/demo.md).
 The sample-app log ends with `sample-app: PASS` when the masked
 result is verified. Local evaluation only: demo credentials and a
 stub control plane, ports bound to `127.0.0.1`. The demo pulls
-`ghcr.io/curlix-io/curlix:0.3.2` from GHCR — public, no login needed.
+`ghcr.io/curlix-io/curlix:0.3.3` from GHCR — public, no login needed.
 All install paths, with honest status per path:
 [docs/install.md](docs/install.md).
 
@@ -166,7 +166,7 @@ Advanced users who want to pin, audit, patch, or cross-compile the
 binary can [build from source](#advanced-build-from-source-and-customize)
 instead. The install script, Homebrew tap
 (`brew tap curlix-io/tap && brew install curlix`), and public
-container image are live with v0.3.2 — see
+container image are live with v0.3.3 — see
 [docs/install.md](docs/install.md).
 
 Write the simple config, validate, run, and point your client at the
@@ -280,13 +280,13 @@ Sidecar in a container: mount `curlix.yaml` and run the `sidecar`
 argument next to the resource. For the Agent+Gateway fallback, Curlix
 generates ready-to-run files at enrollment with your exact endpoint and
 pinned image version — prefer those. The public image is
-`ghcr.io/curlix-io/curlix:0.3.2`. The shape:
+`ghcr.io/curlix-io/curlix:0.3.3`. The shape:
 
 ```bash
 docker run -d --name curlix-agent \
   --restart unless-stopped \
   --env-file ./curlix-agent.env \
-  ghcr.io/curlix-io/curlix:0.3.2 agent
+  ghcr.io/curlix-io/curlix:0.3.3 agent
 ```
 
 Podman works the same way. The `agent` argument is required. Verify:
@@ -337,7 +337,7 @@ Most users should use an [install path](docs/install.md). Build from
 source when you want to pin an exact commit, audit the code before
 running it, carry a local patch, cross-compile for another platform,
 or ship Curlix inside your own image or mirror. The install script
-Homebrew tap, and public container image are live with v0.3.2
+Homebrew tap, and public container image are live with v0.3.3
 for everyone else.
 
 You need Git and the Go version named in `go.mod` (Go 1.26 today).

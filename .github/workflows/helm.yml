@@ -27,7 +27,7 @@ jobs:
             --namespace curlix \
             --set connection.agentKey="curlix://org-1:dummy-token@enroll.example.invalid?agent_id=test-1" \
             > /tmp/rendered.yaml
-          grep -q "ghcr.io/curlix-io/curlix:0.3.2" /tmp/rendered.yaml
+          grep -q "ghcr.io/curlix-io/curlix:0.3.3" /tmp/rendered.yaml
           ! grep -Eq "ghcr.io/curlix-io/curlix:latest" /tmp/rendered.yaml
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
