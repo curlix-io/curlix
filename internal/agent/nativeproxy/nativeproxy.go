@@ -444,8 +444,9 @@ func buildStatementGate(ctx context.Context, cfg config.NativeProxy, logger *slo
 				logger.Error("statement gate approver API failed", "error", err)
 			}
 		}()
-		logger.Info("statement gate ENABLED: risky SQL statements are held for local approval",
+		logger.Info("statement gate ENABLED: risky SQL statements are held for approval",
 			"holdAt", parsed.HoldAt, "blockAt", parsed.BlockAt, "approverListen", parsed.ApproverListen,
+			"slackApprovals", parsed.Slack != nil,
 			"safetyRulePlugins", plugins.HasSafetyRule())
 	} else {
 		logger.Info("statement gate ENABLED (block-only)", "blockAt", parsed.BlockAt,

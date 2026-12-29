@@ -250,7 +250,9 @@ destructive statement such as an unbounded `DELETE` (score 65) is
 held: the client waits, and an approver lists and decides it on the
 approver API (`GET /_curlix/statements`, then
 `POST /_curlix/statements/<id>/approve` or `/reject` with the
-approver token). Full flow: [docs/connect-database.md](docs/connect-database.md).
+approver token), or from Slack Approve/Reject buttons with
+`policy.slack` configured. Full flow:
+[docs/connect-database.md](docs/connect-database.md).
 
 MySQL, MongoDB, and SQL Server work the same way — change `protocol`,
 `listen`, and `upstream`. Full guide, per-database table, Curlix Cloud

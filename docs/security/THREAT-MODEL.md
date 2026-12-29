@@ -30,3 +30,17 @@ or data store. A threat model without a negative test is a hypothesis.
   actor, tenant, action, outcome, correlation ID only.
 - Parsers of untrusted bytes are fuzzed (`make fuzz`); inputs are size/depth/time capped before
   expensive work.
+
+## Slack approval for held statements (statement gate)
+
+| Field | Answer |
+|---|---|
+| Feature / change | `policy.slack` / `agent.statementGate.slack`: held native-DB statements post Approve/Reject buttons to a Slack channel; signed callbacks decide on the approver listener (`POST /_curlix/slack/callback`) |
+| Assets | Held statement execution, Slack bot token + signing secret, statement text (may contain private literals), approver identity |
+| Trust boundaries crossed | Sidecar → Slack Web API (outbound HTTPS); Slack → approver listener callback (inbound, untrusted until signature-verified) |
+| Attacker capabilities assumed | Can reach the callback URL, replay/forge callbacks, click buttons as a non-approver workspace member, observe the Slack channel |
+| Abuse cases | Forged/replayed callback approving a held DELETE; non-allowlisted user deciding; statement literals leaking into Slack; SSRF via `apiBaseUrl`; callback body DoS; second click flipping a decision |
+| Mitigations in code | `internal/statementgate/slack.go`: Slack `v0` HMAC signature + 5-minute timestamp window verified before payload parsing; approver user-id allowlist; message carries protocol/risk/rules/hash/expiry only, never statement text; `apiBaseUrl` https-only (http loopback only, no embedded credentials); 64 KiB callback/response caps, 10s outbound timeout; decision is single-shot (`decide` conflicts after first); failed Slack post rejects the hold (fail closed); secrets via `{env:}`/`{file:}` refs, never logged |
+| Negative test proving each mitigation | `internal/statementgate/slack_test.go`: bad signature, stale/bad timestamp, non-allowlisted and empty user, unknown action/approval, oversized body, second click, post failure (API refuse/HTTP error/unreadable/transport/encode), message-leak assertion (statement, literal, secrets absent), config validation (short secrets, empty approvers, http/credentialed API base) |
+| Residual risk + owner | Approver judges from risk/hash without seeing the statement in Slack (exact text stays on the local approver API); Slack workspace/channel compromise can expose approval metadata and let an allowlisted account decide — owner: operator (channel membership, allowlist hygiene). No real Slack workspace proof yet; mock-API proof only |
+| Rollback / kill switch | Remove `policy.slack`; holds revert to approver-token-only (or fail closed if no token configured) |
