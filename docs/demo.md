@@ -1,7 +1,18 @@
 # Demo: masked query in one command
 
-Two local demos, no Curlix key and no cloud contact. Both are for
-evaluation on your own machine only.
+Start here — one command, no config, no database, no key:
+
+```bash
+curlix demo
+```
+
+Real in-process masking and risk scoring on dummy data: masked read,
+held unbounded `DELETE`, audit record with no raw values. Then
+`curlix init --upstream db.internal:5432` writes a simple
+`curlix.yaml` for your own database.
+
+The seeded stacks below go deeper. No Curlix key and no cloud
+contact; evaluation on your own machine only.
 
 ## Demo app (seeded data + asserted proof)
 

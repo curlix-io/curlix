@@ -203,7 +203,7 @@ func TestRunDispatchHelpVersionAndErrors(t *testing.T) {
 
 	env.err.Reset()
 	requireCode(t, run([]string{"bogus-role"}), 1, env)
-	requireContains(t, env.err.String(), `unknown role "bogus-role"`, "stderr for unknown role")
+	requireContains(t, env.err.String(), `unknown command "bogus-role"`, "stderr for unknown role")
 
 	// A dangling --config with no value/role is an unknown role, and
 	// --config <file> with no role is the no-args usage error.
@@ -223,7 +223,7 @@ func TestRunDispatchRolesAndGlobalConfig(t *testing.T) {
 	env.err.Reset()
 	// Canonical roles only.
 	requireCode(t, run([]string{"worker", "--help"}), 1, env)
-	requireContains(t, env.err.String(), `unknown role "worker"`, "unknown role rejected")
+	requireContains(t, env.err.String(), `unknown command "worker"`, "unknown role rejected")
 
 	env.out.Reset()
 	requireCode(t, run([]string{"gateway", "--help"}), 0, env)
@@ -315,7 +315,7 @@ func TestRunConfigCommand(t *testing.T) {
 func TestRemovedDoctorAndConfigValidate(t *testing.T) {
 	env := setupCmdTest(t)
 	requireCode(t, run([]string{"doctor"}), 1, env)
-	requireContains(t, env.err.String(), `unknown role "doctor"`, "doctor removed")
+	requireContains(t, env.err.String(), `unknown command "doctor"`, "doctor removed")
 	requireCode(t, run([]string{"config", "validate"}), 1, env)
 	requireContains(t, env.err.String(), "usage: curlix config print", "config validate removed")
 	env.out.Reset()

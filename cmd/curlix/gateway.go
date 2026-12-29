@@ -158,7 +158,7 @@ func runGateway(args []string) int {
 			"CURLIX_GATEWAY_MUX_LISTEN":        "cli --mux-listen",
 			"CURLIX_AGENT_LOG_LEVEL":           "cli --log-level",
 		}); err != nil {
-		fmt.Fprintf(stderr, "curlix: %v\n", err)
+		printConfigError(err)
 		return 2
 	}
 	if *validate {
