@@ -164,7 +164,7 @@ func negotiateUpstreamTLS(upstream net.Conn, cred UpstreamCredential) (*tls.Conn
 	if cred.InsecureSkipVerify && !(strings.EqualFold(strings.TrimSpace(os.Getenv("CURLIX_AGENT_ENV")), "local") && strings.EqualFold(strings.TrimSpace(os.Getenv("CURLIX_AGENT_ALLOW_INSECURE_K8S_TLS")), "true")) {
 		return nil, errors.New("kubernetes: insecure upstream TLS is permitted only in explicit local development")
 	}
-	tlsCfg := &tls.Config{InsecureSkipVerify: cred.InsecureSkipVerify} //nolint:gosec // guarded explicit local-development opt-in
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: cred.InsecureSkipVerify} //nolint:gosec // guarded explicit local-development opt-in
 	if len(cred.CACertPEM) > 0 {
 		pool := x509.NewCertPool()
 		if pool.AppendCertsFromPEM(cred.CACertPEM) {

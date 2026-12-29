@@ -22,7 +22,7 @@ func defaultClient(cfg Config) *http.Client {
 		IdleConnTimeout:       90 * time.Second,
 	}
 	if cfg.UpstreamInsecureSkipVerify {
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // explicit dev-only opt-in
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true} //nolint:gosec // explicit dev-only opt-in
 	}
 	return &http.Client{
 		Transport: transport,
