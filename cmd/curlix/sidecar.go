@@ -33,7 +33,12 @@ env vars, or CLI flags (--listen, --upstream, --db-type, --mask-mode,
   docs/sidecar.md, docs/http-listener.md, docs/mcp-listener.md,
   docs/ssh-rdp-wasm.md.
 
-Fail closed: Gateway/control-plane identity or addresses, tunnel mode,
+Optional fleet: a control_plane: block (url, enrollment_token as an
+{env:}/{file:} reference, optional name/heartbeat_seconds/config_pull)
+enrolls outbound, heartbeats, and pulls tighten-only central config;
+absent, the Sidecar is fully standalone. See docs/fleet.md.
+
+Fail closed: Gateway identity or addresses, tunnel mode,
 query dispatch, RDP listeners, session recording/replay, access
 grants, and SAML/SCIM identity config are rejected in Sidecar mode —
 remove them, or run the fallback: curlix agent (customer network,

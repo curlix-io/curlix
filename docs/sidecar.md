@@ -60,9 +60,13 @@ analyzer thresholds (where a listener
 supports `analyzer.holdAt`/`blockAt`) run inline in the Sidecar process,
 directly on the governed path. Audit records go to stdout. An optional
 Paid control plane/console (Curlix Cloud) can manage a fleet and central
-policy; Sidecar does not require it.
+policy; Sidecar does not require it. To opt one Sidecar into a fleet
+(outbound enrollment, heartbeat, tighten-only central config), add a
+`control_plane:` block — see [fleet.md](fleet.md).
 
-Sidecar fails closed: Gateway/control-plane identity or addresses, tunnel
+Sidecar fails closed: Gateway identity or addresses (the optional
+`control_plane:` fleet block in [fleet.md](fleet.md) is the one allowed
+control-plane connection, outbound only), tunnel
 mode, query dispatch, RDP listeners, session recording/replay, access
 grants, and SAML/SCIM identity config are rejected at startup and by
 `--validate`, with a message naming the fallback. Sidecar never silently

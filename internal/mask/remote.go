@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"sync/atomic"
 	"time"
+
+	"github.com/curlix-io/curlix/internal/fleet"
 )
 
 // maxPresidioResponseBytes bounds how much of an analyze/anonymize response postJSON will buffer.
@@ -273,7 +275,24 @@ func (r *Remote) currentRecognizers() []any {
 }
 
 func (r *Remote) currentEntities() []string {
-	return r.currentState().entities
+	entities := r.currentState().entities
+	// Fleet overlay unions central mask entities over the local set
+	// (tighten-only); no overlay = local set unchanged.
+	eff, _, ok := fleet.Current()
+	if !ok {
+		return entities
+	}
+	seen := make(map[string]bool, len(entities))
+	out := append([]string(nil), entities...)
+	for _, e := range entities {
+		seen[e] = true
+	}
+	for _, e := range eff.MaskEntities {
+		if !seen[e] {
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func (r *Remote) currentScoreThreshold() float64 {

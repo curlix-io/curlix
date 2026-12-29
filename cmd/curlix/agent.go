@@ -328,6 +328,24 @@ func runAgentMode(args []string, sidecar bool) int {
 	}
 	ctx, stop := notifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Optional fleet enrollment (control_plane block, Sidecar only):
+	// outbound enroll/heartbeat/config pull in the background. The
+	// listeners below never wait on it and keep serving standalone
+	// if the control plane is unreachable.
+	{
+		names := func(n int, name func(int) string) []string {
+			out := make([]string, 0, n)
+			for i := 0; i < n; i++ {
+				out = append(out, name(i))
+			}
+			return out
+		}
+		startFleet(ctx, sidecar, cfg,
+			names(len(httpListeners), func(i int) string { return httpListeners[i].Name }),
+			names(len(mcpListeners), func(i int) string { return mcpListeners[i].Name }),
+			names(len(sshListeners), func(i int) string { return sshListeners[i].Name }),
+			logger)
+	}
 	// WASM plugins (agent.plugins): compiled at startup, before any
 	// governed listener starts, so a broken enforced plugin is a
 	// startup error — never a silent policy gap on the SSH, native

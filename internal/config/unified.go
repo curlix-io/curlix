@@ -291,7 +291,8 @@ type nestedConfig struct {
 		Listen   string `yaml:"listen"`
 		Upstream string `yaml:"upstream"`
 	} `yaml:"listeners"`
-	Identity struct {
+	ControlPlaneFleet *fleetYAML `yaml:"control_plane"`
+	Identity          struct {
 		OrgID       string     `yaml:"orgId"`
 		AgentID     string     `yaml:"agentId"`
 		Key         *secretRef `yaml:"key"`
@@ -663,7 +664,7 @@ type nestedConfig struct {
 }
 
 var nestedTopKeys = map[string]bool{
-	"log_level": true, "mask": true, "policy": true, "listeners": true,
+	"log_level": true, "mask": true, "policy": true, "listeners": true, "control_plane": true,
 	"identity": true, "controlPlane": true, "gateway": true, "agent": true,
 	"targets": true, "tls": true, "masking": true, "observability": true,
 	"env": true,
@@ -711,14 +712,14 @@ func ParseConfigYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 	}
 	for k := range top {
 		if !nestedTopKeys[k] {
-			return nil, "", nil, fmt.Errorf("unknown top-level field %q (fields: log_level, mask, policy, listeners, identity, controlPlane, gateway, agent, targets, tls, masking, observability, env)", k)
+			return nil, "", nil, fmt.Errorf("unknown top-level field %q (fields: log_level, mask, policy, listeners, control_plane, identity, controlPlane, gateway, agent, targets, tls, masking, observability, env)", k)
 		}
 	}
 	return parseNestedYAML(raw)
 }
 
 func isSecretKey(key string) bool {
-	for _, frag := range []string{"_KEY", "_TOKEN", "_PASSWORD", "_SECRET", "_API_KEY", "ENROLLMENT_TOKENS", "_DSN", "_HTTP_LISTENERS", "_MCP_LISTENERS", "_GRPC_LISTENERS", "_SQL_LISTENERS", "_SSH_LISTENERS", "_RDP_LISTENERS", "_PLUGINS", "_STATEMENT_GATE", "_ACCESS_GRANTS"} {
+	for _, frag := range []string{"_KEY", "_TOKEN", "_PASSWORD", "_SECRET", "_API_KEY", "ENROLLMENT_TOKENS", "_DSN", "_HTTP_LISTENERS", "_MCP_LISTENERS", "_GRPC_LISTENERS", "_SQL_LISTENERS", "_SSH_LISTENERS", "_RDP_LISTENERS", "_PLUGINS", "_STATEMENT_GATE", "_ACCESS_GRANTS", "_FLEET"} {
 		if strings.Contains(key, frag) {
 			return true
 		}
@@ -759,7 +760,7 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 		role = RoleGateway
 	case hasGatewayIdentity:
 		role = RoleAgent
-	case hasListener || cfg.Mask != nil || cfg.Policy != nil ||
+	case hasListener || cfg.Mask != nil || cfg.Policy != nil || cfg.ControlPlaneFleet != nil ||
 		len(cfg.Targets) > 0 || cfg.Masking.Mode != "" ||
 		len(cfg.Masking.Entities) > 0:
 		role = RoleSidecar
@@ -1064,6 +1065,13 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 		}
 		b, _ := json.Marshal(targets)
 		_ = set("CURLIX_AGENT_TARGETS", string(b), "listeners")
+	}
+	if cfg.ControlPlaneFleet != nil {
+		encoded, err := marshalFleet(cfg.ControlPlaneFleet)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		_ = set(FleetEnvKey, encoded, "control_plane")
 	}
 	// Mode is inferred, never declared: a gateway address or identity
 	// with no local listener/upstream means tunnel; anything else is
@@ -1892,6 +1900,8 @@ func Doctor(role string) []Check {
 			}
 		} else if LookupEnv("CURLIX_AGENT_TOKEN") != "" || LookupEnv("CURLIX_AGENT_ENROLLMENT_TOKEN") != "" {
 			add("identity key", "ok", "token-based identity configured")
+		} else if role == RoleSidecar && LookupEnv(FleetEnvKey) != "" {
+			add("identity key", "ok", "none (fleet enrollment via control_plane; no Gateway identity)")
 		} else if role == RoleSidecar {
 			add("identity key", "ok", "none (sidecar needs no Gateway identity or control plane)")
 		} else {
@@ -1960,6 +1970,17 @@ func Doctor(role string) []Check {
 						add("listeners", "ok", strings.Join(names, ", ")+" (one sidecar, shared masking and approver)")
 					}
 				}
+			}
+		}
+		if raw := LookupEnv(FleetEnvKey); raw != "" {
+			if role == RoleSidecar {
+				if settings, err := FleetSettings(); err != nil {
+					add("fleet", "error", err.Error())
+				} else {
+					add("fleet", "ok", "control_plane "+settings.URL+" (outbound enroll/heartbeat; standalone if unreachable)")
+				}
+			} else {
+				add("fleet", "error", "control_plane fleet enrollment is Sidecar-only; remove it, or run curlix sidecar")
 			}
 		}
 		mode := strings.ToLower(LookupEnv("CURLIX_AGENT_MODE"))
@@ -2115,6 +2136,9 @@ func Doctor(role string) []Check {
 		checkFile("recognizers file", "CURLIX_AGENT_MASK_RECOGNIZERS_FILE")
 		checkFile("kubeconfig", "CURLIX_AGENT_K8S_KUBECONFIG")
 	case RoleGateway:
+		if LookupEnv(FleetEnvKey) != "" {
+			add("fleet", "error", "control_plane fleet enrollment is Sidecar-only; remove it, or run curlix sidecar")
+		}
 		listen := LookupEnv("CURLIX_GATEWAY_AGENT_LISTEN")
 		if listen == "" {
 			listen = ":8010"
