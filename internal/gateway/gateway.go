@@ -40,12 +40,16 @@ var ErrMissingOrgID = errors.New("gateway: missing organization_id")
 
 const storeTimeout = 5 * time.Second
 
+// heartbeatEvery is the gateway->agent heartbeat interval. A const,
+// passed explicitly to agentHeartbeatLoop: tests use a short interval
+// without mutating shared state a live heartbeat goroutine may read.
+const heartbeatEvery = tunnel.IdleTimeout / 3
+
 // Seams for otherwise-unreachable error branches in tests.
 var (
 	marshalJSON    = json.Marshal
 	newHTTPRequest = http.NewRequestWithContext
 	randRead       = rand.Read
-	heartbeatEvery = tunnel.IdleTimeout / 3
 )
 
 // replayQueueSize bounds buffered replay events awaiting the control
@@ -344,7 +348,7 @@ func (g *Gateway) ServeAgent(conn net.Conn) error {
 	// heartbeats and could sit fine — but a truly idle gateway->agent direction (no client streams
 	// opened) still needs a periodic frame so the agent's deadline never starves. Mirrors agent.go's
 	// heartbeatLoop so both directions detect an ungracefully-killed peer within IdleTimeout.
-	go agentHeartbeatLoop(sess)
+	go agentHeartbeatLoop(sess, heartbeatEvery)
 
 	for {
 		ctrl, err := sess.NextControl()
@@ -517,8 +521,8 @@ func newReplaySessionID(prefix string) string {
 	return prefix + "-" + hex.EncodeToString(buf)
 }
 
-func agentHeartbeatLoop(sess *tunnel.Session) {
-	t := time.NewTicker(heartbeatEvery)
+func agentHeartbeatLoop(sess *tunnel.Session, every time.Duration) {
+	t := time.NewTicker(every)
 	defer t.Stop()
 	for {
 		select {

@@ -6,7 +6,7 @@
 
 image:
   repository: ghcr.io/curlix-io/curlix
-  tag: "0.3.0" # pinned to the chart/app release version — scripts/check-version.sh enforces this
+  tag: "0.3.1" # pinned to the chart/app release version — scripts/check-version.sh enforces this
   pullPolicy: IfNotPresent
 
 replicaCount: 1
@@ -247,9 +247,9 @@ agent:
 # explicit emptyDir mounts: /tmp, /home/curlix (awscli/kubectl caches), and /var/lib/gateway
 # (identity/TLS material). fsGroup makes those emptyDirs writable by 10001.
 #
-# WARNING: image.tag above still pins 0.3.0, which was published before the image gained its
+# WARNING: image.tag above still pins 0.3.1, which was published before the image gained its
 # USER 10001:10001 — that image runs as root, so runAsNonRoot will refuse to start it. Do not
-# roll this chart out against 0.3.0; it needs the first image release that carries the
+# roll this chart out against 0.3.1; it needs the first image release that carries the
 # non-root user, or podSecurityContext/securityContext relaxed until then.
 podSecurityContext:
   runAsNonRoot: true

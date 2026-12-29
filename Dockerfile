@@ -17,7 +17,14 @@ FROM python:3.13-slim
 # pip-bundled setuptools/urllib3/msgpack copies Trivy flags in python:3.13-slim
 # (CVE-2025-47273, CVE-2026-97687/97689, CVE-2026-114613) instead of shipping them stale.
 RUN apt-get update && apt-get upgrade -y && rm -rf /var/lib/apt/lists/*
-RUN pip install --no-cache-dir --upgrade pip setuptools awscli && rm -rf /root/.cache /tmp/*
+RUN pip install --no-cache-dir --upgrade pip setuptools && rm -rf /root/.cache /tmp/*
+# AWS CLI v2 (official binary): pip awscli v1 pins vulnerable docutils/urllib3.
+RUN apt-get update && apt-get install -y --no-install-recommends curl unzip ca-certificates && \
+    ARCH=$(dpkg --print-architecture) && \
+    case "$ARCH" in amd64) AWS_ARCH=x86_64 ;; arm64) AWS_ARCH=aarch64 ;; *) echo unsupported-arch >&2; exit 1 ;; esac && \
+    curl -fsSL -o /tmp/awscliv2.zip "https://awscli.amazonaws.com/awscli-exe-linux-${AWS_ARCH}.zip" && \
+    unzip -q /tmp/awscliv2.zip -d /tmp && /tmp/aws/install && rm -rf /tmp/aws /tmp/awscliv2.zip && \
+    apt-get purge -y curl unzip && apt-get autoremove -y && rm -rf /var/lib/apt/lists/* && aws --version
 # kubectl: only the agent role's kubectl_exec/k8s_token_request tools (internal/agent/k8sexec,
 # internal/agent/k8stoken) shell out to a real `kubectl` binary, but per this file's own top
 # comment about awscli, every deployment carries this layer even when it never uses it — same

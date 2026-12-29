@@ -532,3 +532,63 @@ func TestHandshakeConnTruncated(t *testing.T) {
 	}
 	_ = a.Close()
 }
+
+// TestNegotiatePreloginUpstreamWriteFailureDeterministic covers the
+// upstream prelogin write error without TCP timing: over net.Pipe a
+// write to a closed peer always fails, whereas a first write to a
+// closed TCP socket may succeed into the kernel buffer and only the
+// following read errors (the CI coverage flake at tls.go write).
+func TestNegotiatePreloginUpstreamWriteFailureDeterministic(t *testing.T) {
+	engine := New().WithStrictMasking(true)
+	client, proxyClient := net.Pipe()
+	proxyUpstream, upstream := net.Pipe()
+	defer func() { _ = client.Close(); _ = proxyClient.Close(); _ = proxyUpstream.Close() }()
+	_ = upstream.Close()
+	errc := make(chan error, 1)
+	go func() {
+		_, _, _, _, err := engine.negotiateStrictPrelogin(context.Background(), proxyClient, proxyUpstream)
+		errc <- err
+	}()
+	if err := writeMessage(client, pktPreLogin, 0, preloginPayload(encryptOff)); err != nil {
+		t.Fatalf("client prelogin write: %v", err)
+	}
+	select {
+	case err := <-errc:
+		if err == nil {
+			t.Fatal("upstream write failure must surface")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("negotiateStrictPrelogin did not return")
+	}
+}
+
+// TestNegotiatePreloginUpstreamReadFailureDeterministic covers the
+// upstream prelogin read error: the peer consumes the forwarded
+// prelogin over net.Pipe, then closes instead of answering, so the
+// read always fails (over TCP the earlier write may fail first).
+func TestNegotiatePreloginUpstreamReadFailureDeterministic(t *testing.T) {
+	engine := New().WithStrictMasking(true)
+	client, proxyClient := net.Pipe()
+	proxyUpstream, upstream := net.Pipe()
+	defer func() { _ = client.Close(); _ = proxyClient.Close(); _ = proxyUpstream.Close() }()
+	go func() {
+		_, _ = readMessage(bufio.NewReader(upstream))
+		_ = upstream.Close()
+	}()
+	errc := make(chan error, 1)
+	go func() {
+		_, _, _, _, err := engine.negotiateStrictPrelogin(context.Background(), proxyClient, proxyUpstream)
+		errc <- err
+	}()
+	if err := writeMessage(client, pktPreLogin, 0, preloginPayload(encryptOff)); err != nil {
+		t.Fatalf("client prelogin write: %v", err)
+	}
+	select {
+	case err := <-errc:
+		if err == nil {
+			t.Fatal("upstream read failure must surface")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("negotiateStrictPrelogin did not return")
+	}
+}

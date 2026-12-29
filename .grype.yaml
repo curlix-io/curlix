@@ -1,0 +1,13 @@
+# Scoped Grype ignores. Each entry names the exact vulnerability and
+# package, with the reason and the condition to remove it.
+ignore:
+  # GO-2026-7051 (x/net IDNA excessive CPU) is vendored in the kubectl
+  # binary copied into the image. Curlix itself is on x/net v0.65.0
+  # (fixed). Latest kubectl (v1.38.0) still ships x/net v0.63.0, so
+  # there is no fixed kubectl to take yet. kubectl only talks to the
+  # operator-configured apiserver. Remove this ignore when a kubectl
+  # release ships x/net >= v0.64.0.
+  - vulnerability: GO-2026-7051
+    package:
+      name: golang.org/x/net
+      type: go-module

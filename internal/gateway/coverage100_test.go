@@ -424,13 +424,10 @@ func TestCoverage100NewReplaySessionIDRandError(t *testing.T) {
 }
 
 func TestCoverage100HeartbeatSendError(t *testing.T) {
-	orig := heartbeatEvery
-	t.Cleanup(func() { heartbeatEvery = orig })
-	heartbeatEvery = time.Millisecond
 	gw, local := net.Pipe()
 	sess := tunnel.Server(gw)
 	done := make(chan struct{})
-	go func() { agentHeartbeatLoop(sess); close(done) }()
+	go func() { agentHeartbeatLoop(sess, time.Millisecond); close(done) }()
 	// Heartbeat write blocks on the unread pipe; closing the peer fails it.
 	time.Sleep(30 * time.Millisecond)
 	local.Close()
