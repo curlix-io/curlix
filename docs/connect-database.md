@@ -108,7 +108,7 @@ With `hold_at: 50`, a sensitive read such as
 runs and returns masked — no approval step. A destructive statement
 such as an unbounded `DELETE FROM customers;` (score 65) is held:
 the client waits, nothing reaches the database, and an approver
-decides it on the approver API ([Slack config](https://curlix.io/documentation/integrations/slack)). List pending statements, take the
+decides it on the approver API ([Slack config](https://www.curlix.io/documentation/integrations/slack/)). List pending statements, take the
 `approval_id`, then approve or reject that exact statement:
 
 Approver API (trusted interface only, token required):
