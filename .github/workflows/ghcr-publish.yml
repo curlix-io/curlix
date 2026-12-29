@@ -56,7 +56,7 @@ jobs:
         # and the gate fails on GO-2026-7051.
         env:
           GRYPE_CONFIG: .grype.yaml
-        uses: anchore/scan-action@1638637db639e0ade3258b51db49a9a137574c3e # v6
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:
           image: ghcr.io/curlix-io/curlix:${{ steps.version.outputs.version }}
           fail-build: true
