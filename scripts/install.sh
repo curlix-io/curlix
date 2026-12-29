@@ -1,8 +1,8 @@
 #!/bin/sh
 # Install the curlix binary from a GitHub release, checksum-verified.
 #
-#   Prepared for the first public release; not live yet.
-#   CURLIX_VERSION=0.4.0 sh install.sh
+#   curl -fsSL https://raw.githubusercontent.com/curlix-io/curlix/v0.3.0/scripts/install.sh | sh
+#   CURLIX_VERSION=0.3.0 sh install.sh
 #
 # Env: CURLIX_VERSION (default: latest release), CURLIX_INSTALL_DIR
 # (default: ~/.local/bin), CURLIX_RELEASE_BASE_URL (mirror/testing override).
