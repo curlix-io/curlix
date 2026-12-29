@@ -9,7 +9,7 @@ risky calls for a human, and writes an audit record — inline, in your
 network, from one binary and one `curlix.yaml`. No Gateway, control
 plane, or key required.
 
-[Quick start](https://curlix.io/documentation/introduction/getting-started/) · [Configure](#configure) ·
+[Quick start [OSS + Paid]](https://curlix.io/documentation/introduction/getting-started/) · [Configure](#configure) ·
 [Resources](#resources) · [How it works](#how-it-works) ·
 [Deployment modes](#deployment-modes) · [Watch](#watch) ·
 [Docs](https://www.curlix.io/docs/)
@@ -126,14 +126,14 @@ masking, Safety Rules, and the approver.
 
 | Resource | Protocol | Guide |
 |---|---|---|
-| PostgreSQL | `postgres` | [Databases](https://curlix.io/documentation/connections/databases/) |
-| MySQL | `mysql` | [Databases](https://curlix.io/documentation/connections/databases/) |
-| MongoDB | `mongodb` | [Databases](https://curlix.io/documentation/connections/databases/) |
-| SQL Server | `mssql` | [Databases](https://curlix.io/documentation/connections/databases/) |
-| HTTP APIs | `http` | [HTTP APIs](https://curlix.io/documentation/connections/http/) |
-| MCP tools | `mcp` | [MCP](https://curlix.io/documentation/connections/mcp/) |
-| SSH | `ssh` | [SSH](https://curlix.io/documentation/connections/ssh/) |
-| Kubernetes | `kubernetes` | [Kubernetes](https://curlix.io/documentation/connections/kubernetes/) |
+| PostgreSQL | `postgres` | [Databases [OSS + Paid]](https://curlix.io/documentation/connections/databases/) |
+| MySQL | `mysql` | [Databases [OSS + Paid]](https://curlix.io/documentation/connections/databases/) |
+| MongoDB | `mongodb` | [Databases [OSS + Paid]](https://curlix.io/documentation/connections/databases/) |
+| SQL Server | `mssql` | [Databases [OSS + Paid]](https://curlix.io/documentation/connections/databases/) |
+| HTTP APIs | `http` | [HTTP APIs [OSS]](https://curlix.io/documentation/connections/http/) |
+| MCP tools | `mcp` | [MCP [OSS + Paid]](https://curlix.io/documentation/connections/mcp/) |
+| SSH | `ssh` | [SSH [OSS]](https://curlix.io/documentation/connections/ssh/) |
+| Kubernetes | `kubernetes` | [Kubernetes [OSS + Paid]](https://curlix.io/documentation/connections/kubernetes/) |
 
 HTTP and MCP listeners require a caller token; unlisted MCP tools are
 blocked by default. SSH requires a pinned upstream host key. Kubernetes
@@ -234,18 +234,20 @@ Terraform: [deploy/terraform/](deploy/terraform/)
 
 ## Documentation
 
+Labels: `[OSS]` works standalone with the Sidecar, `[Paid]` needs Curlix Paid, `[OSS + Paid]` works both ways — one docs site, labelled inline.
+
 The public docs at [curlix.io/docs](https://curlix.io/docs) are the
 source of truth for Curlix documentation. The `docs/` files in this repo are reference and examples that
 ship with the code.
 
 | Topic | Where |
 |---|---|
-| Getting started (Sidecar quick start) | [curlix.io/documentation/introduction/getting-started/](https://curlix.io/documentation/introduction/getting-started/) |
-| Databases | [curlix.io/documentation/connections/databases/](https://curlix.io/documentation/connections/databases/) |
-| HTTP APIs · SSH · Kubernetes · MCP | [HTTP](https://curlix.io/documentation/connections/http/) · [SSH](https://curlix.io/documentation/connections/ssh/) · [Kubernetes](https://curlix.io/documentation/connections/kubernetes/) · [MCP](https://curlix.io/documentation/connections/mcp/) |
-| Slack approvals | [curlix.io/documentation/integrations/slack/](https://curlix.io/documentation/integrations/slack/) |
-| Safety Rules · Masking | [Safety Rules](https://curlix.io/documentation/governance/safety-rules/) · [Masking](https://curlix.io/documentation/governance/masking/) |
-| CLI reference | [curlix.io/documentation/cli/reference/](https://curlix.io/documentation/cli/reference/) |
+| Getting started (Sidecar quick start) | [curlix.io/documentation/introduction/getting-started/ [OSS + Paid]](https://curlix.io/documentation/introduction/getting-started/) |
+| Databases | [curlix.io/documentation/connections/databases/ [OSS + Paid]](https://curlix.io/documentation/connections/databases/) |
+| HTTP APIs · SSH · Kubernetes · MCP | [HTTP [OSS]](https://curlix.io/documentation/connections/http/) · [SSH [OSS]](https://curlix.io/documentation/connections/ssh/) · [Kubernetes [OSS + Paid]](https://curlix.io/documentation/connections/kubernetes/) · [MCP [OSS + Paid]](https://curlix.io/documentation/connections/mcp/) |
+| Slack approvals | [curlix.io/documentation/integrations/slack/ [OSS + Paid]](https://curlix.io/documentation/integrations/slack/) |
+| Safety Rules · Masking | [Safety Rules [OSS + Paid]](https://curlix.io/documentation/governance/safety-rules/) · [Masking [OSS + Paid]](https://curlix.io/documentation/governance/masking/) |
+| CLI reference | [curlix.io/documentation/cli/reference/ [OSS + Paid]](https://curlix.io/documentation/cli/reference/) |
 | Install paths (reference) | [docs/install.md](docs/install.md) |
 | Sidecar vs Agent + Gateway (reference) | [docs/sidecar.md](docs/sidecar.md) |
 | Configuration reference | [docs/configuration.md](docs/configuration.md) |
