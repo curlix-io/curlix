@@ -31,7 +31,7 @@ variable "image_repository" {
 variable "image_tag" {
   description = "Pinned image tag paired with the chart release. Floating tags are rejected."
   type        = string
-  default     = "0.3.0"
+  default     = "0.3.1"
   validation {
     condition     = var.image_tag != "latest" && length(trimspace(var.image_tag)) > 0
     error_message = "image_tag must be a pinned release tag, not \"latest\"."

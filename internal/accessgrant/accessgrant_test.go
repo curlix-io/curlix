@@ -525,23 +525,29 @@ func TestServe(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	// Shutdown failure.
-	listenAndServe = func(*http.Server) error { return http.ErrServerClosed }
-	shutdownServer = func(*http.Server, context.Context) error { return errors.New("shutdown boom") }
+	// Shutdown failure. Listen blocks until shutdown runs so Serve
+	// deterministically takes the ctx.Done branch (a pre-cancelled ctx
+	// plus an immediately-returning listen races errCh in the select).
+	release2 := make(chan struct{})
+	listenAndServe = func(*http.Server) error { <-release2; return http.ErrServerClosed }
+	shutdownServer = func(*http.Server, context.Context) error { close(release2); return errors.New("shutdown boom") }
 	ctx, cancel = context.WithCancel(context.Background())
 	cancel()
 	if err := s.Serve(ctx); err == nil {
 		t.Fatal("shutdown error")
 	}
-	// Serve failure after cancel (not ErrServerClosed).
-	shutdownServer = func(*http.Server, context.Context) error { return nil }
-	listenAndServe = func(*http.Server) error { return errors.New("serve boom") }
+	// Serve failure after cancel (not ErrServerClosed). Same blocking
+	// listen so the errCh-after-shutdown branch is deterministic.
+	release3 := make(chan struct{})
+	shutdownServer = func(*http.Server, context.Context) error { close(release3); return nil }
+	listenAndServe = func(*http.Server) error { <-release3; return errors.New("serve boom") }
 	ctx, cancel = context.WithCancel(context.Background())
 	cancel()
 	if err := s.Serve(ctx); err == nil {
 		t.Fatal("serve error after cancel")
 	}
 	// Listen failure without cancel.
+	listenAndServe = func(*http.Server) error { return errors.New("serve boom") }
 	if err := s.Serve(context.Background()); err == nil {
 		t.Fatal("listen error")
 	}

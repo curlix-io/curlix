@@ -47,9 +47,13 @@ jobs:
           push: true
           tags: ghcr.io/curlix-io/curlix:${{ steps.version.outputs.version }}
 
+      # Fail on fixable High+ only: the Debian base carries won't-fix
+      # High CVEs with no available fix (still reported in SARIF).
+      # .grype.yaml holds scoped, reasoned ignores.
       - name: Scan published image
         uses: anchore/scan-action@1638637db639e0ade3258b51db49a9a137574c3e # v6
         with:
           image: ghcr.io/curlix-io/curlix:${{ steps.version.outputs.version }}
           fail-build: true
           severity-cutoff: high
+          only-fixed: true

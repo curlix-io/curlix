@@ -5,7 +5,7 @@ variable "kubeconfig_path" {
 
 variable "image_tag" {
   type    = string
-  default = "0.3.0"
+  default = "0.3.1"
 }
 
 variable "agent_key" {

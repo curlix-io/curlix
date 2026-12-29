@@ -63,7 +63,13 @@ jobs:
 
       - name: test (race + coverage)
         run: |
+          set +e
           go test -race -coverprofile=coverage.txt ./...
+          test_exit=$?
+          set -e
+          echo "uncovered blocks (hand-written):"
+          awk 'NR > 1 && $3 == 0 && $1 !~ /\/internal\/genpb\// { print "  " $1 " stmts=" $2 }' coverage.txt
+          if [ "$test_exit" -ne 0 ]; then exit "$test_exit"; fi
           # Hand-written coverage must stay at 100%. Generated protobuf
           # packages under internal/genpb are the only exclusion.
           awk '

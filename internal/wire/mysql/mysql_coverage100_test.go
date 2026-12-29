@@ -1087,3 +1087,46 @@ func TestProxyInjectBranches100(t *testing.T) {
 		t.Fatal("final OK write failure must surface")
 	}
 }
+
+// TestProxyPumpErrorSurfaces100 covers Proxy returning a non-EOF pump
+// error deterministically: after a plain handshake the strict engine
+// rejects an empty command packet while the server pump is still
+// blocked reading upstream, so the protocol error is always first
+// (previously this return depended on which pump errored first).
+func TestProxyPumpErrorSurfaces100(t *testing.T) {
+	client, clientPeer := net.Pipe()
+	upstream, upstreamPeer := net.Pipe()
+	deadline100(t, client, clientPeer, upstream, upstreamPeer)
+	defer clientPeer.Close()
+	defer upstreamPeer.Close()
+	errc := make(chan error, 1)
+	go func() {
+		errc <- New().WithStrictMasking(true).Proxy(context.Background(), client, upstream, mask.Noop{}, wire.NoopRecorder{})
+	}()
+	if _, err := upstreamPeer.Write(pkt(0, makeServerGreeting(make([]byte, 20), pluginNativePassword, false))); err != nil {
+		t.Fatalf("upstream greeting: %v", err)
+	}
+	cr := bufio.NewReader(clientPeer)
+	if _, _, _, err := readPacket(cr); err != nil {
+		t.Fatalf("client greeting: %v", err)
+	}
+	if _, err := clientPeer.Write(pkt(1, clientHandshakeResp(false))); err != nil {
+		t.Fatalf("client handshake: %v", err)
+	}
+	ur := bufio.NewReader(upstreamPeer)
+	if _, _, _, err := readPacket(ur); err != nil {
+		t.Fatalf("upstream handshake response: %v", err)
+	}
+	// Empty command packet: strict masking rejects it in the client pump.
+	if _, err := clientPeer.Write(pkt(0, nil)); err != nil {
+		t.Fatalf("client empty command: %v", err)
+	}
+	select {
+	case err := <-errc:
+		if err == nil || !strings.Contains(err.Error(), "empty command") {
+			t.Fatalf("Proxy error = %v, want empty command rejection", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Proxy did not return on pump error")
+	}
+}
