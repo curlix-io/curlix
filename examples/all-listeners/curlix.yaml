@@ -1,0 +1,56 @@
+# All popular resources through one Sidecar: databases, HTTP API,
+# MCP tools, SSH, and Kubernetes in one listeners: list, one process.
+# Secrets are {env:}/{file:} references only. Validate first:
+#   curlix sidecar --config curlix.yaml --validate
+log_level: info
+
+mask:
+  mode: strict
+  entities: [EMAIL_ADDRESS, US_SSN, CREDIT_CARD]
+
+policy:
+  hold_at: 50
+  block_at: 90
+  approver_token: {env: CURLIX_APPROVER_TOKEN}
+  approver_listen: 127.0.0.1:18091
+  approval_ttl: 15m
+
+listeners:
+  - name: orders
+    protocol: postgres
+    listen: 127.0.0.1:15432
+    upstream: db.internal:5432
+  - name: events
+    protocol: mongodb
+    listen: 127.0.0.1:27018
+    upstream: mongo.internal:27017
+  - name: api
+    protocol: http
+    listen: 127.0.0.1:18080
+    upstream: https://api.internal:8443/v1
+    caller_token: {env: CURLIX_CALLER_TOKEN}
+    read_only: true
+  - name: tools
+    protocol: mcp
+    listen: 127.0.0.1:18090
+    upstream: https://tools.internal/mcp
+    caller_token: {env: CURLIX_CALLER_TOKEN}
+    allow_tools: [read_*]
+    hold_tools: [delete_*]
+  - name: bastion
+    protocol: ssh
+    listen: 127.0.0.1:12222
+    upstream: host.internal:22
+    upstream_user: svc
+    upstream_password: {env: UPSTREAM_SSH_PASSWORD}
+    upstream_host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIReplaceWithPinnedHostKeyMaterial012345"
+    caller_password: {env: CALLER_SSH_PASSWORD}
+    blocked_patterns: ['rm\s+-rf\s+/']
+    approver_listen: 127.0.0.1:18092
+  - name: cluster
+    protocol: kubernetes
+    listen: 127.0.0.1:18443
+    upstream: kubernetes.default.svc:443
+    credential_exchange_url: https://control.internal/k8s/exchange
+    client_tls_cert_file: /etc/curlix/k8s-cert.pem
+    client_tls_key_file: /etc/curlix/k8s-key.pem

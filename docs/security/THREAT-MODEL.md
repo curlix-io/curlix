@@ -71,3 +71,17 @@ or data store. A threat model without a negative test is a hypothesis.
 | Negative test proving each mitigation | `internal/fleet/fleet_test.go` (merge never loosens, invalid config rejected, payload has no secrets beyond enroll token, link loss keeps last good), `internal/config/fleet_config_test.go` (inline token, non-https non-loopback, bad heartbeat rejected) |
 | Residual risk + owner | Pulled config is not signed: TLS + bearer token authenticate the channel; a compromised control plane can tighten/deny (availability impact) but not loosen. Owner: operator choosing the control-plane URL. |
 | Rollback / kill switch | Remove the `control_plane:` block and restart: fully standalone, local floor only. |
+
+## All popular listeners in one Sidecar (unified listeners:)
+
+| Field | Answer |
+|---|---|
+| Feature / change | Simple `listeners:` entries for http/mcp/ssh/kubernetes join the native database listeners in one Sidecar process (`internal/config/simple_listeners.go`), sharing `mask:`/`policy:`/approver |
+| Assets | Caller tokens, upstream tokens/passwords, SSH host/caller credentials, Kubernetes session exchange, unmasked payloads on every governed listener |
+| Trust boundaries crossed | Caller→each listener, Sidecar→each upstream; all listeners share one process and one approver token |
+| Attacker capabilities assumed | Malicious or prompt-injected caller on any listener; operator misconfiguration (missing caller credential, duplicate listen/approver address, field on the wrong protocol, simple+advanced form mixed) |
+| Abuse cases | Anonymous listener by omission; silent partial surface (one listener dead, others serving); cross-protocol field confusion silently ignored; unverified SSH upstream (MITM); unauthenticated Kubernetes API access |
+| Mitigations in code | Caller credential required for http/mcp/ssh; pinned `upstream_host_key` required for ssh (no insecure option in the simple form); `credential_exchange_url` + client TLS required for kubernetes, one per Sidecar; duplicate name/listen/approver addresses and foreign fields rejected at parse; simple+advanced mixing rejected; secrets only via `{env:}`/`{file:}` refs; any listener failure stops the process (`cmd/curlix/agent.go`) instead of serving a partial surface |
+| Negative test proving each mitigation | `TestSimpleListenersErrors` (missing caller/host-key/exchange/TLS, duplicate listen/name/approver, foreign fields, mixed forms, second kubernetes, unset secret refs), `TestSimpleListenersAllInOne` (shared mask/policy/approver reach every listener) |
+| Residual risk + owner | Shared-process blast radius and shared approver token across protocols; Kubernetes path still needs the operator's credential-exchange service and live-cluster verification. Owner: maintainer/operator |
+| Rollback / kill switch | Remove the extra `listeners:` entries; database-only and advanced-form configs are unchanged |

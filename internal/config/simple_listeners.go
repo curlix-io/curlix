@@ -1,0 +1,443 @@
+package config
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"strings"
+)
+
+// simpleListener is one entry of the unified simple listeners: list.
+// Every popular resource is one entry in the same list and one
+// Sidecar process binds them all: PostgreSQL, MySQL, MongoDB and
+// SQL Server (native wire proxy), HTTP APIs, MCP tools, SSH, and
+// Kubernetes. Shared mask:/policy: sections supply masking entities,
+// hold/block thresholds, and the approver to every listener that
+// supports them. Protocol-specific fields are rejected on protocols
+// they do not belong to (fail closed, no silent ignore). The
+// advanced agent.*Listeners form remains for full per-listener
+// options; mixing the simple and advanced form of one protocol is
+// rejected so there is exactly one source per listener type.
+type simpleListener struct {
+	Name     string `yaml:"name"`
+	Protocol string `yaml:"protocol"` // postgres | mysql | mongodb | mssql | snowflake | http | mcp | ssh | kubernetes
+	Listen   string `yaml:"listen"`
+	Upstream string `yaml:"upstream"`
+
+	// http + mcp
+	CallerName    string     `yaml:"caller_name"`
+	CallerToken   *secretRef `yaml:"caller_token"`
+	UpstreamToken *secretRef `yaml:"upstream_token"`
+	// http
+	ReadOnly     *bool    `yaml:"read_only"`
+	WriteAction  string   `yaml:"write_action"` // block (default) | hold | allow
+	AllowedPaths []string `yaml:"allowed_paths"`
+	BlockedPaths []string `yaml:"blocked_paths"`
+	DenyWords    []string `yaml:"deny_words"`
+	// mcp (unlisted tools are blocked by default)
+	AllowTools []string `yaml:"allow_tools"`
+	HoldTools  []string `yaml:"hold_tools"`
+	BlockTools []string `yaml:"block_tools"`
+	// ssh
+	UpstreamUser     string     `yaml:"upstream_user"`
+	UpstreamPassword *secretRef `yaml:"upstream_password"`
+	UpstreamKeyFile  string     `yaml:"upstream_key_file"`
+	UpstreamHostKey  string     `yaml:"upstream_host_key"`
+	HostKeyFile      string     `yaml:"host_key_file"`
+	CallerPassword   *secretRef `yaml:"caller_password"`
+	AuthorizedKeys   []string   `yaml:"authorized_keys"`
+	BlockedPatterns  []string   `yaml:"blocked_patterns"`
+	HoldPatterns     []string   `yaml:"hold_patterns"`
+	ApproverListen   string     `yaml:"approver_listen"`
+	// kubernetes
+	CredentialExchangeURL string `yaml:"credential_exchange_url"`
+	ClientTLSSelfSigned   *bool  `yaml:"client_tls_self_signed"`
+	ClientTLSCertFile     string `yaml:"client_tls_cert_file"`
+	ClientTLSKeyFile      string `yaml:"client_tls_key_file"`
+}
+
+// simpleShared is the mask:/policy: state every simple listener shares.
+type simpleShared struct {
+	entities       []string
+	maskOff        bool
+	holdAt         *int
+	blockAt        *int
+	approverToken  string
+	approverListen string
+	approvalTTL    string
+	maxPending     *int
+}
+
+func sharedSimple(cfg nestedConfig) simpleShared {
+	var sh simpleShared
+	if cfg.Mask != nil {
+		sh.entities = append(sh.entities, cfg.Mask.Entities...)
+		for _, r := range cfg.Mask.Rules {
+			if r.Entity != "" {
+				sh.entities = append(sh.entities, r.Entity)
+			}
+			sh.entities = append(sh.entities, r.Entities...)
+		}
+		sh.maskOff = cfg.Mask.Mode == ModeOff || (cfg.Mask.Enabled != nil && !*cfg.Mask.Enabled)
+	}
+	if cfg.Policy != nil {
+		sh.holdAt, sh.blockAt = cfg.Policy.HoldAt, cfg.Policy.BlockAt
+		sh.approverListen, sh.approvalTTL, sh.maxPending = cfg.Policy.ApproverListen, cfg.Policy.ApprovalTTL, cfg.Policy.MaxPending
+		if cfg.Policy.ApproverToken != nil {
+			// marshalPolicy already resolved (and errored on) this
+			// ref before listeners translate; ignore the repeat.
+			sh.approverToken, _ = cfg.Policy.ApproverToken.resolve()
+		}
+	}
+	return sh
+}
+
+// fieldSet names every protocol-specific field that is set, so a
+// field on the wrong protocol is a clear error, never ignored.
+func (l simpleListener) fieldSet() map[string]bool {
+	return map[string]bool{
+		"caller_name": l.CallerName != "", "caller_token": l.CallerToken != nil,
+		"upstream_token": l.UpstreamToken != nil, "read_only": l.ReadOnly != nil,
+		"write_action": l.WriteAction != "", "allowed_paths": len(l.AllowedPaths) > 0,
+		"blocked_paths": len(l.BlockedPaths) > 0, "deny_words": len(l.DenyWords) > 0,
+		"allow_tools": len(l.AllowTools) > 0, "hold_tools": len(l.HoldTools) > 0,
+		"block_tools": len(l.BlockTools) > 0, "upstream_user": l.UpstreamUser != "",
+		"upstream_password": l.UpstreamPassword != nil, "upstream_key_file": l.UpstreamKeyFile != "",
+		"upstream_host_key": l.UpstreamHostKey != "", "host_key_file": l.HostKeyFile != "",
+		"caller_password": l.CallerPassword != nil, "authorized_keys": len(l.AuthorizedKeys) > 0,
+		"blocked_patterns": len(l.BlockedPatterns) > 0, "hold_patterns": len(l.HoldPatterns) > 0,
+		"approver_listen": l.ApproverListen != "", "credential_exchange_url": l.CredentialExchangeURL != "",
+		"client_tls_self_signed": l.ClientTLSSelfSigned != nil,
+		"client_tls_cert_file":   l.ClientTLSCertFile != "", "client_tls_key_file": l.ClientTLSKeyFile != "",
+	}
+}
+
+var simpleAllowedFields = map[string][]string{
+	"http":       {"caller_name", "caller_token", "upstream_token", "read_only", "write_action", "allowed_paths", "blocked_paths", "deny_words"},
+	"mcp":        {"caller_name", "caller_token", "upstream_token", "allow_tools", "hold_tools", "block_tools"},
+	"ssh":        {"caller_name", "upstream_user", "upstream_password", "upstream_key_file", "upstream_host_key", "host_key_file", "caller_password", "authorized_keys", "blocked_patterns", "hold_patterns", "approver_listen"},
+	"kubernetes": {"credential_exchange_url", "client_tls_self_signed", "client_tls_cert_file", "client_tls_key_file"},
+}
+
+func (l simpleListener) rejectForeignFields(i int, protocol string) error {
+	allowed := map[string]bool{}
+	for _, f := range simpleAllowedFields[protocol] {
+		allowed[f] = true
+	}
+	for field, set := range l.fieldSet() {
+		if set && !allowed[field] {
+			return fmt.Errorf("listeners[%d]: %s does not apply to protocol %s; remove it (see docs/sidecar.md)", i, field, protocol)
+		}
+	}
+	return nil
+}
+
+func resolveRef(ref *secretRef, source string) (string, error) {
+	if ref == nil {
+		return "", nil
+	}
+	v, err := ref.resolve()
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", source, err)
+	}
+	return v, nil
+}
+
+func (sh simpleShared) masking() map[string]any {
+	m := map[string]any{}
+	if sh.maskOff {
+		m["enabled"] = false
+	}
+	if len(sh.entities) > 0 {
+		m["entities"] = sh.entities
+	}
+	return m
+}
+
+func (sh simpleShared) analyzer() map[string]any {
+	a := map[string]any{}
+	if sh.holdAt != nil {
+		a["holdAt"] = *sh.holdAt
+	}
+	if sh.blockAt != nil {
+		a["blockAt"] = *sh.blockAt
+	}
+	return a
+}
+
+// translateSimpleListeners resolves the unified listeners: list onto
+// the same env values the advanced sections produce, so one Sidecar
+// process binds databases, HTTP, MCP, SSH, and Kubernetes together.
+func translateSimpleListeners(cfg nestedConfig, set func(key, value, source string) error) error {
+	if len(cfg.Targets) > 0 {
+		return fmt.Errorf("listeners and targets both set; keep one")
+	}
+	// One source per protocol: simple listeners: or advanced
+	// agent.*Listeners, never both for the same protocol.
+	for _, l := range cfg.Listeners {
+		switch strings.ToLower(strings.TrimSpace(l.Protocol)) {
+		case "http":
+			if len(cfg.Agent.HTTPListeners) > 0 {
+				return fmt.Errorf("listeners protocol http and agent.httpListeners both set; keep one")
+			}
+		case "mcp":
+			if len(cfg.Agent.MCPListeners) > 0 {
+				return fmt.Errorf("listeners protocol mcp and agent.mcpListeners both set; keep one")
+			}
+		case "ssh":
+			if len(cfg.Agent.SSHListeners) > 0 {
+				return fmt.Errorf("listeners protocol ssh and agent.sshListeners both set; keep one")
+			}
+		case "kubernetes", "k8s":
+			if cfg.Agent.K8s.APIListenAddr != "" {
+				return fmt.Errorf("listeners protocol kubernetes and agent.k8s.apiListenAddr both set; keep one")
+			}
+		}
+	}
+	sh := sharedSimple(cfg)
+	seenListen := map[string]string{}
+	if sh.approverListen != "" {
+		seenListen[sh.approverListen] = "policy.approver_listen"
+	}
+	seenName := map[string]int{}
+	var targets []map[string]string
+	var httpList, mcpList, sshList []map[string]any
+	dbSeeded, k8sSeen := false, false
+	for i, l := range cfg.Listeners {
+		protocol := strings.ToLower(strings.TrimSpace(l.Protocol))
+		if protocol == "k8s" {
+			protocol = "kubernetes"
+		}
+		switch protocol {
+		case "postgres", "mysql", "mongodb", "mongo", "mssql", "snowflake", "http", "mcp", "ssh", "kubernetes":
+		default:
+			return fmt.Errorf("listeners[%d]: unsupported protocol %q (want postgres, mysql, mongodb, mssql, http, mcp, ssh, or kubernetes)", i, l.Protocol)
+		}
+		if l.Listen == "" || l.Upstream == "" {
+			return fmt.Errorf("listeners[%d]: listen and upstream are required", i)
+		}
+		name := l.Name
+		if name == "" {
+			name = protocol
+		}
+		if prev, dup := seenListen[l.Listen]; dup {
+			return fmt.Errorf("listeners[%d]: listen %q already used by %s; each listener needs its own listen address", i, l.Listen, prev)
+		}
+		seenListen[l.Listen] = fmt.Sprintf("listeners[%d]", i)
+		if prev, dup := seenName[name]; dup {
+			return fmt.Errorf("listeners[%d]: name %q already used by listeners[%d]; give each listener a unique name", i, name, prev)
+		}
+		seenName[name] = i
+		if err := l.rejectForeignFields(i, protocol); err != nil {
+			return err
+		}
+		src := fmt.Sprintf("listeners[%d]", i)
+		callerName := l.CallerName
+		if callerName == "" {
+			callerName = "caller"
+		}
+		switch protocol {
+		case "postgres", "mysql", "mongodb", "mongo", "mssql", "snowflake":
+			targets = append(targets, map[string]string{"name": name, "addr": l.Upstream, "db_type": protocol, "listen": l.Listen})
+			if !dbSeeded {
+				dbSeeded = true
+				for _, pair := range [][2]string{
+					{"CURLIX_AGENT_UPSTREAM", l.Upstream},
+					{"CURLIX_AGENT_DB_TYPE", protocol},
+					{"CURLIX_AGENT_LISTEN", l.Listen},
+				} {
+					if err := set(pair[0], pair[1], src); err != nil {
+						return err
+					}
+				}
+			}
+		case "http", "mcp":
+			if l.CallerToken == nil {
+				return fmt.Errorf("%s: protocol %s needs caller_token ({env: NAME} or {file: /path}); no anonymous access", src, protocol)
+			}
+			if u, err := url.Parse(l.Upstream); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+				return fmt.Errorf("%s: upstream %q must be an http(s) URL without embedded credentials", src, l.Upstream)
+			}
+			callerToken, err := resolveRef(l.CallerToken, src+".caller_token")
+			if err != nil {
+				return err
+			}
+			upstreamToken, err := resolveRef(l.UpstreamToken, src+".upstream_token")
+			if err != nil {
+				return err
+			}
+			entry := map[string]any{
+				"name": name, "listen": l.Listen, "upstream": l.Upstream,
+				"callers": []map[string]any{{"name": callerName, "token": callerToken}},
+				"masking": sh.masking(), "analyzer": sh.analyzer(),
+			}
+			if upstreamToken != "" {
+				entry["upstreamToken"] = upstreamToken
+			}
+			if sh.approverToken != "" {
+				entry["approverToken"] = sh.approverToken
+			}
+			if sh.approvalTTL != "" {
+				entry["approvalTtl"] = sh.approvalTTL
+			}
+			if sh.maxPending != nil {
+				entry["maxPending"] = *sh.maxPending
+			}
+			if protocol == "http" {
+				rules := map[string]any{}
+				if l.ReadOnly != nil {
+					rules["readOnly"] = *l.ReadOnly
+				}
+				if l.WriteAction != "" {
+					rules["writeAction"] = l.WriteAction
+				}
+				if len(l.AllowedPaths) > 0 {
+					rules["allowedPaths"] = l.AllowedPaths
+				}
+				if len(l.BlockedPaths) > 0 {
+					rules["blockedPaths"] = l.BlockedPaths
+				}
+				if len(l.DenyWords) > 0 {
+					rules["denyWords"] = l.DenyWords
+				}
+				entry["callers"].([]map[string]any)[0]["safetyRules"] = rules
+				httpList = append(httpList, entry)
+			} else {
+				var tools []map[string]any
+				for _, group := range []struct {
+					names  []string
+					action string
+				}{{l.AllowTools, "allow"}, {l.HoldTools, "hold"}, {l.BlockTools, "block"}} {
+					for _, tool := range group.names {
+						tools = append(tools, map[string]any{"name": tool, "action": group.action})
+					}
+				}
+				entry["tools"] = tools
+				entry["defaultAction"] = "block"
+				mcpList = append(mcpList, entry)
+			}
+		case "ssh":
+			if l.UpstreamUser == "" {
+				return fmt.Errorf("%s: protocol ssh needs upstream_user", src)
+			}
+			if l.UpstreamPassword == nil && l.UpstreamKeyFile == "" {
+				return fmt.Errorf("%s: protocol ssh needs upstream_password ({env:}/{file:}) or upstream_key_file", src)
+			}
+			if l.UpstreamHostKey == "" {
+				return fmt.Errorf("%s: protocol ssh needs upstream_host_key (pinned OpenSSH host key line); no unverified upstream", src)
+			}
+			if l.CallerPassword == nil && len(l.AuthorizedKeys) == 0 {
+				return fmt.Errorf("%s: protocol ssh needs caller_password ({env:}/{file:}) or authorized_keys; no anonymous access", src)
+			}
+			needsGate := len(l.HoldPatterns) > 0 || sh.holdAt != nil
+			if needsGate && (sh.approverToken == "" || l.ApproverListen == "") {
+				return fmt.Errorf("%s: held SSH commands need policy.approver_token and this listener's approver_listen (its own port, e.g. 127.0.0.1:18092)", src)
+			}
+			if l.ApproverListen != "" {
+				if prev, dup := seenListen[l.ApproverListen]; dup {
+					return fmt.Errorf("%s: approver_listen %q already used by %s; each approver needs its own listen address", src, l.ApproverListen, prev)
+				}
+				seenListen[l.ApproverListen] = src + ".approver_listen"
+			}
+			upstreamPassword, err := resolveRef(l.UpstreamPassword, src+".upstream_password")
+			if err != nil {
+				return err
+			}
+			callerPassword, err := resolveRef(l.CallerPassword, src+".caller_password")
+			if err != nil {
+				return err
+			}
+			caller := map[string]any{"name": callerName}
+			if len(l.AuthorizedKeys) > 0 {
+				caller["authorizedKeys"] = l.AuthorizedKeys
+			}
+			if callerPassword != "" {
+				caller["password"] = callerPassword
+			}
+			entry := map[string]any{
+				"name": name, "listen": l.Listen, "upstream": l.Upstream,
+				"upstreamUser": l.UpstreamUser, "upstreamHostKey": l.UpstreamHostKey,
+				"callers": []map[string]any{caller},
+			}
+			if upstreamPassword != "" {
+				entry["upstreamPassword"] = upstreamPassword
+			}
+			if l.UpstreamKeyFile != "" {
+				entry["upstreamKeyFile"] = l.UpstreamKeyFile
+			}
+			if l.HostKeyFile != "" {
+				entry["hostKeyFile"] = l.HostKeyFile
+			}
+			if len(l.BlockedPatterns) > 0 {
+				entry["blockedPatterns"] = l.BlockedPatterns
+			}
+			if len(l.HoldPatterns) > 0 {
+				entry["holdPatterns"] = l.HoldPatterns
+			}
+			if sh.holdAt != nil {
+				entry["holdAt"] = *sh.holdAt
+			}
+			if sh.blockAt != nil {
+				entry["blockAt"] = *sh.blockAt
+			}
+			if sh.approverToken != "" {
+				entry["approverToken"] = sh.approverToken
+			}
+			if l.ApproverListen != "" {
+				entry["approverListen"] = l.ApproverListen
+			}
+			if sh.approvalTTL != "" {
+				entry["approvalTtl"] = sh.approvalTTL
+			}
+			if sh.maxPending != nil {
+				entry["maxPending"] = *sh.maxPending
+			}
+			sshList = append(sshList, entry)
+		case "kubernetes":
+			if k8sSeen {
+				return fmt.Errorf("%s: only one kubernetes listener per Sidecar; remove the extra entry", src)
+			}
+			k8sSeen = true
+			if l.CredentialExchangeURL == "" {
+				return fmt.Errorf("%s: protocol kubernetes needs credential_exchange_url (session token exchange; no unauthenticated API access)", src)
+			}
+			selfSigned := l.ClientTLSSelfSigned != nil && *l.ClientTLSSelfSigned
+			if !selfSigned && (l.ClientTLSCertFile == "" || l.ClientTLSKeyFile == "") {
+				return fmt.Errorf("%s: protocol kubernetes needs client_tls_cert_file + client_tls_key_file, or client_tls_self_signed: true", src)
+			}
+			for _, pair := range [][2]string{
+				{"CURLIX_AGENT_K8S_API_LISTEN_ADDR", l.Listen},
+				{"CURLIX_AGENT_K8S_API_UPSTREAM_ADDR", l.Upstream},
+				{"CURLIX_AGENT_K8S_CREDENTIAL_EXCHANGE_URL", l.CredentialExchangeURL},
+				{"CURLIX_AGENT_K8S_CLIENT_TLS_CERT_FILE", l.ClientTLSCertFile},
+				{"CURLIX_AGENT_K8S_CLIENT_TLS_KEY_FILE", l.ClientTLSKeyFile},
+			} {
+				if err := set(pair[0], pair[1], src); err != nil {
+					return err
+				}
+			}
+			if selfSigned {
+				// First writer: a conflicting env: value errors later.
+				_ = set("CURLIX_AGENT_K8S_CLIENT_TLS_SELF_SIGNED", "true", src)
+			}
+		}
+	}
+	if len(targets) > 0 {
+		b, _ := json.Marshal(targets)
+		_ = set("CURLIX_AGENT_TARGETS", string(b), "listeners")
+	}
+	for _, group := range []struct {
+		key  string
+		list []map[string]any
+	}{
+		{"CURLIX_AGENT_HTTP_LISTENERS", httpList},
+		{"CURLIX_AGENT_MCP_LISTENERS", mcpList},
+		{"CURLIX_AGENT_SSH_LISTENERS", sshList},
+	} {
+		if len(group.list) > 0 {
+			b, _ := json.Marshal(group.list)
+			_ = set(group.key, string(b), "listeners")
+		}
+	}
+	return nil
+}

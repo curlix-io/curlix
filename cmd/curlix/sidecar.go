@@ -25,13 +25,18 @@ env vars, or CLI flags (--listen, --upstream, --db-type, --mask-mode,
   listeners:
     - {name: localdb, protocol: postgres, listen: 127.0.0.1:15432, upstream: db.internal:5432}
 
-  listeners: protocol is postgres | mysql | mongodb | mssql. Add one
-  entry per database — one Sidecar binds them all, sharing masking,
-  Safety Rules, and the local approver. HTTP APIs, MCP, SSH, and
-  Kubernetes use agent.httpListeners / agent.mcpListeners /
-  agent.sshListeners / agent.k8s.apiListenAddr in the same file; see
-  docs/sidecar.md, docs/http-listener.md, docs/mcp-listener.md,
-  docs/ssh-rdp-wasm.md.
+  listeners: one entry per resource, all bound by this one Sidecar,
+  sharing masking, Safety Rules, and the approver. protocol is
+  postgres | mysql | mongodb | mssql | http | mcp | ssh |
+  kubernetes. http/mcp entries add caller_token ({env:}/{file:});
+  mcp adds allow_tools/hold_tools/block_tools (unlisted tools are
+  blocked); ssh adds upstream_user, upstream_password or
+  upstream_key_file, upstream_host_key, and caller_password or
+  authorized_keys; kubernetes adds credential_exchange_url and
+  client_tls_cert_file/client_tls_key_file (or
+  client_tls_self_signed: true). Full per-listener options stay in
+  agent.httpListeners / agent.mcpListeners / agent.sshListeners;
+  see docs/sidecar.md.
 
 Optional fleet: a control_plane: block (url, enrollment_token as an
 {env:}/{file:} reference, optional name/heartbeat_seconds/config_pull)
