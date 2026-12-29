@@ -139,7 +139,7 @@ func TestSimpleConfigErrors(t *testing.T) {
 		"mask strategy":      "mask:\n  rules:\n    - {name: x, entity: EMAIL_ADDRESS, strategy: hash}\n",
 		"policy and gate":    "policy:\n  hold_at: 25\nagent:\n  statementGate:\n    holdAt: 25\n",
 		"listeners+targets":  "listeners:\n  - {protocol: postgres, listen: 127.0.0.1:15432, upstream: db.internal:5432}\ntargets:\n  - {name: db, addr: db.internal:5432}\n",
-		"bad protocol":       "listeners:\n  - {protocol: http, listen: 127.0.0.1:18080, upstream: api.internal:80}\n",
+		"bad protocol":       "listeners:\n  - {protocol: oracle, listen: 127.0.0.1:11521, upstream: db.internal:1521}\n",
 		"missing listen":     "listeners:\n  - {protocol: postgres, upstream: db.internal:5432}\n",
 		"missing upstream":   "listeners:\n  - {protocol: postgres, listen: 127.0.0.1:15432}\n",
 		"log conflict":       "log_level: debug\nobservability:\n  logLevel: info\n",

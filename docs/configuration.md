@@ -88,7 +88,10 @@ exits. Environment variables still win over file values.
 
 ## Listeners and statement gate
 
-Under `agent:` in the nested YAML:
+The simple `listeners:` list fronts every popular resource from one
+Sidecar — `protocol: postgres|mysql|mongodb|mssql|http|mcp|ssh|kubernetes`,
+one entry each, shared `mask:`/`policy:` (see [sidecar.md](sidecar.md)).
+The advanced per-listener form is under `agent:` in the nested YAML:
 
 - `agent.httpListeners[]` — managed-agent HTTP proxy listeners
   ([http-listener.md](http-listener.md)); JSON form

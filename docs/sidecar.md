@@ -40,18 +40,60 @@ listeners:
     upstream: mongo.internal:27017
 ```
 
-One Sidecar binds every `listeners:` entry in the one process — add
-PostgreSQL, MySQL, MongoDB, and SQL Server side by side. Each listener
-has its own listen port and upstream; masking, Safety Rules, and the
-local approver are shared. A listener with a missing or duplicate
-listen address fails startup closed instead of being silently skipped.
+One Sidecar binds every `listeners:` entry in the one process — all
+popular resources side by side in the same list: PostgreSQL, MySQL,
+MongoDB, SQL Server, HTTP APIs, MCP tools, SSH, and Kubernetes. Each
+listener has its own listen port and upstream; the shared `mask:` and
+`policy:` sections supply masking entities, hold/block thresholds,
+and the approver to every listener that supports them. A listener
+with a missing or duplicate listen address, a field that does not
+apply to its protocol, or missing caller credentials fails startup
+closed instead of being silently skipped or left anonymous. If any
+listener dies, the process stops rather than serving a partial
+surface. Ready-to-copy all-in-one file:
+[examples/all-listeners/curlix.yaml](../examples/all-listeners/curlix.yaml).
 
-Supported Sidecar resources: PostgreSQL, MySQL, MongoDB, and SQL Server
-(`listeners:` above, many native database listeners in one Sidecar process),
-HTTP APIs (`agent.httpListeners`, [http-listener.md](http-listener.md)),
-MCP (`agent.mcpListeners`, [mcp-listener.md](mcp-listener.md)), SSH
-(`agent.sshListeners`, [ssh-rdp-wasm.md](ssh-rdp-wasm.md)), and Kubernetes
-(`agent.k8s.apiListenAddr`) — all in the same `curlix.yaml`.
+```yaml
+listeners:
+  - {name: orders, protocol: postgres, listen: 127.0.0.1:15432, upstream: db.internal:5432}
+  - name: api
+    protocol: http
+    listen: 127.0.0.1:18080
+    upstream: https://api.internal:8443/v1
+    caller_token: {env: CURLIX_CALLER_TOKEN}   # no anonymous access
+    read_only: true                            # optional; writes blocked
+  - name: tools
+    protocol: mcp
+    listen: 127.0.0.1:18090
+    upstream: https://tools.internal/mcp
+    caller_token: {env: CURLIX_CALLER_TOKEN}
+    allow_tools: [read_*]                      # unlisted tools blocked
+    hold_tools: [delete_*]
+  - name: bastion
+    protocol: ssh
+    listen: 127.0.0.1:12222
+    upstream: host.internal:22
+    upstream_user: svc
+    upstream_password: {env: UPSTREAM_SSH_PASSWORD}
+    upstream_host_key: "ssh-ed25519 AAAA..."   # pinned, required
+    caller_password: {env: CALLER_SSH_PASSWORD}
+    approver_listen: 127.0.0.1:18092           # own port for SSH holds
+  - name: cluster
+    protocol: kubernetes
+    listen: 127.0.0.1:18443
+    upstream: kubernetes.default.svc:443
+    credential_exchange_url: https://control.internal/k8s/exchange
+    client_tls_cert_file: /etc/curlix/k8s-cert.pem
+    client_tls_key_file: /etc/curlix/k8s-key.pem
+```
+
+Per-protocol detail: [http-listener.md](http-listener.md),
+[mcp-listener.md](mcp-listener.md), [ssh-rdp-wasm.md](ssh-rdp-wasm.md),
+[kubernetes.md](kubernetes.md). Full per-listener options (OIDC
+callers, Slack/Teams approvals, bounds) stay in the advanced
+`agent.httpListeners` / `agent.mcpListeners` / `agent.sshListeners`
+form; mixing the simple and advanced form of one protocol is
+rejected — keep one. One Kubernetes listener per Sidecar.
 
 Safety Rules, configured masking, statement-gate hold/block with a local
 approver or Slack Approve/Reject buttons (`policy.slack`, see

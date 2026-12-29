@@ -395,7 +395,10 @@ func runAgentMode(args []string, sidecar bool) int {
 				err = listener(ctx, wp, logger, plugins)
 			}
 			if err != nil && ctx.Err() == nil {
+				// Fail closed: a dead listener must not leave a
+				// partial surface serving the other resources.
 				logger.Error("wire proxy ended", "error", err)
+				stop()
 			}
 		}(nativeTunnelRun, nativeListenerRun)
 	}
@@ -407,6 +410,7 @@ func runAgentMode(args []string, sidecar bool) int {
 		go func(run func(context.Context, config.NativeProxy, *slog.Logger) error) {
 			if err := run(ctx, cfg.NativeProxy, logger); err != nil && ctx.Err() == nil {
 				logger.Error("k8s API listener ended", "error", err)
+				stop()
 			}
 		}(k8sAPIListenerRun)
 	}

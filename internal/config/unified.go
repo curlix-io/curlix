@@ -285,13 +285,11 @@ type nestedConfig struct {
 		MaxPending     *int       `yaml:"max_pending"`
 		Slack          *slackYAML `yaml:"slack"`
 	} `yaml:"policy"`
-	Listeners []struct {
-		Name     string `yaml:"name"`
-		Protocol string `yaml:"protocol"` // postgres | mysql | mongodb | mssql | snowflake
-		Listen   string `yaml:"listen"`
-		Upstream string `yaml:"upstream"`
-	} `yaml:"listeners"`
-	ControlPlaneFleet *fleetYAML `yaml:"control_plane"`
+	// Listeners is the unified simple form: every popular resource
+	// (databases, HTTP APIs, MCP, SSH, Kubernetes) as one list, all
+	// bound by one Sidecar process. See simple_listeners.go.
+	Listeners         []simpleListener `yaml:"listeners"`
+	ControlPlaneFleet *fleetYAML       `yaml:"control_plane"`
 	Identity          struct {
 		OrgID       string     `yaml:"orgId"`
 		AgentID     string     `yaml:"agentId"`
@@ -1022,49 +1020,9 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 		_ = set("CURLIX_AGENT_STATEMENT_GATE", gate, "policy")
 	}
 	if len(cfg.Listeners) > 0 {
-		if len(cfg.Targets) > 0 {
-			return nil, "", nil, fmt.Errorf("listeners and targets both set; keep one")
+		if err := translateSimpleListeners(cfg, set); err != nil {
+			return nil, "", nil, err
 		}
-		targets := make([]map[string]string, 0, len(cfg.Listeners))
-		seenListen := map[string]int{}
-		seenName := map[string]int{}
-		for i, l := range cfg.Listeners {
-			protocol := strings.ToLower(strings.TrimSpace(l.Protocol))
-			switch protocol {
-			case "postgres", "mysql", "mongodb", "mongo", "mssql", "snowflake":
-			default:
-				return nil, "", nil, fmt.Errorf("listeners[%d]: unsupported protocol %q (want postgres, mysql, mongodb, mssql, or snowflake; other protocols use agent.*Listeners)", i, l.Protocol)
-			}
-			if l.Listen == "" || l.Upstream == "" {
-				return nil, "", nil, fmt.Errorf("listeners[%d]: listen and upstream are required", i)
-			}
-			name := l.Name
-			if name == "" {
-				name = protocol
-			}
-			if prev, dup := seenListen[l.Listen]; dup {
-				return nil, "", nil, fmt.Errorf("listeners[%d]: listen %q already used by listeners[%d]; each listener needs its own listen address", i, l.Listen, prev)
-			}
-			seenListen[l.Listen] = i
-			if prev, dup := seenName[name]; dup {
-				return nil, "", nil, fmt.Errorf("listeners[%d]: name %q already used by listeners[%d]; give each listener a unique name", i, name, prev)
-			}
-			seenName[name] = i
-			targets = append(targets, map[string]string{"name": name, "addr": l.Upstream, "db_type": protocol, "listen": l.Listen})
-			if i == 0 {
-				for _, pair := range [][2]string{
-					{"CURLIX_AGENT_UPSTREAM", l.Upstream},
-					{"CURLIX_AGENT_DB_TYPE", protocol},
-					{"CURLIX_AGENT_LISTEN", l.Listen},
-				} {
-					if err := set(pair[0], pair[1], "listeners[0]"); err != nil {
-						return nil, "", nil, err
-					}
-				}
-			}
-		}
-		b, _ := json.Marshal(targets)
-		_ = set("CURLIX_AGENT_TARGETS", string(b), "listeners")
 	}
 	if cfg.ControlPlaneFleet != nil {
 		encoded, err := marshalFleet(cfg.ControlPlaneFleet)
@@ -2002,7 +1960,7 @@ func Doctor(role string) []Check {
 		}
 		if mode == ModeListener && LookupEnv("CURLIX_AGENT_UPSTREAM") == "" && LookupEnv("CURLIX_AGENT_TARGETS") == "" && LookupEnv("CURLIX_AGENT_HTTP_LISTENERS") == "" && LookupEnv("CURLIX_AGENT_MCP_LISTENERS") == "" && LookupEnv("CURLIX_AGENT_GRPC_LISTENERS") == "" && LookupEnv("CURLIX_AGENT_SQL_LISTENERS") == "" && LookupEnv("CURLIX_AGENT_SSH_LISTENERS") == "" && LookupEnv("CURLIX_AGENT_RDP_LISTENERS") == "" && LookupEnv("CURLIX_AGENT_K8S_API_LISTEN_ADDR") == "" && key == "" {
 			if role == RoleSidecar {
-				add("upstream", "error", "sidecar needs at least one listener (listeners: in curlix.yaml, or agent.httpListeners/mcpListeners/sshListeners/k8s.apiListenAddr)")
+				add("upstream", "error", "sidecar needs at least one listener (add a listeners: entry in curlix.yaml: postgres, mysql, mongodb, mssql, http, mcp, ssh, or kubernetes)")
 			} else {
 				add("upstream", "warn", "listener mode with no upstream/targets configured")
 			}
