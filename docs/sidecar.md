@@ -34,10 +34,20 @@ listeners:
     protocol: postgres        # postgres | mysql | mongodb | mssql
     listen: 127.0.0.1:15432   # where clients connect
     upstream: db.internal:5432
+  - name: events
+    protocol: mongodb
+    listen: 127.0.0.1:27018
+    upstream: mongo.internal:27017
 ```
 
+One Sidecar binds every `listeners:` entry in the one process — add
+PostgreSQL, MySQL, MongoDB, and SQL Server side by side. Each listener
+has its own listen port and upstream; masking, Safety Rules, and the
+local approver are shared. A listener with a missing or duplicate
+listen address fails startup closed instead of being silently skipped.
+
 Supported Sidecar resources: PostgreSQL, MySQL, MongoDB, and SQL Server
-(`listeners:` above, one native database listener per Sidecar process),
+(`listeners:` above, many native database listeners in one Sidecar process),
 HTTP APIs (`agent.httpListeners`, [http-listener.md](http-listener.md)),
 MCP (`agent.mcpListeners`, [mcp-listener.md](mcp-listener.md)), SSH
 (`agent.sshListeners`, [ssh-rdp-wasm.md](ssh-rdp-wasm.md)), and Kubernetes

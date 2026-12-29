@@ -31,6 +31,19 @@ or data store. A threat model without a negative test is a hypothesis.
 - Parsers of untrusted bytes are fuzzed (`make fuzz`); inputs are size/depth/time capped before
   expensive work.
 
+## Multi native-DB listeners in one Sidecar
+
+| Field | Answer |
+|---|---|
+| Feature / change | One Sidecar binds many native database listeners (`listeners:` entries: PostgreSQL/MySQL/MongoDB/SQL Server), sharing masking, Safety Rules, statement gate, and the local approver |
+| Assets (data, credentials, control) | Upstream credentials and unmasked payloads on every governed listener; approver token |
+| Trust boundaries crossed | Caller→each listener, Sidecar→each upstream; listeners share one process, so a parser panic in one connection must not drop the others |
+| Attacker capabilities assumed | Malicious or prompt-injected caller on any listener; operator misconfiguration (duplicate/missing listen address) |
+| Abuse cases | Silent partial surface (one listener never binds, database reached directly ungoverned); cross-listener confusion (wrong upstream); approver split across processes |
+| Mitigations in code | `listenerSpecs` rejects missing/duplicate listen addresses and names; all engines built and all sockets bound before any accept loop serves (`RunListener`); per-connection panic recovery (`recoverConn`); one shared gate/approver built once |
+| Negative test proving each mitigation | `TestListenerSpecs` (missing/duplicate listen, duplicate name), `TestRunListenerMultiBindFailureClosesFirst` (second bind failure closes the first listener), `TestSidecarMultiListenersValidate` (duplicate listen rejected at parse) |
+| Residual risk + owner | Shared-process blast radius: a fatal runtime fault drops all listeners (fail closed, no passthrough). Owner: maintainer |
+| Rollback / kill switch | Remove extra `listeners:` entries; single-listener config is unchanged |
 ## Slack approval for held statements (statement gate)
 
 | Field | Answer |

@@ -965,7 +965,7 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 			if t.DBType != "" && t.Type != "" && t.DBType != t.Type {
 				return nil, "", nil, fmt.Errorf("targets[%d]: type and dbType differ", i)
 			}
-			targets = append(targets, map[string]string{"name": t.Name, "addr": t.Addr, "db_type": dbType})
+			targets = append(targets, map[string]string{"name": t.Name, "addr": t.Addr, "db_type": dbType, "listen": t.Listen})
 			if i == 0 {
 				// First target also seeds the single-target listener settings.
 				for _, pair := range [][2]string{
@@ -1025,6 +1025,8 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 			return nil, "", nil, fmt.Errorf("listeners and targets both set; keep one")
 		}
 		targets := make([]map[string]string, 0, len(cfg.Listeners))
+		seenListen := map[string]int{}
+		seenName := map[string]int{}
 		for i, l := range cfg.Listeners {
 			protocol := strings.ToLower(strings.TrimSpace(l.Protocol))
 			switch protocol {
@@ -1039,7 +1041,15 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 			if name == "" {
 				name = protocol
 			}
-			targets = append(targets, map[string]string{"name": name, "addr": l.Upstream, "db_type": protocol})
+			if prev, dup := seenListen[l.Listen]; dup {
+				return nil, "", nil, fmt.Errorf("listeners[%d]: listen %q already used by listeners[%d]; each listener needs its own listen address", i, l.Listen, prev)
+			}
+			seenListen[l.Listen] = i
+			if prev, dup := seenName[name]; dup {
+				return nil, "", nil, fmt.Errorf("listeners[%d]: name %q already used by listeners[%d]; give each listener a unique name", i, name, prev)
+			}
+			seenName[name] = i
+			targets = append(targets, map[string]string{"name": name, "addr": l.Upstream, "db_type": protocol, "listen": l.Listen})
 			if i == 0 {
 				for _, pair := range [][2]string{
 					{"CURLIX_AGENT_UPSTREAM", l.Upstream},
@@ -1919,10 +1929,36 @@ func Doctor(role string) []Check {
 			}
 			if raw := LookupEnv("CURLIX_AGENT_TARGETS"); raw != "" {
 				var targets []struct {
-					Name string `json:"name"`
+					Name   string `json:"name"`
+					Addr   string `json:"addr"`
+					DBType string `json:"db_type"`
+					Listen string `json:"listen"`
 				}
-				if err := json.Unmarshal([]byte(raw), &targets); err == nil && len(targets) > 1 {
-					add("listeners", "error", "sidecar binds one native database listener per process; run one sidecar per database listener, or use curlix agent + curlix gateway")
+				if err := json.Unmarshal([]byte(raw), &targets); err != nil {
+					add("listeners", "error", "listeners/targets do not parse: "+err.Error())
+				} else if len(targets) > 1 {
+					seen := map[string]string{}
+					names := make([]string, 0, len(targets))
+					for i, t := range targets {
+						listen := t.Listen
+						if listen == "" && i == 0 {
+							listen = LookupEnv("CURLIX_AGENT_LISTEN")
+						}
+						switch {
+						case t.Addr == "" || t.DBType == "":
+							add("listeners", "error", fmt.Sprintf("listener %q needs addr and db_type", t.Name))
+						case listen == "":
+							add("listeners", "error", fmt.Sprintf("listener %q needs a listen address; each database listener in one sidecar binds its own port (listeners: - {name: %s, protocol: %s, listen: 127.0.0.1:<port>, upstream: %s})", t.Name, t.Name, t.DBType, t.Addr))
+						case seen[listen] != "":
+							add("listeners", "error", fmt.Sprintf("listeners %q and %q share listen address %q; each listener needs its own listen address", seen[listen], t.Name, listen))
+						default:
+							seen[listen] = t.Name
+							names = append(names, t.Name+" on "+listen)
+						}
+					}
+					if len(names) == len(targets) {
+						add("listeners", "ok", strings.Join(names, ", ")+" (one sidecar, shared masking and approver)")
+					}
 				}
 			}
 		}

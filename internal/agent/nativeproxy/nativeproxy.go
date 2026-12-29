@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/curlix-io/curlix/internal/config"
@@ -455,9 +456,67 @@ func buildStatementGate(ctx context.Context, cfg config.NativeProxy, logger *slo
 	return gate, nil
 }
 
-// RunListener serves native clients directly (listener mode). The
-// optional plugin set wires WASM safety rule/mask hooks into the
-// statement gate and masking chain (see Deps.Plugins).
+// nativeListenerSpec is one native database listener bound by this
+// process: clients connect to listen, the Sidecar dials upstream with
+// the dbType wire engine. One Sidecar binds many specs (Postgres +
+// MySQL + MongoDB + SQL Server from one curlix.yaml); masking, Safety
+// Rules, the statement gate, and the local approver are shared.
+type nativeListenerSpec struct {
+	name     string
+	dbType   string
+	listen   string
+	upstream string
+}
+
+// listenerSpecs resolves the native listeners to bind. Configured
+// targets (listeners: / targets: in curlix.yaml, or
+// CURLIX_AGENT_TARGETS) win when there is more than one, or when the
+// single target carries its own listen address; otherwise the legacy
+// single-target settings (CURLIX_AGENT_LISTEN/UPSTREAM/DB_TYPE) apply.
+// A target beyond the first without a listen address is a startup
+// error, never silently ignored: an unbound listener would leave that
+// database reachable only directly, outside masking and approvals.
+func listenerSpecs(cfg config.NativeProxy) ([]nativeListenerSpec, error) {
+	if len(cfg.Targets) > 1 || (len(cfg.Targets) == 1 && cfg.Targets[0].Listen != "") {
+		specs := make([]nativeListenerSpec, 0, len(cfg.Targets))
+		seenListen := map[string]string{}
+		seenName := map[string]bool{}
+		for i, target := range cfg.Targets {
+			name := target.Name
+			if name == "" {
+				name = target.DBType
+			}
+			listen := target.Listen
+			if listen == "" && i == 0 {
+				listen = cfg.ListenAddr
+			}
+			switch {
+			case target.Addr == "" || target.DBType == "":
+				return nil, fmt.Errorf("listener %q needs addr and db_type", name)
+			case listen == "":
+				return nil, fmt.Errorf("listener %q needs a listen address; each database listener in one sidecar binds its own port", name)
+			case seenListen[listen] != "":
+				return nil, fmt.Errorf("listeners %q and %q share listen address %q; each listener needs its own listen address", seenListen[listen], name, listen)
+			case seenName[name]:
+				return nil, fmt.Errorf("duplicate listener name %q; give each listener a unique name", name)
+			}
+			seenListen[listen] = name
+			seenName[name] = true
+			specs = append(specs, nativeListenerSpec{name: name, dbType: target.DBType, listen: listen, upstream: target.Addr})
+		}
+		return specs, nil
+	}
+	if cfg.UpstreamAddr == "" {
+		return nil, fmt.Errorf("set CURLIX_AGENT_UPSTREAM to the database address (host:port)")
+	}
+	return []nativeListenerSpec{{name: cfg.DBType, dbType: cfg.DBType, listen: cfg.ListenAddr, upstream: cfg.UpstreamAddr}}, nil
+}
+
+// RunListener serves native clients directly (listener mode): every
+// configured native database listener in this one process, sharing
+// masking, the statement gate, and the local approver. The optional
+// plugin set wires WASM safety rule/mask hooks into the statement
+// gate and masking chain (see Deps.Plugins).
 func RunListener(ctx context.Context, cfg config.NativeProxy, logger *slog.Logger, plugins ...*wasmplugin.Set) error {
 	var pluginSet *wasmplugin.Set
 	if len(plugins) > 0 {
@@ -466,8 +525,9 @@ func RunListener(ctx context.Context, cfg config.NativeProxy, logger *slog.Logge
 	if logger == nil {
 		logger = slog.Default()
 	}
-	if cfg.UpstreamAddr == "" {
-		return fmt.Errorf("set CURLIX_AGENT_UPSTREAM to the database address (host:port)")
+	specs, err := listenerSpecs(cfg)
+	if err != nil {
+		return err
 	}
 	clientTLS, err := listenerClientTLSConfig(ctx, cfg, logger)
 	if err != nil {
@@ -493,62 +553,109 @@ func RunListener(ctx context.Context, cfg config.NativeProxy, logger *slog.Logge
 	if err != nil {
 		return err
 	}
-	masker = wrapPluginMasker(masker, pluginSet, cfg.DBType)
-	engine, err := engineFactoryWithGate(clientTLS, cfg.OrgID, pgCatalog, collectorOrNil(trafficSampler), cfg.MaskStrict(), gate)(cfg.DBType)
-	if err != nil {
-		return err
-	}
 	resolver := NewHTTPCredentialResolver(cfg)
 	upTLS, err := buildUpstreamTLSPolicy(cfg)
 	if err != nil {
 		return err
 	}
-	// MySQL negotiates upstream TLS inside its handshake, so it is configured on the engine here;
-	// Postgres/Mongo are wrapped at the connection level in the accept loop below.
-	engine = upTLS.configureEngine(engine, cfg.DBType, cfg.UpstreamAddr)
-	logClientTLSMode(cfg, clientTLS, engine, logger)
-	logCredentialMode(cfg, engine, resolver, logger)
-	logUpstreamTLSMode(upTLS, []string{cfg.DBType}, logger)
-	logPostgresCatalogMode(cfg, pgCatalog, logger)
-	logProtocolCoverage(logger, cfg.DBType)
-
-	ln, err := listenTCP("tcp", cfg.ListenAddr)
-	if err != nil {
-		return fmt.Errorf("listen %s: %w", cfg.ListenAddr, err)
+	// Build every engine before binding any socket: an unsupported
+	// protocol in listeners[2] must fail startup, not leave the first
+	// listeners serving while the rest silently never start.
+	type boundListener struct {
+		spec   nativeListenerSpec
+		engine wire.Engine
+		masker mask.Masker
+		ln     net.Listener
 	}
-	defer ln.Close()
-	go func() { <-ctx.Done(); _ = ln.Close() }()
-	logger.Info(fmt.Sprintf("[listener] %s proxy %s -> %s (masking: %s)", engine.Name(), cfg.ListenAddr, cfg.UpstreamAddr, MaskingMode(cfg)))
+	bound := make([]boundListener, 0, len(specs))
+	coverageLogged := map[string]bool{}
+	for _, spec := range specs {
+		engine, err := engineFactoryWithGate(clientTLS, cfg.OrgID, pgCatalog, collectorOrNil(trafficSampler), cfg.MaskStrict(), gate)(spec.dbType)
+		if err != nil {
+			return err
+		}
+		// MySQL negotiates upstream TLS inside its handshake, so it is configured on the engine here;
+		// Postgres/Mongo are wrapped at the connection level in the accept loop below.
+		engine = upTLS.configureEngine(engine, spec.dbType, spec.upstream)
+		logClientTLSMode(cfg, clientTLS, engine, logger)
+		logCredentialMode(cfg, engine, resolver, logger)
+		if !coverageLogged[spec.dbType] {
+			coverageLogged[spec.dbType] = true
+			logProtocolCoverage(logger, spec.dbType)
+		}
+		bound = append(bound, boundListener{spec: spec, engine: engine, masker: wrapPluginMasker(masker, pluginSet, spec.dbType)})
+	}
+	dbTypes := make([]string, 0, len(specs))
+	for _, spec := range specs {
+		dbTypes = append(dbTypes, spec.dbType)
+	}
+	logUpstreamTLSMode(upTLS, dbTypes, logger)
+	logPostgresCatalogMode(cfg, pgCatalog, logger)
 
+	// Bind all listeners before serving any: one bad listen address
+	// fails the whole startup closed instead of a partial surface.
+	for i := range bound {
+		ln, err := listenTCP("tcp", bound[i].spec.listen)
+		if err != nil {
+			for _, b := range bound[:i] {
+				_ = b.ln.Close()
+			}
+			return fmt.Errorf("listen %s (%s): %w", bound[i].spec.listen, bound[i].spec.name, err)
+		}
+		bound[i].ln = ln
+		defer ln.Close()
+	}
+	go func() {
+		<-ctx.Done()
+		for _, b := range bound {
+			_ = b.ln.Close()
+		}
+	}()
+	if len(bound) > 1 {
+		logger.Info(fmt.Sprintf("[listener] %d native database listeners in one sidecar (masking: %s, shared approver)", len(bound), MaskingMode(cfg)))
+	}
+	var wg sync.WaitGroup
+	for _, b := range bound {
+		logger.Info(fmt.Sprintf("[listener] %s proxy %s -> %s (masking: %s)", b.engine.Name(), b.spec.listen, b.spec.upstream, MaskingMode(cfg)))
+		wg.Add(1)
+		go func(b boundListener) {
+			defer wg.Done()
+			serveNativeListener(ctx, cfg, b.spec, b.engine, b.masker, resolver, upTLS, b.ln, logger)
+		}(b)
+	}
+	wg.Wait()
+	return nil
+}
+
+// serveNativeListener is one listener's accept loop. A panic in one
+// connection drops only that connection, never the process or the
+// other listeners sharing it.
+func serveNativeListener(ctx context.Context, cfg config.NativeProxy, spec nativeListenerSpec, engine wire.Engine, masker mask.Masker, resolver wire.CredentialResolver, upTLS *upstreamTLSPolicy, ln net.Listener, logger *slog.Logger) {
 	dialer := &net.Dialer{Timeout: dialTimeout}
 	for {
 		client, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil
+				return
 			}
 			logger.Error(fmt.Sprintf("accept: %v", err))
 			continue
 		}
 		logger.Debug(fmt.Sprintf("accepted client connection from %s", client.RemoteAddr()))
 		go func() {
-			// A panic anywhere in this connection's handling (dial, TLS handshake, or a wire-engine
-			// parsing bug wire.SafeGo didn't already convert to an error) must only drop this one
-			// connection, never the whole process — every other tenant's connection runs in this
-			// same agent, so an unrecovered panic here would take all of them down too.
 			defer recoverConn(logger, client.RemoteAddr())
 			defer client.Close()
-			rawUpstream, err := dialer.DialContext(ctx, "tcp", cfg.UpstreamAddr)
+			rawUpstream, err := dialer.DialContext(ctx, "tcp", spec.upstream)
 			if err != nil {
-				logger.Error(fmt.Sprintf("dial upstream %s: %v", cfg.UpstreamAddr, err))
+				logger.Error(fmt.Sprintf("dial upstream %s: %v", spec.upstream, err))
 				return
 			}
 			upstream := rawUpstream
 			if upTLS.enabled() {
-				upstream, err = upTLS.startUpstreamTLS(cfg.DBType, rawUpstream, cfg.UpstreamAddr)
+				upstream, err = upTLS.startUpstreamTLS(spec.dbType, rawUpstream, spec.upstream)
 				if err != nil {
 					_ = rawUpstream.Close()
-					logger.Error(fmt.Sprintf("upstream TLS to %s: %v", cfg.UpstreamAddr, err))
+					logger.Error(fmt.Sprintf("upstream TLS to %s: %v", spec.upstream, err))
 					return
 				}
 			}
@@ -560,7 +667,7 @@ func RunListener(ctx context.Context, cfg config.NativeProxy, logger *slog.Logge
 			// docs/design/kubernetes-access-broker.md §11.7). NoopRecorder when CURLIX_AGENT_SESSION_
 			// REPLAY_ENABLED/CURLIX_AGENT_SESSION_TRANSCRIPT_REPORT_URL aren't both set, same opt-in
 			// posture as tunnel mode.
-			recorder := newHTTPReplayRecorder(cfg, cfg.DBType)
+			recorder := newHTTPReplayRecorder(cfg, spec.dbType)
 			defer flushHTTPTranscript(ctx, recorder, logger)
 			if err := proxyConn(sessCtx, engine, client, upstream, wrapMaskerForReplay(recorder, masker), resolver, recorder); err != nil {
 				logger.Debug(fmt.Sprintf("session ended: %v", err))

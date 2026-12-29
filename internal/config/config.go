@@ -64,7 +64,9 @@ type NativeProxy struct {
 	// anything but the system roots.
 	CABundle []byte
 
-	// Targets is the static {name,addr,db_type} list used by LISTENER mode only (CURLIX_AGENT_TARGETS).
+	// Targets is the static {name,addr,db_type,listen} list used by LISTENER mode only (CURLIX_AGENT_TARGETS).
+	// Each target with a listen address binds its own native listener in this process, so one
+	// Sidecar fronts many databases; masking and the statement gate are shared across them.
 	// Tunnel mode does not consult this: the gateway resolves addr/db_type live per connection via
 	// a TargetResolver and pushes it on the stream-open payload (see
 	// docs/design/curlix-go-wire-proxy.md §4.2).
@@ -690,7 +692,17 @@ func (e Agent) NativeProxyEnabled() bool {
 	case ModeTunnel:
 		return e.NativeProxy.GatewayAddr != ""
 	default:
-		return e.NativeProxy.UpstreamAddr != ""
+		if e.NativeProxy.UpstreamAddr != "" {
+			return true
+		}
+		// Multi-listener Sidecar: targets carry their own listen
+		// addresses, so no single upstream needs to be seeded.
+		for _, t := range e.NativeProxy.Targets {
+			if t.Listen != "" && t.Addr != "" {
+				return true
+			}
+		}
+		return false
 	}
 }
 
