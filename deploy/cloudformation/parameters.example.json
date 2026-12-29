@@ -41,6 +41,6 @@
   },
   {
     "ParameterKey": "AgentImage",
-    "ParameterValue": "ghcr.io/curlix-io/curlix:0.3.2"
+    "ParameterValue": "ghcr.io/curlix-io/curlix:0.3.3"
   }
 ]
