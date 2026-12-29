@@ -34,7 +34,7 @@ jobs:
           python-version: "3.12"
       - name: chart render tests
         run: |
-          pip install pytest pyyaml
+          pip install pytest==9.2.0 pyyaml==6.0.5
           python -m pytest deploy/helm/curlix-agent/tests/test_render.py -q
       - name: CloudFormation YAML parses, no committed parameters with values
         run: |

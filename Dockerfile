@@ -5,14 +5,14 @@
 # Base is python:3.13-slim + awscli rather than a distroless image: only the agent role's
 # this one image also runs agent/gateway/labeller, every deployment carries that layer even when it
 # never uses it — an accepted trade-off of collapsing to a single image.
-FROM golang:1.26.12 AS build
+FROM golang:1.26.12@sha256:32e4116251cf38ec753a68834050bf4c973d3fd6678ffc02a0d932d1bcd4b0f3 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY cmd ./cmd
 COPY internal ./internal
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/curlix ./cmd/curlix
 
-FROM python:3.13-slim
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
 # Pick up Debian security fixes published after the base image was built, and upgrade the
 # pip-bundled setuptools/urllib3/msgpack copies Trivy flags in python:3.13-slim
 # (CVE-2025-47273, CVE-2026-97687/97689, CVE-2026-114613) instead of shipping them stale.
@@ -32,8 +32,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends curl unzip ca-c
 # has no curl by default, so install it first (removed again in the same layer).
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && \
     ARCH=$(dpkg --print-architecture) && \
+    KUBECTL_VERSION=v1.38.0 && \
+    case "$ARCH" in amd64) KUBECTL_SHA256=1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd ;; arm64) KUBECTL_SHA256=221b7e17e75568a6b65f8c73e8c2db5392784c0083328b83e9c80e603817eee0 ;; *) echo unsupported-arch >&2; exit 1 ;; esac && \
     curl -fsSL -o /usr/local/bin/kubectl \
-    "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/${ARCH}/kubectl" && \
+    "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${ARCH}/kubectl" && \
+    echo "${KUBECTL_SHA256}  /usr/local/bin/kubectl" | sha256sum -c - && \
     chmod +x /usr/local/bin/kubectl && \
     apt-get purge -y curl && apt-get autoremove -y && \
     rm -rf /var/lib/apt/lists/*
