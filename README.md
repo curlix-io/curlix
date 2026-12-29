@@ -12,7 +12,7 @@ plane, or key required.
 [Quick start](#quick-start) · [Configure](#configure) ·
 [Resources](#resources) · [How it works](#how-it-works) ·
 [Deployment modes](#deployment-modes) · [Watch](#watch) ·
-[Docs](https://curlix.io/docs)
+[Docs](https://www.curlix.io/docs/)
 
 ## What your client sees
 
@@ -111,10 +111,10 @@ approver decides either way:
   approver token.
 - **Slack** — Approve/Reject buttons with `policy.slack` configured;
   the statement itself is never posted. See
-  [Slack config](https://curlix.io/documentation/integrations/slack).
+  [Slack config](https://www.curlix.io/documentation/integrations/slack/).
 
 Secrets are `{env:}` / `{file:}` references only; inline secrets are
-rejected. Full flow: [Connect a database](https://curlix.io/documentation/connections/databases)
+rejected. Full flow: [Connect a database](https://www.curlix.io/documentation/connections/databases/)
 · Ready-to-copy files: [examples/connect/](examples/connect/) ·
 Config reference: [docs/configuration.md](docs/configuration.md)
 
@@ -126,14 +126,14 @@ masking, Safety Rules, and the approver.
 
 | Resource | Protocol | Guide |
 |---|---|---|
-| PostgreSQL | `postgres` | [Connect a database](https://curlix.io/documentation/connections/databases) |
-| MySQL | `mysql` | [Connect a database](https://curlix.io/documentation/connections/databases) |
-| MongoDB | `mongodb` | [Connect a database](https://curlix.io/documentation/connections/databases) |
-| SQL Server | `mssql` | [Connect a database](https://curlix.io/documentation/connections/databases) |
+| PostgreSQL | `postgres` | [Connect a database](https://www.curlix.io/documentation/connections/databases/) |
+| MySQL | `mysql` | [Connect a database](https://www.curlix.io/documentation/connections/databases/) |
+| MongoDB | `mongodb` | [Connect a database](https://www.curlix.io/documentation/connections/databases/) |
+| SQL Server | `mssql` | [Connect a database](https://www.curlix.io/documentation/connections/databases/) |
 | HTTP APIs | `http` | [HTTP listener](docs/http-listener.md) |
-| MCP tools | `mcp` | [MCP listener](docs/mcp-listener.md) |
+| MCP tools | `mcp` | [MCP](https://www.curlix.io/documentation/connections/mcp/) |
 | SSH | `ssh` | [SSH listener](docs/ssh-rdp-wasm.md) |
-| Kubernetes | `kubernetes` | [Kubernetes access](docs/kubernetes.md) |
+| Kubernetes | `kubernetes` | [Kubernetes](https://www.curlix.io/documentation/connections/kubernetes/) |
 
 HTTP and MCP listeners require a caller token; unlisted MCP tools are
 blocked by default. SSH requires a pinned upstream host key. Kubernetes
@@ -236,10 +236,10 @@ Terraform: [deploy/terraform/](deploy/terraform/)
 
 | Topic | Where |
 |---|---|
-| Product docs | [curlix.io/docs](https://curlix.io/docs) |
+| Product docs | [curlix.io/docs](https://www.curlix.io/docs/) |
 | Install | [docs/install.md](docs/install.md) |
 | Sidecar vs Agent + Gateway | [docs/sidecar.md](docs/sidecar.md) |
-| Connect a database | [Connect a database](https://curlix.io/documentation/connections/databases) |
+| Connect a database | [Connect a database](https://www.curlix.io/documentation/connections/databases/) |
 | Configuration reference | [docs/configuration.md](docs/configuration.md) |
 | Fleet (optional control plane) | [docs/fleet.md](docs/fleet.md) |
 | Demo stacks | [docs/demo.md](docs/demo.md) |
