@@ -87,9 +87,10 @@ const (
 // (Fields, case-insensitive). Enabled false is an explicit opt-out:
 // results pass through unmasked and any result format is allowed.
 type Masking struct {
-	Enabled  *bool    `json:"enabled,omitempty"`
-	Entities []string `json:"entities,omitempty"`
-	Fields   []string `json:"fields,omitempty"`
+	Enabled     *bool          `json:"enabled,omitempty"`
+	Entities    []string       `json:"entities,omitempty"`
+	Fields      []string       `json:"fields,omitempty"`
+	Anonymizers map[string]any `json:"anonymizers,omitempty"`
 }
 
 func (m Masking) active() bool { return m.Enabled == nil || *m.Enabled }
@@ -240,6 +241,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("masking entity %q is not a detector entity (want one of %s)", e, strings.Join(KnownEntities(), ", "))
 		}
 	}
+	if err := mask.ValidateAnonymizers(c.Masking.Anonymizers); err != nil {
+		return err
+	}
 	if c.UpstreamTimeout != "" {
 		if _, err := time.ParseDuration(c.UpstreamTimeout); err != nil {
 			return fmt.Errorf("upstreamTimeout: %w", err)
@@ -323,7 +327,7 @@ func New(cfg Config, opts Options) (*Server, error) {
 		for _, e := range cfg.Masking.Entities {
 			entities = append(entities, strings.ToUpper(e))
 		}
-		s.masker = mask.NewLocal(mask.LocalConfig{Entities: entities})
+		s.masker = mask.NewLocal(mask.LocalConfig{Entities: entities, Anonymizers: cfg.Masking.Anonymizers})
 		for _, f := range cfg.Masking.Fields {
 			s.fields[strings.ToLower(strings.TrimSpace(f))] = true
 		}

@@ -288,15 +288,10 @@ type nestedConfig struct {
 	// optional for gateway/identity/protocol listeners.
 	LogLevel string `yaml:"log_level"`
 	Mask     *struct {
-		Enabled  *bool    `yaml:"enabled"`
-		Mode     string   `yaml:"mode"` // strict (default) | best-effort | off
-		Entities []string `yaml:"entities"`
-		Rules    []struct {
-			Name     string   `yaml:"name"`
-			Entity   string   `yaml:"entity"`
-			Entities []string `yaml:"entities"`
-			Strategy string   `yaml:"strategy"` // redact (only supported strategy)
-		} `yaml:"rules"`
+		Enabled  *bool            `yaml:"enabled"`
+		Mode     string           `yaml:"mode"` // strict (default) | best-effort | off
+		Entities []string         `yaml:"entities"`
+		Rules    []simpleMaskRule `yaml:"rules"`
 	} `yaml:"mask"`
 	Policy *struct {
 		HoldAt         *int       `yaml:"hold_at"`
@@ -395,9 +390,10 @@ type nestedConfig struct {
 				} `yaml:"safetyRules"`
 			} `yaml:"callers"`
 			Masking struct {
-				Enabled  *bool    `yaml:"enabled"`
-				Entities []string `yaml:"entities"`
-				Fields   []string `yaml:"fields"`
+				Enabled  *bool              `yaml:"enabled"`
+				Entities []string           `yaml:"entities"`
+				Fields   []string           `yaml:"fields"`
+				Rules    []advancedMaskRule `yaml:"rules"`
 			} `yaml:"masking"`
 			// Analyzer: local risk-score thresholds (1..100). Scoring
 			// always runs into the audit record; holdAt/blockAt only
@@ -441,9 +437,10 @@ type nestedConfig struct {
 				BlockAt *int `yaml:"blockAt"`
 			} `yaml:"analyzer"`
 			Masking struct {
-				Enabled  *bool    `yaml:"enabled"`
-				Entities []string `yaml:"entities"`
-				Fields   []string `yaml:"fields"`
+				Enabled  *bool              `yaml:"enabled"`
+				Entities []string           `yaml:"entities"`
+				Fields   []string           `yaml:"fields"`
+				Rules    []advancedMaskRule `yaml:"rules"`
 			} `yaml:"masking"`
 			ApproverToken *secretRef `yaml:"approverToken"`
 			Slack         *struct {
@@ -491,10 +488,11 @@ type nestedConfig struct {
 				} `yaml:"safetyRules"`
 			} `yaml:"callers"`
 			Masking struct {
-				Enabled  *bool    `yaml:"enabled"`
-				Entities []string `yaml:"entities"`
-				Fields   []int    `yaml:"fields"` // protobuf field numbers, any depth
-				Strict   *bool    `yaml:"strict"`
+				Enabled  *bool              `yaml:"enabled"`
+				Entities []string           `yaml:"entities"`
+				Fields   []int              `yaml:"fields"` // protobuf field numbers, any depth
+				Strict   *bool              `yaml:"strict"`
+				Rules    []advancedMaskRule `yaml:"rules"`
 			} `yaml:"masking"`
 			Analyzer struct {
 				HoldAt  *int `yaml:"holdAt"`
@@ -527,9 +525,10 @@ type nestedConfig struct {
 			UpstreamDatabase string     `yaml:"upstreamDatabase"`
 			WriteAction      string     `yaml:"writeAction"` // block (default) | hold | allow
 			Masking          struct {
-				Enabled  *bool    `yaml:"enabled"`
-				Entities []string `yaml:"entities"`
-				Fields   []string `yaml:"fields"`
+				Enabled  *bool              `yaml:"enabled"`
+				Entities []string           `yaml:"entities"`
+				Fields   []string           `yaml:"fields"`
+				Rules    []advancedMaskRule `yaml:"rules"`
 			} `yaml:"masking"`
 			StatementGate *struct {
 				HoldAt         *int       `yaml:"holdAt"`
@@ -666,15 +665,16 @@ type nestedConfig struct {
 		UpstreamServerName string `yaml:"upstreamServerName"`
 	} `yaml:"tls"`
 	Masking struct {
-		Mode            string   `yaml:"mode"`
-		AnalyzeURL      string   `yaml:"analyzeUrl"`
-		AnonymizeURL    string   `yaml:"anonymizeUrl"`
-		Language        string   `yaml:"language"`
-		Entities        []string `yaml:"entities"`
-		AllowList       []string `yaml:"allowList"`
-		OverlayFile     string   `yaml:"overlayFile"`
-		RecognizersFile string   `yaml:"recognizersFile"`
-		LLM             *llmYAML `yaml:"llm"`
+		Mode            string             `yaml:"mode"`
+		AnalyzeURL      string             `yaml:"analyzeUrl"`
+		AnonymizeURL    string             `yaml:"anonymizeUrl"`
+		Language        string             `yaml:"language"`
+		Entities        []string           `yaml:"entities"`
+		Rules           []advancedMaskRule `yaml:"rules"`
+		AllowList       []string           `yaml:"allowList"`
+		OverlayFile     string             `yaml:"overlayFile"`
+		RecognizersFile string             `yaml:"recognizersFile"`
+		LLM             *llmYAML           `yaml:"llm"`
 	} `yaml:"masking"`
 	Observability struct {
 		LogLevel              string `yaml:"logLevel"`
@@ -741,7 +741,7 @@ func ParseConfigYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 }
 
 func isSecretKey(key string) bool {
-	for _, frag := range []string{"_KEY", "_TOKEN", "_PASSWORD", "_SECRET", "_API_KEY", "ENROLLMENT_TOKENS", "_DSN", "_HTTP_LISTENERS", "_MCP_LISTENERS", "_GRPC_LISTENERS", "_SQL_LISTENERS", "_SSH_LISTENERS", "_RDP_LISTENERS", "_PLUGINS", "_STATEMENT_GATE", "_ACCESS_GRANTS", "_FLEET"} {
+	for _, frag := range []string{"_KEY", "_TOKEN", "_PASSWORD", "_SECRET", "_API_KEY", "ENROLLMENT_TOKENS", "_DSN", "_HTTP_LISTENERS", "_MCP_LISTENERS", "_GRPC_LISTENERS", "_SQL_LISTENERS", "_SSH_LISTENERS", "_RDP_LISTENERS", "_PLUGINS", "_STATEMENT_GATE", "_ACCESS_GRANTS", "_FLEET", "_MASK_ANONYMIZERS"} {
 		if strings.Contains(key, frag) {
 			return true
 		}
@@ -784,7 +784,7 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 		role = RoleAgent
 	case hasListener || cfg.Mask != nil || cfg.Policy != nil || cfg.ControlPlaneFleet != nil ||
 		len(cfg.Targets) > 0 || cfg.Masking.Mode != "" ||
-		len(cfg.Masking.Entities) > 0 || cfg.Masking.LLM != nil || cfg.Analyzer != nil:
+		len(cfg.Masking.Entities) > 0 || len(cfg.Masking.Rules) > 0 || cfg.Masking.LLM != nil || cfg.Analyzer != nil:
 		role = RoleSidecar
 	}
 	values := map[string]sourcedValue{}
@@ -943,9 +943,6 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 		},
 		func() error { return set("CURLIX_AGENT_MASK_LANGUAGE", cfg.Masking.Language, "masking.language") },
 		func() error {
-			return set("CURLIX_AGENT_MASK_ENTITIES", strings.Join(cfg.Masking.Entities, ","), "masking.entities")
-		},
-		func() error {
 			return set("CURLIX_AGENT_MASK_ALLOW_LIST", strings.Join(cfg.Masking.AllowList, ","), "masking.allowList")
 		},
 		func() error {
@@ -1025,19 +1022,33 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 		if err := set("CURLIX_AGENT_MASK_MODE", mode, "mask.mode"); err != nil {
 			return nil, "", nil, err
 		}
-		entities := append([]string{}, cfg.Mask.Entities...)
-		for i, r := range cfg.Mask.Rules {
-			if r.Strategy != "" && r.Strategy != "redact" {
-				return nil, "", nil, fmt.Errorf("mask.rules[%d]: unsupported strategy %q (want redact)", i, r.Strategy)
-			}
-			if r.Entity != "" {
-				entities = append(entities, r.Entity)
-			}
-			entities = append(entities, r.Entities...)
-		}
-		if err := set("CURLIX_AGENT_MASK_ENTITIES", strings.Join(entities, ","), "mask.entities"); err != nil {
+	}
+	// Mask strategies (simple mask.rules + advanced masking.rules)
+	// compile to anonymizers for every governed path. Explicit
+	// entity lists in both schemas must agree; rule entities merge.
+	{
+		compiled, err := topLevelMaskRules(cfg)
+		if err != nil {
 			return nil, "", nil, err
 		}
+		var simpleEntities []string
+		if cfg.Mask != nil {
+			simpleEntities = cfg.Mask.Entities
+		}
+		advancedEntities := cfg.Masking.Entities
+		if len(simpleEntities) > 0 && len(advancedEntities) > 0 &&
+			strings.Join(simpleEntities, ",") != strings.Join(advancedEntities, ",") {
+			return nil, "", nil, fmt.Errorf("conflicting YAML values for CURLIX_AGENT_MASK_ENTITIES (yaml mask.entities and yaml masking.entities)")
+		}
+		entities := append([]string{}, simpleEntities...)
+		if len(entities) == 0 {
+			entities = append(entities, advancedEntities...)
+		}
+		entities = append(entities, compiled.entities...)
+		// First writers of both keys in this fresh values map:
+		// set cannot conflict here (a later env: entry still can).
+		_ = set("CURLIX_AGENT_MASK_ENTITIES", strings.Join(entities, ","), "mask.entities")
+		_ = set("CURLIX_AGENT_MASK_ANONYMIZERS", anonymizersJSON(compiled.anonymizers), "mask.rules")
 	}
 	if cfg.Policy != nil {
 		if cfg.Agent.StatementGate != nil {
@@ -1260,9 +1271,10 @@ func marshalHTTPListeners(cfg nestedConfig) (string, error) {
 		BlockAt int `json:"blockAt,omitempty"`
 	}
 	type masking struct {
-		Enabled  *bool    `json:"enabled,omitempty"`
-		Entities []string `json:"entities,omitempty"`
-		Fields   []string `json:"fields,omitempty"`
+		Enabled     *bool          `json:"enabled,omitempty"`
+		Entities    []string       `json:"entities,omitempty"`
+		Fields      []string       `json:"fields,omitempty"`
+		Anonymizers map[string]any `json:"anonymizers,omitempty"`
 	}
 	type listener struct {
 		Name                       string    `json:"name"`
@@ -1292,12 +1304,16 @@ func marshalHTTPListeners(cfg nestedConfig) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		maskEntities, anonymizers, err := listenerMasking(cfg, l.Masking.Entities, l.Masking.Rules, src+".masking.rules")
+		if err != nil {
+			return "", err
+		}
 		entry := listener{
 			Name: l.Name, Listen: l.Listen, Upstream: l.Upstream,
 			UpstreamToken: upstreamToken, ApproverToken: approverToken,
 			ApproverOIDC: convertOIDC(l.ApproverOIDC),
 			ApprovalTTL:  l.ApprovalTTL, UpstreamTimeout: l.UpstreamTimeout,
-			Masking: masking{Enabled: l.Masking.Enabled, Entities: l.Masking.Entities, Fields: l.Masking.Fields},
+			Masking: masking{Enabled: l.Masking.Enabled, Entities: maskEntities, Fields: l.Masking.Fields, Anonymizers: anonymizers},
 		}
 		if l.Analyzer.HoldAt != nil {
 			entry.Analyzer.HoldAt = *l.Analyzer.HoldAt
@@ -1372,10 +1388,11 @@ func marshalGRPCListeners(cfg nestedConfig) (string, error) {
 		RequireGrant bool        `json:"requireGrant,omitempty"`
 	}
 	type masking struct {
-		Enabled  *bool    `json:"enabled,omitempty"`
-		Entities []string `json:"entities,omitempty"`
-		Fields   []int    `json:"fields,omitempty"`
-		Strict   bool     `json:"strict,omitempty"`
+		Enabled     *bool          `json:"enabled,omitempty"`
+		Entities    []string       `json:"entities,omitempty"`
+		Fields      []int          `json:"fields,omitempty"`
+		Strict      bool           `json:"strict,omitempty"`
+		Anonymizers map[string]any `json:"anonymizers,omitempty"`
 	}
 	type analyzer struct {
 		HoldAt  int `json:"holdAt,omitempty"`
@@ -1412,13 +1429,17 @@ func marshalGRPCListeners(cfg nestedConfig) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		maskEntities, anonymizers, err := listenerMasking(cfg, l.Masking.Entities, l.Masking.Rules, src+".masking.rules")
+		if err != nil {
+			return "", err
+		}
 		entry := listener{
 			Name: l.Name, Listen: l.Listen, Upstream: l.Upstream,
 			UpstreamToken: upstreamToken, ApproverToken: approverToken,
 			ApproverListen: l.ApproverListen, ApprovalTTL: l.ApprovalTTL,
 			UpstreamCAFile: l.UpstreamCAFile, UpstreamServerName: l.UpstreamServerName,
 			ListenCertFile: l.ListenCertFile, ListenKeyFile: l.ListenKeyFile,
-			Masking: masking{Enabled: l.Masking.Enabled, Entities: l.Masking.Entities, Fields: l.Masking.Fields},
+			Masking: masking{Enabled: l.Masking.Enabled, Entities: maskEntities, Fields: l.Masking.Fields, Anonymizers: anonymizers},
 		}
 		if l.Masking.Strict != nil {
 			entry.Masking.Strict = *l.Masking.Strict
@@ -1492,9 +1513,10 @@ func marshalMCPListeners(cfg nestedConfig) (string, error) {
 		Action string `json:"action"`
 	}
 	type masking struct {
-		Enabled  *bool    `json:"enabled,omitempty"`
-		Entities []string `json:"entities,omitempty"`
-		Fields   []string `json:"fields,omitempty"`
+		Enabled     *bool          `json:"enabled,omitempty"`
+		Entities    []string       `json:"entities,omitempty"`
+		Fields      []string       `json:"fields,omitempty"`
+		Anonymizers map[string]any `json:"anonymizers,omitempty"`
 	}
 	type analyzer struct {
 		HoldAt  int `json:"holdAt,omitempty"`
@@ -1548,12 +1570,16 @@ func marshalMCPListeners(cfg nestedConfig) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		maskEntities, anonymizers, err := listenerMasking(cfg, l.Masking.Entities, l.Masking.Rules, src+".masking.rules")
+		if err != nil {
+			return "", err
+		}
 		entry := listener{
 			Name: l.Name, Listen: l.Listen, Upstream: l.Upstream,
 			UpstreamToken: upstreamToken, ApproverToken: approverToken,
 			DefaultAction: l.DefaultAction,
 			ApprovalTTL:   l.ApprovalTTL, UpstreamTimeout: l.UpstreamTimeout,
-			Masking: masking{Enabled: l.Masking.Enabled, Entities: l.Masking.Entities, Fields: l.Masking.Fields},
+			Masking: masking{Enabled: l.Masking.Enabled, Entities: maskEntities, Fields: l.Masking.Fields, Anonymizers: anonymizers},
 		}
 		if l.Analyzer.HoldAt != nil {
 			entry.Analyzer.HoldAt = *l.Analyzer.HoldAt
