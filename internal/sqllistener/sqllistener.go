@@ -368,10 +368,14 @@ var (
 // address; either failing stops the listener.
 func (s *Server) Run(ctx context.Context) error {
 	srv := &http.Server{Addr: s.cfg.Listen, Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	errCh := make(chan error, 2)
+	workers := 1
 	serve := listenAndServe // capture: seam may be swapped by tests after Run returns
 	go func() { errCh <- serve(srv) }()
 	if s.gate.HasApprover() {
+		workers++
 		go func() { errCh <- s.gate.ServeApprover(ctx) }()
 	}
 	s.audit.Info("sql listener started",
@@ -380,13 +384,37 @@ func (s *Server) Run(ctx context.Context) error {
 		"upstream_host", upstreamHost(s.cfg.Upstream),
 		"write_action", s.cfg.writeAction(), "masking", s.masker != nil,
 		"statement_gate", s.gate != nil)
-	select {
-	case <-ctx.Done():
+	// Wait for every worker before returning: a worker that outlives Run
+	// races seam swaps and leaks a serving goroutine past shutdown. The
+	// wait is bounded by shutdownTimeout so a wedged worker cannot hang
+	// shutdown forever.
+	drain := func(remaining int) {
+		timer := time.NewTimer(shutdownTimeout)
+		defer timer.Stop()
+		for remaining > 0 {
+			select {
+			case <-errCh:
+				remaining--
+			case <-timer.C:
+				return
+			}
+		}
+	}
+	shutdown := func() {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
+	}
+	select {
+	case <-ctx.Done():
+		cancel()
+		shutdown()
+		drain(workers)
 		return nil
 	case err := <-errCh:
+		cancel()
+		shutdown()
+		drain(workers - 1)
 		return err
 	}
 }
@@ -405,17 +433,33 @@ func RunAllOpts(ctx context.Context, cfgs []Config, opts Options) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	errCh := make(chan error, len(cfgs))
+	started := 0
+	// Wait for every started listener before returning: a child that has
+	// not run yet still reads package seams, so returning early races
+	// callers (and leaks serving goroutines past shutdown).
+	drain := func(remaining int) {
+		for ; remaining > 0; remaining-- {
+			<-errCh
+		}
+	}
 	for _, cfg := range cfgs {
 		srv, err := New(cfg, opts)
 		if err != nil {
+			cancel()
+			drain(started)
 			return err
 		}
+		started++
 		go func() { errCh <- srv.Run(ctx) }()
 	}
 	select {
 	case <-ctx.Done():
+		cancel()
+		drain(started)
 		return nil
 	case err := <-errCh:
+		cancel()
+		drain(started - 1)
 		return err
 	}
 }
