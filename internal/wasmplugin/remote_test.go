@@ -119,12 +119,12 @@ func TestSHA256VerifyBeforeLoad(t *testing.T) {
 	if err := os.WriteFile(path, fixtureWasm, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sum, err := FileSHA256(path)
-	if err != nil || sum != SHA256Hex(fixtureWasm) {
-		t.Fatalf("FileSHA256 = %q,%v", sum, err)
+	sum, err := ModuleFileDigest(path)
+	if err != nil || sum != moduleIntegrityDigest(fixtureWasm) {
+		t.Fatalf("ModuleFileDigest = %q,%v", sum, err)
 	}
-	if _, err := FileSHA256(filepath.Join(t.TempDir(), "missing")); err == nil {
-		t.Error("FileSHA256 missing must error")
+	if _, err := ModuleFileDigest(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Error("ModuleFileDigest missing must error")
 	}
 	if _, err := Load(ctx, Config{Name: "a", Path: path}); err == nil || !strings.Contains(err.Error(), "sha256 is required") {
 		t.Errorf("Load without sha256 = %v", err)
@@ -150,7 +150,7 @@ func TestSHA256VerifyBeforeLoad(t *testing.T) {
 	osStat = func(string) (os.FileInfo, error) { return fakeInfo{size: 10}, nil }
 	big := make([]byte, maxPluginFileSize+1)
 	osReadFile = func(string) ([]byte, error) { return big, nil }
-	if _, err := Load(ctx, Config{Name: "a", Path: "x.wasm", SHA256: SHA256Hex(big)}); err == nil || !strings.Contains(err.Error(), "exceeds") {
+	if _, err := Load(ctx, Config{Name: "a", Path: "x.wasm", SHA256: moduleIntegrityDigest(big)}); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Errorf("Load oversized bytes = %v", err)
 	}
 }
@@ -220,6 +220,9 @@ func TestHTTPJudgeAllowHoldDenyAndRedaction(t *testing.T) {
 		}
 		if payload.Kind != KindJudge || payload.StatementHash == "" || payload.StatementLength == 0 {
 			t.Errorf("payload metadata mismatch: %+v", payload)
+		}
+		if payload.StatementHash != statementIntegrityDigest(payload.RedactedText) {
+			t.Errorf("statement digest must cover redacted text only: %+v", payload)
 		}
 		if strings.Contains(string(*body), "alice@example.com") || strings.Contains(payload.RedactedText, "42") {
 			t.Errorf("raw sensitive value reached judge: %s", *body)

@@ -199,19 +199,23 @@ func (c Config) evalKind() Kind {
 	return KindSafetyRule
 }
 
-// SHA256Hex is the hex SHA-256 of b (operator helper for config).
-func SHA256Hex(b []byte) string {
-	sum := sha256.Sum256(b)
+// moduleIntegrityDigest is the hex SHA-256 integrity digest of a
+// wasm module's bytes. It verifies the operator-pinned module
+// before load; it is not credential hashing and never receives
+// passwords or other secrets.
+func moduleIntegrityDigest(moduleBytes []byte) string {
+	sum := sha256.Sum256(moduleBytes)
 	return hex.EncodeToString(sum[:])
 }
 
-// FileSHA256 is the hex SHA-256 of a file (operator helper).
-func FileSHA256(path string) (string, error) {
-	raw, err := os.ReadFile(path)
+// ModuleFileDigest is the hex SHA-256 integrity digest of a wasm
+// module file (operator helper for pinning plugins[].sha256).
+func ModuleFileDigest(modulePath string) (string, error) {
+	moduleBytes, err := os.ReadFile(modulePath)
 	if err != nil {
 		return "", err
 	}
-	return SHA256Hex(raw), nil
+	return moduleIntegrityDigest(moduleBytes), nil
 }
 
 func (c Config) expectedSHA256() (string, bool) {
@@ -224,7 +228,7 @@ func (c Config) verifySHA256(wasm []byte) error {
 	if !ok {
 		return nil
 	}
-	if got := SHA256Hex(wasm); got != want {
+	if got := moduleIntegrityDigest(wasm); got != want {
 		return fmt.Errorf("plugin %q sha256 mismatch: file hashes to %s, config pins %s; refusing to load", c.Name, got, want)
 	}
 	return nil
