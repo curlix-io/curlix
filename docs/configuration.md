@@ -396,6 +396,43 @@ control_plane:
 or fragment. This is distinct from the Gateway role's
 `controlPlane` section.
 
+
+## Admin surface and audit knobs (`admin:` / `audit:`)
+
+Opt-in, Sidecar/Agent local only. Absent means no admin surface and
+audit records to stdout as before.
+
+```yaml
+admin:
+  listen: 127.0.0.1:18092        # default when admin: is present (loopback only)
+  token: {env: CURLIX_ADMIN_TOKEN}  # secret reference; required if listen is not loopback
+audit:
+  file: /var/log/curlix/audit.log  # append, mode 0600; absent = stdout
+  redact_statements: true        # default: statements stored as sha256 hash + byte count
+  max_statement_bytes: 8192      # default; truncation cap when redaction is off
+  async_queue_size: 0            # default 0 = synchronous writes
+  memory_buffer: 1024            # default; in-memory events served by the admin API
+  fail_open: false               # default: audit failure stops serving (fail closed)
+```
+
+Admin endpoints (GET only, rate-limited per client IP):
+`/healthz` (minimal, unauthenticated), `/stats`, `/config`
+(redacted resolved config only — never raw values or secrets),
+`/events?limit=100` (recent audit records, already redacted), and
+`/metrics` (Prometheus text). When `admin.token` is set, every
+endpoint except `/healthz` requires `Authorization: Bearer <token>`;
+a non-loopback `admin.listen` without a token is a startup error.
+
+`audit.fail_open: true` and `audit.redact_statements: false` are
+explicit operator choices and produce startup warnings: the first
+drops audit records on write failure instead of blocking, the
+second writes statement text (truncated) to the audit destination.
+Secret-shaped audit fields are stripped either way. The resolved
+block is carried internally as `CURLIX_AGENT_ADMIN_AUDIT` (JSON,
+treated as secret and redacted in `config print`); operators
+configure the YAML blocks, not the env value. Helm:
+`adminAudit.configJson`, rendered into the chart Secret.
+
 ## Advanced schema
 
 `identity` / `gateway` / `agent` / `targets` / `tls` configure the
@@ -570,6 +607,21 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `analyzer.actions.low` | string | optional | allow | — | must not exceed medium |
 | `analyzer.trigger` | object | optional | all calls | — | operations/tables/resources/any/exclude |
 | `listeners[].analyzer_trigger` | object | optional | — | — | per-listener override, needs enabled analyzer |
+
+### `admin` / `audit`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `admin` | object | optional | — | — | absent = no admin surface |
+| `admin.listen` | string | optional | 127.0.0.1:18092 | — | non-loopback requires `admin.token` |
+| `admin.token` | secret ref | optional | — | — | bearer <redacted> for all endpoints except `/healthz` |
+| `audit` | object | optional | — | — | absent = audit to stdout |
+| `audit.file` | string | optional | — | — | append, mode 0600 |
+| `audit.redact_statements` | bool | optional | true | — | statements stored as sha256 hash + byte count |
+| `audit.max_statement_bytes` | int | optional | 8192 | — | truncation cap when redaction is off |
+| `audit.async_queue_size` | int | optional | 0 | — | 0 = synchronous writes |
+| `audit.memory_buffer` | int | optional | 1024 | — | in-memory events for the admin API |
+| `audit.fail_open` | bool | optional | false | — | false = audit failure stops serving (fail closed) |
 
 ### `identity`
 
