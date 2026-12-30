@@ -308,10 +308,7 @@ func translateAnalyzer(cfg nestedConfig, set func(string, string, string) error,
 	if len(triggers) > 0 {
 		out.Triggers = triggers
 	}
-	encoded, err := json.Marshal(out)
-	if err != nil {
-		return err
-	}
+	encoded, _ := json.Marshal(out) // plain strings/numbers/bools: cannot fail
 	if err := set("CURLIX_AGENT_ANALYZER", string(encoded), "analyzer"); err != nil {
 		return err
 	}

@@ -398,6 +398,23 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `control_plane.name` | string | optional | — | — | fleet display name |
 | `control_plane.heartbeat_seconds` | int | optional | 30 | — | default 30, range 5..3600 |
 | `control_plane.config_pull` | bool | optional | true | — | default true |
+| `analyzer.enabled` | bool | optional | true when set | — | writing block enables unless false |
+| `analyzer.provider` | string | required* | — | — | openai-compatible, anthropic, ollama, custom; no hosted default |
+| `analyzer.model` | string | required* | — | — | model name at your endpoint |
+| `analyzer.endpoint` | string | required* | — | — | http(s), no credentials/fragment/metadata host |
+| `analyzer.api_key` | secret ref | optional | — | `CURLIX_AGENT_ANALYZER_API_KEY` | secret reference only |
+| `analyzer.timeout` | string | optional | 10s | — | duration, max 5m |
+| `analyzer.max_calls` | int | optional | — | — | total model-call cap |
+| `analyzer.rate_limit` | string | optional | — | — | e.g. 60/min, 2/s, 3600/hour |
+| `analyzer.cache.enabled` | bool | optional | false | — | score cache opt-in |
+| `analyzer.cache.ttl` | string | optional | 5m | — | duration, max 24h |
+| `analyzer.cache.max_entries` | int | optional | 1024 | — | positive |
+| `analyzer.fail_open` | bool | optional | false | — | false blocks on model error |
+| `analyzer.actions.high` | string | optional | require_approval | — | allow, warn, block, require_approval |
+| `analyzer.actions.medium` | string | optional | warn | — | must not exceed high |
+| `analyzer.actions.low` | string | optional | allow | — | must not exceed medium |
+| `analyzer.trigger` | object | optional | all calls | — | operations/tables/resources/any/exclude |
+| `listeners[].analyzer_trigger` | object | optional | — | — | per-listener override, needs enabled analyzer |
 
 ### `identity`
 
