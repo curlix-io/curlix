@@ -172,7 +172,7 @@ func TestLoadErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	osStat, osReadFile = origStat, origRead
-	p, err := Load(ctx, Config{Name: "disk", Path: path, SHA256: SHA256Hex(fixtureWasm)})
+	p, err := Load(ctx, Config{Name: "disk", Path: path, SHA256: moduleIntegrityDigest(fixtureWasm)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,7 +332,7 @@ func TestLoadSet(t *testing.T) {
 	if err := os.WriteFile(path, fixtureWasm, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	set, err := LoadSet(ctx, []Config{{Name: "a", Path: path, SHA256: SHA256Hex(fixtureWasm)}, {Name: "b", Path: path, SHA256: SHA256Hex(fixtureWasm)}})
+	set, err := LoadSet(ctx, []Config{{Name: "a", Path: path, SHA256: moduleIntegrityDigest(fixtureWasm)}, {Name: "b", Path: path, SHA256: moduleIntegrityDigest(fixtureWasm)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestLoadSet(t *testing.T) {
 		t.Error("LoadSet Len")
 	}
 	set.Close(ctx)
-	if _, err := LoadSet(ctx, []Config{{Name: "a", Path: path, SHA256: SHA256Hex(fixtureWasm)}, {Name: "b", Path: filepath.Join(dir, "nope.wasm"), SHA256: SHA256Hex(fixtureWasm)}}); err == nil {
+	if _, err := LoadSet(ctx, []Config{{Name: "a", Path: path, SHA256: moduleIntegrityDigest(fixtureWasm)}, {Name: "b", Path: filepath.Join(dir, "nope.wasm"), SHA256: moduleIntegrityDigest(fixtureWasm)}}); err == nil {
 		t.Error("LoadSet with broken plugin must error")
 	}
 	empty, err := LoadSet(ctx, nil)
