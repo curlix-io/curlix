@@ -219,3 +219,16 @@ func TestRunAllDrainsListenersOnFailure(t *testing.T) {
 		t.Fatal("RunAll with two occupied listeners succeeded")
 	}
 }
+
+func TestRecordingUnknownIdentityCallerUsesConstantSession(t *testing.T) {
+	store := testRecorder(t)
+	ts := newGovernedServer(t, Options{Recorder: store}, nil)
+	// Caller identity not present in config callers: session name must
+	// use the constant, never the raw identity value.
+	if err := ts.srv.record("jane@example.com", "tools/call", "read_customer", "allow", 200, 0, "ok"); err != nil {
+		t.Fatal(err)
+	}
+	if got := decisions(t, store, "mcp-tools-identity"); len(got) != 1 || got[0] != "allow" {
+		t.Fatalf("identity recording %v", got)
+	}
+}

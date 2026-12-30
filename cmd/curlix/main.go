@@ -37,7 +37,7 @@ the separate managed service; it is not required for Sidecar.
 Usage:
   curlix demo                          one-command demo, no config
   curlix init [--upstream host:port]   write a simple curlix.yaml
-  curlix sidecar --config curlix.yaml [--validate]
+  curlix sidecar --config curlix.yaml [--validate | --print-effective-config]
   curlix agent --config curlix.yaml [--validate]
   curlix gateway --config curlix.yaml [--validate]
   curlix config print [--config <file>] [--role <role>]

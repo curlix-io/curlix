@@ -13,7 +13,7 @@ records go to stdout. No Curlix Gateway, no Agent call-home, no
 control plane, and no CURLIX_AGENT_KEY are required.
 
 Usage:
-  curlix sidecar --config curlix.yaml [--validate]
+  curlix sidecar --config curlix.yaml [--validate | --print-effective-config]
 
 Configuration: --config <yaml> (or CURLIX_AGENT_CONFIG), CURLIX_AGENT_*
 env vars, or CLI flags (--listen, --upstream, --db-type, --mask-mode,
@@ -42,6 +42,14 @@ Optional fleet: a control_plane: block (url, enrollment_token as an
 {env:}/{file:} reference, optional name/heartbeat_seconds/config_pull)
 enrolls outbound, heartbeats, and pulls tighten-only central config;
 absent, the Sidecar is fully standalone. See docs/fleet.md.
+
+One place: OSS is YAML only. Paid central policy (mask entities,
+hold/block thresholds, deny words) is tighten-only over YAML;
+customer endpoints/secrets (Presidio/LLM URLs, key refs) are YAML
+only, never central. --print-effective-config shows local YAML vs
+central vs merged per field with source, secrets as refs only
+(add --central-config <file.json> to preview a pulled config);
+--validate warns when YAML masking/policy sits under control_plane.
 
 Fail closed: Gateway identity or addresses, tunnel mode,
 query dispatch, RDP listeners, session recording/replay, access

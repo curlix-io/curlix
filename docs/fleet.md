@@ -49,6 +49,15 @@ offline (no network): URL scheme, token reference, heartbeat range.
    `config_pull: false`, the Sidecar enrolls and heartbeats but
    ignores pulled config.
 
+Central config carries policy only (`mask_entities`, `hold_at`,
+`block_at`, `deny_words`, `version`). A pulled config carrying a
+customer endpoint or secret field (Presidio/LLM URLs, API keys,
+tokens) is rejected whole and the last good config keeps applying:
+endpoints and secrets are YAML only, never central. Preview the
+merge with `curlix sidecar --config curlix.yaml
+--print-effective-config` (local YAML vs central vs merged, secrets
+as references only).
+
 Applied live: mask entities (local and remote maskers), statement
 gate hold/block thresholds, and deny words on statement text. A
 central `hold_at` with no local approver configured fails closed
