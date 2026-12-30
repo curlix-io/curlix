@@ -132,7 +132,7 @@ func secretKeyName(key string) bool {
 }
 
 // scanSecretRefs walks the YAML collecting secret references
-// ({env: NAME} / {file: /path}) and redacting inline secret values.
+// ({env: NAME} / {file: /path} / {ssm: /path} / {secretsManager: name#key} / {vault: path#key}) and redacting inline secret values.
 // Values are never recorded.
 func scanSecretRefs(path string, node *yaml.Node, out *[]string) {
 	if node == nil {
@@ -142,7 +142,7 @@ func scanSecretRefs(path string, node *yaml.Node, out *[]string) {
 	case yaml.MappingNode:
 		if path != "" && len(node.Content) == 2 {
 			k := node.Content[0].Value
-			if (k == "env" || k == "file") && node.Content[1].Kind == yaml.ScalarNode {
+			if (k == "env" || k == "file" || k == "ssm" || k == "secretsManager" || k == "secrets_manager" || k == "vault") && node.Content[1].Kind == yaml.ScalarNode {
 				*out = append(*out, fmt.Sprintf("%s = {%s: %s}", path, k, yamlScalar(node.Content[1])))
 				return
 			}

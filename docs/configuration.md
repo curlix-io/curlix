@@ -87,7 +87,8 @@ places with undefined precedence:
 | Hold / block thresholds | `policy.hold_at` / `policy.block_at` | Console policy, pulled as `hold_at` / `block_at` | Local floor; central only lowers |
 | Deny words | Listener `deny_words` | Console policy, pulled as `deny_words` | Local floor; central only adds (union) |
 | Presidio URLs / language | `masking.analyzeUrl` / `anonymizeUrl` / `language` | Never central, never console | YAML only (customer endpoint) |
-| LLM endpoint / model / key ref | `masking.llm.*` | Never central, never console | YAML only (customer endpoint, `{env:}`/`{file:}` key ref) |
+| LLM endpoint / model | `masking.llm.*` | Never central, never console | YAML only (customer endpoint) |
+| Masking credential reference | `masking.llm.apiKey` / `analyzer.api_key` secret ref | Console/API `secret_refs` path only | YAML ref or central path; Sidecar resolves customer-side |
 | Approver / enrollment tokens | `{env:}`/`{file:}` refs in YAML | Never central | YAML only, refs only |
 | Listeners / upstreams | `listeners:` | Not central | YAML only (wiring) |
 | Fleet enrollment | — (standalone) | `control_plane:` opts in | YAML bootstrap: URL + enrollment token ref |
@@ -95,9 +96,11 @@ places with undefined precedence:
 Precedence, stated once: **OSS is YAML only. Paid central policy
 (mask entities, hold/block thresholds, deny words) is tighten-only
 over YAML — it can add entities/deny words and lower thresholds,
-never loosen what YAML set. Customer endpoints and secrets
-(Presidio/LLM URLs, key references) are YAML only, never central
-and never set from a console.** A pulled central config carrying an
+never loosen what YAML set. Customer endpoints and secret values
+are YAML only, never central. The one exception is `secret_refs`:
+a store path only (`ssm:/...`, `secrets-manager:name#key`,
+`vault:path#key`), set in the console/API or YAML and resolved by
+the customer Sidecar with its own identity.** A pulled central config carrying an
 endpoint or secret field is rejected whole and the last good config
 keeps applying.
 
@@ -326,11 +329,26 @@ masking:
     endpoint: https://model.internal/v1/completions
     model: your-model
     categories: [pii, secret, financial]
-    apiKey: {env: CURLIX_LLM_API_KEY}
+    apiKey: {ssm: /curlix/prod/llm-key}
+    # or {env: CURLIX_LLM_API_KEY}, {file: /run/secrets/llm-key},
+    # {secretsManager: curlix/prod/llm#api_key},
+    # {vault: secret/data/curlix/llm#api_key}
     minConfidence: 0.5
 ```
 
 `endpoint` and `categories` are required when `masking.llm` is set.
+Every secret reference in this file accepts the same five forms:
+`{env: NAME}`, `{file: /path}`, `{ssm: /parameter/path}`,
+`{secretsManager: name#jsonKey}`, and `{vault: secret/data/path#key}`.
+SSM/Secrets Manager resolve with the Sidecar's own AWS identity
+(default credential chain, decryption on for SSM); Vault uses
+`VAULT_ADDR` + `VAULT_TOKEN` (or `~/.vault-token`) from the customer
+environment — the Vault address and token are never in YAML or the
+console. In Paid, the same paths can be set centrally as
+`secret_refs: {masking_llm: "ssm:/curlix/prod/llm-key"}` in the
+console form, Edit as YAML, or API; only the path is stored and
+distributed, and the selected Sidecar resolves it customer-side.
+A reference that does not resolve fails closed.
 The endpoint must be http(s) with a host, no embedded credentials,
 no fragment, and must not point at a cloud-metadata address.
 
