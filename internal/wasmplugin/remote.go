@@ -4,7 +4,7 @@ package wasmplugin
 // endpoint that returns a safety decision. Unlike a wasm plugin
 // (sandboxed on the agent host, sees the governed text), a judge
 // is off-host, so it only ever receives redacted statement
-// metadata: protocol/actor/resource/action, the statement hash and
+// metadata: protocol/actor/resource/action, a digest of the redacted text and
 // length, and a literal-scrubbed rendering (quoted strings, numbers,
 // emails, SSNs, card numbers, UUIDs, long tokens, and
 // key=value secrets replaced). Raw sensitive values never leave
@@ -22,7 +22,9 @@ package wasmplugin
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -113,16 +115,26 @@ func metaField(s string) string {
 	return s
 }
 
+// statementIntegrityDigest correlates a judge payload with the
+// redacted statement text it carries. The input is already
+// redacted (literals/secrets scrubbed by RedactText); this is an
+// integrity/correlation digest, not credential storage or auth.
+func statementIntegrityDigest(redactedText string) string {
+	sum := sha256.Sum256([]byte(redactedText)) // codeql[go/weak-sensitive-data-hashing] integrity digest of redacted statement, not password hashing
+	return hex.EncodeToString(sum[:])
+}
+
 func buildPayload(cfg Config, in Input) judgePayload {
+	redactedText := RedactText(in.Text)
 	return judgePayload{
 		Kind:            cfg.evalKind(),
 		Protocol:        metaField(in.Protocol),
 		Actor:           metaField(in.Actor),
 		Resource:        metaField(in.Resource),
 		Action:          metaField(in.Action),
-		StatementHash:   SHA256Hex([]byte(in.Text)),
+		StatementHash:   statementIntegrityDigest(redactedText),
 		StatementLength: len(in.Text),
-		RedactedText:    RedactText(in.Text),
+		RedactedText:    redactedText,
 	}
 }
 
