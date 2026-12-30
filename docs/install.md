@@ -11,10 +11,10 @@ Architecture: [sidecar.md](sidecar.md). Pick one path.
 |---|---|---|
 | Sidecar (default) | `curlix sidecar --config curlix.yaml` | Build from source or container image; see [connect-database.md](connect-database.md) |
 | Demo compose (gateway + agent + seeded DB) | `docker compose -f examples/demo-app/docker-compose.yml up -d` (or `podman compose …`) | Local evaluation only; public image, no login |
-| Container (agent) | `docker run … ghcr.io/curlix-io/curlix:0.3.3 agent` | Public image; enrollment files pin the exact version |
+| Container (agent) | `docker run … ghcr.io/curlix-io/curlix:0.3.4 agent` | Public image; enrollment files pin the exact version |
 | Kubernetes (Helm) | `helm install curlix-agent ./deploy/helm/curlix-agent` | Enrollment key required |
-| Binary (install script) | `curl -fsSL https://raw.githubusercontent.com/curlix-io/curlix/v0.3.3/scripts/install.sh \| sh` | Live with v0.3.3; checksum-verified |
-| Homebrew | `brew tap curlix-io/tap && brew install curlix` | Live with v0.3.3; macOS + Linux, arm64 + amd64 |
+| Binary (install script) | `curl -fsSL https://raw.githubusercontent.com/curlix-io/curlix/v0.3.4/scripts/install.sh \| sh` | Live with v0.3.4; checksum-verified |
+| Homebrew | `brew tap curlix-io/tap && brew install curlix` | Live with v0.3.4; macOS + Linux, arm64 + amd64 |
 | Build from source (advanced) | `go build -o bin/curlix ./cmd/curlix` | Advanced / customization; always works |
 
 ## Demo compose — gateway and agent from a clone
@@ -36,7 +36,7 @@ verified. Tear down with
 
 This stack is for local evaluation: demo credentials, a shared local
 token, a plaintext gateway–agent link, and a stub control plane that
-only resolves the demo target. Published ports bind `127.0.0.1` only. It pulls `ghcr.io/curlix-io/curlix:0.3.3` from GHCR — public, no login needed.
+only resolves the demo target. Published ports bind `127.0.0.1` only. It pulls `ghcr.io/curlix-io/curlix:0.3.4` from GHCR — public, no login needed.
 Configured masking applies on supported governed paths; it is not a
 blanket guarantee for every query or result shape. For a real
 deployment, enroll an agent (below) or run your own control plane,
@@ -76,10 +76,10 @@ Chart reference: [`deploy/helm/curlix-agent`](../deploy/helm/curlix-agent).
 
 ## Binary — install script
 
-Checksum-verified install from the v0.3.3 GitHub release:
+Checksum-verified install from the v0.3.4 GitHub release:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/curlix-io/curlix/v0.3.3/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/curlix-io/curlix/v0.3.4/scripts/install.sh | sh
 ```
 
 The script ([`scripts/install.sh`](../scripts/install.sh)) downloads
