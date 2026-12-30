@@ -39,8 +39,8 @@ carries no raw values.
 | Path | Command |
 |---|---|
 | Homebrew (macOS/Linux) | `brew install curlix-io/tap/curlix` |
-| Install script (checksum-verified) | `curl -fsSL https://raw.githubusercontent.com/curlix-io/curlix/v0.3.3/scripts/install.sh \| sh` |
-| Container | `ghcr.io/curlix-io/curlix:0.3.3` — see [Docker](#docker) |
+| Install script (checksum-verified) | `curl -fsSL https://raw.githubusercontent.com/curlix-io/curlix/v0.3.4/scripts/install.sh \| sh` |
+| Container | `ghcr.io/curlix-io/curlix:0.3.4` — see [Docker](#docker) |
 | Build from source | [Advanced](#advanced-build-from-source-and-customize) |
 
 All paths, with status per path: [docs/install.md](docs/install.md).
@@ -206,7 +206,7 @@ docker run -d --name curlix-sidecar \
   -v "$PWD/curlix.yaml:/etc/curlix/curlix.yaml:ro" \
   -e CURLIX_APPROVER_TOKEN \
   -p 127.0.0.1:15432:15432 \
-  ghcr.io/curlix-io/curlix:0.3.3 sidecar --config /etc/curlix/curlix.yaml
+  ghcr.io/curlix-io/curlix:0.3.4 sidecar --config /etc/curlix/curlix.yaml
 ```
 
 Podman works the same way. For the Agent fallback, enrollment generates
