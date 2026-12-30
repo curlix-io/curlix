@@ -235,7 +235,7 @@ Terraform: [deploy/terraform/](deploy/terraform/)
 
 - [Curlix overview](https://youtu.be/veCeywH5_v0)
 - [Request, approve, query](https://youtu.be/aJZVxW9azjU)
-- [Connect your database through Curlix in 6 steps](https://youtu.be/qH9aMWzsb3o)
+- [Connect your database through Curlix in 6 steps](https://youtu.be/9_RPi-mAfIk)
 
 ## Documentation
 
