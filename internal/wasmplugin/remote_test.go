@@ -2,6 +2,8 @@ package wasmplugin
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -153,6 +155,30 @@ func TestSHA256VerifyBeforeLoad(t *testing.T) {
 	if _, err := Load(ctx, Config{Name: "a", Path: "x.wasm", SHA256: moduleIntegrityDigest(big)}); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Errorf("Load oversized bytes = %v", err)
 	}
+}
+
+func TestStatementDigestIsKeyedHMAC(t *testing.T) {
+	redacted := RedactText("DELETE FROM users WHERE password='hunter2' AND id=42")
+	digest := statementIntegrityDigest(redacted)
+	plain := sha256.Sum256([]byte(redacted))
+	if digest == hex.EncodeToString(plain[:]) {
+		t.Error("statement digest must be keyed, not plain SHA-256 of the text")
+	}
+	if len(digest) != 64 || digest != statementIntegrityDigest(redacted) {
+		t.Errorf("digest must be stable 64-hex within the process: %q", digest)
+	}
+	if digest == statementIntegrityDigest(redacted+" ") {
+		t.Error("different redacted text must digest differently")
+	}
+	if len(statementDigestKey) != 32 {
+		t.Errorf("statement digest key = %d bytes, want 32", len(statementDigestKey))
+	}
+	defer func() {
+		if recover() == nil {
+			t.Error("key generation failure must fail closed (panic)")
+		}
+	}()
+	newStatementDigestKey(func([]byte) (int, error) { return 0, errors.New("rand boom") })
 }
 
 func TestRedactTextScrubsLiterals(t *testing.T) {

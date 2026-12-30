@@ -4,7 +4,7 @@ package wasmplugin
 // endpoint that returns a safety decision. Unlike a wasm plugin
 // (sandboxed on the agent host, sees the governed text), a judge
 // is off-host, so it only ever receives redacted statement
-// metadata: protocol/actor/resource/action, a digest of the redacted text and
+// metadata: protocol/actor/resource/action, a keyed digest of the redacted text and
 // length, and a literal-scrubbed rendering (quoted strings, numbers,
 // emails, SSNs, card numbers, UUIDs, long tokens, and
 // key=value secrets replaced). Raw sensitive values never leave
@@ -22,6 +22,8 @@ package wasmplugin
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
@@ -115,13 +117,33 @@ func metaField(s string) string {
 	return s
 }
 
+// statementDigestKey keys the judge statement digest. It is
+// generated per process and never leaves the agent host, so the
+// digest a judge receives is a correlation value only: the judge
+// cannot dictionary-confirm candidate statement text against it,
+// and digests are not reproducible across restarts.
+var statementDigestKey = newStatementDigestKey(rand.Read)
+
+func newStatementDigestKey(read func([]byte) (int, error)) []byte {
+	key := make([]byte, 32)
+	if _, err := read(key); err != nil {
+		// No key, no safe digest: fail closed at startup rather
+		// than fall back to an unkeyed hash of statement text.
+		panic("wasmplugin: statement digest key: " + err.Error())
+	}
+	return key
+}
+
 // statementIntegrityDigest correlates a judge payload with the
 // redacted statement text it carries. The input is already
-// redacted (literals/secrets scrubbed by RedactText); this is an
-// integrity/correlation digest, not credential storage or auth.
+// redacted (literals/secrets scrubbed by RedactText) and the
+// digest is HMAC-SHA256 under the per-process key above; this is
+// not credential storage or auth, and no raw or redacted
+// statement text is recoverable from it off-host.
 func statementIntegrityDigest(redactedText string) string {
-	sum := sha256.Sum256([]byte(redactedText)) // codeql[go/weak-sensitive-data-hashing] integrity digest of redacted statement, not password hashing
-	return hex.EncodeToString(sum[:])
+	mac := hmac.New(sha256.New, statementDigestKey)
+	mac.Write([]byte(redactedText))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func buildPayload(cfg Config, in Input) judgePayload {
