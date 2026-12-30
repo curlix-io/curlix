@@ -16,5 +16,13 @@ masking:
   #   categories: [pii, secret, financial]
   #   apiKey: {env: CURLIX_LLM_API_KEY}
   #   minConfidence: 0.5
+# Optional model risk analyzer (advises only, floor enforces,
+# fail_open defaults false; no hosted endpoint by default):
+# analyzer:
+#   provider: openai-compatible
+#   model: risk-model-1
+#   endpoint: http://model.internal:8080/v1
+#   api_key: {env: CURLIX_ANALYZER_API_KEY}
+#   actions: {high: require_approval, medium: warn, low: allow}
 env:
   CURLIX_AGENT_PII_OVERLAY: '{"email":"[REDACTED:EMAIL]"}'
