@@ -407,6 +407,12 @@ func (r *Remote) MaskRow(ctx context.Context, cols []Column, row [][]byte) ([][]
 // Returns ok=false only when the remote call itself could not be completed (transport error,
 // non-200, malformed response) — callers must leave the original value in place in that case.
 func (r *Remote) anonymizeSpans(ctx context.Context, text string, spans []detectedSpan) (string, bool) {
+	// Marked strategy ops (partial/hash/mask from mask.rules) are
+	// applied locally: exact keep_last/mask_char semantics, and a
+	// hash salt must never leave this process.
+	if hasStrategyOp(r.anonymizers, spans) {
+		return applySpansLocally(r.anonymizers, text, spans)
+	}
 	body := map[string]any{
 		"text":             text,
 		"analyzer_results": spans,

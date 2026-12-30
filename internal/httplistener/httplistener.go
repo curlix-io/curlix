@@ -136,16 +136,17 @@ func (a Analyzer) thresholds() analyzer.Thresholds {
 // when Enabled is nil/true and at least one of Entities/Fields is set, or
 // when Entities is explicitly ["*"] for the full default set.
 type Masking struct {
-	Enabled  *bool    `json:"enabled,omitempty"`
-	Entities []string `json:"entities,omitempty"`
-	Fields   []string `json:"fields,omitempty"`
+	Enabled     *bool          `json:"enabled,omitempty"`
+	Entities    []string       `json:"entities,omitempty"`
+	Fields      []string       `json:"fields,omitempty"`
+	Anonymizers map[string]any `json:"anonymizers,omitempty"`
 }
 
 func (m Masking) active() bool {
 	if m.Enabled != nil && !*m.Enabled {
 		return false
 	}
-	return len(m.Entities) > 0 || len(m.Fields) > 0
+	return len(m.Entities) > 0 || len(m.Fields) > 0 || len(m.Anonymizers) > 0
 }
 
 // Config is one HTTP listener. It is authored as agent.httpListeners[] in
@@ -282,6 +283,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("masking entity %q is not a detector entity (want one of %s, or *)", e, strings.Join(KnownEntities(), ", "))
 		}
 	}
+	if err := mask.ValidateAnonymizers(c.Masking.Anonymizers); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -379,7 +383,7 @@ func New(cfg Config, opts Options) (*Server, error) {
 	}
 	s := &Server{
 		cfg: cfg, audit: audit, client: client, verifiers: map[string]*identity.Verifier{},
-		pathMasker: mask.NewLocal(mask.LocalConfig{}),
+		pathMasker: mask.NewLocal(mask.LocalConfig{Anonymizers: cfg.Masking.Anonymizers}),
 		pending:    map[string]*pending{},
 		now:        opts.Now,
 		recorder:   opts.Recorder,
@@ -414,7 +418,7 @@ func New(cfg Config, opts Options) (*Server, error) {
 		for _, e := range entities {
 			upper = append(upper, strings.ToUpper(e))
 		}
-		s.masker = mask.NewLocal(mask.LocalConfig{Entities: upper})
+		s.masker = mask.NewLocal(mask.LocalConfig{Entities: upper, Anonymizers: cfg.Masking.Anonymizers})
 		s.fields = map[string]bool{}
 		for _, f := range cfg.Masking.Fields {
 			s.fields[strings.ToLower(strings.TrimSpace(f))] = true

@@ -101,6 +101,42 @@ Modes: `strict` (default) fails closed — unknown lineage or a
 masker failure withholds the result. `best-effort` and `off` are
 explicit escape hatches that weaken masking.
 
+### Mask strategies
+
+`mask.rules[]` (simple schema, snake_case) and `masking.rules[]`
+(advanced schema, camelCase) set how each detected entity is
+rewritten on governed paths (native databases, HTTP, MCP, gRPC,
+and SQL listeners). Per-listener `masking.rules[]` under
+`agent.httpListeners` / `mcpListeners` / `grpcListeners` /
+`sqlListeners` merge over the top-level rules. Rule count is
+unlimited; a rule with no `entity`/`entities` applies to every
+entity. Unknown strategies and invalid options are rejected at
+config load.
+
+```yaml
+mask:
+  mode: strict
+  rules:
+    - {name: emails, entity: EMAIL_ADDRESS, strategy: hash, salt: {env: CURLIX_HASH_SALT}}
+    - {name: ssns, entity: US_SSN, strategy: partial}            # keep_last: 4 (default)
+    - {name: cards, entity: CREDIT_CARD, strategy: mask, mask_char: "#"}
+    - {name: phones, entity: PHONE_NUMBER, strategy: redact}
+```
+
+| Strategy | Options | Example (`123-45-6789`) |
+|---|---|---|
+| `redact` (default) | — | `[REDACTED:US_SSN]` |
+| `partial` | `keep_last` 0–64 (default 4), `mask_char` (default `*`) | `*******6789` |
+| `hash` | `salt` secret ref `{env:}`/`{file:}` (optional) | `sha256:<64 hex>` |
+| `mask` | `mask_char` single character (default `*`) | `***********` |
+
+`partial` fully masks values no longer than `keep_last`, so a
+short secret is never revealed whole. `hash` is deterministic
+(SHA-256, or HMAC-SHA-256 keyed by the salt) and one-way; the
+salt is a secret reference only, is applied in-process, and is
+never logged or sent to a remote anonymize service. Advanced
+spelling: `keepLast` / `maskChar` / `salt`.
+
 Your own Presidio (advanced schema, same file):
 
 ```yaml
@@ -302,7 +338,7 @@ Identity key DSN:
 | `listeners[i]: X does not apply to protocol Y` | Remove the field from that listener |
 | `listeners and targets both set` | Keep one |
 | `policy and agent.statementGate both set` | Keep one |
-| `mask.rules[i]: unsupported strategy` | Only `redact` is supported |
+| `mask.rules[i]: unsupported strategy` | Use `redact`, `partial`, `hash`, or `mask` |
 | `control_plane.url …` | https, host required, no credentials/fragment |
 | `control_plane.heartbeat_seconds … out of range` | Use 5..3600 |
 | `masking.llm.endpoint …` | http(s) URL with host, no credentials/fragment/metadata |
@@ -333,7 +369,10 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `mask.rules[].name` | string | optional | — | — |  |
 | `mask.rules[].entity` | string | optional | — | — |  |
 | `mask.rules[].entities` | list of string | optional | — | — |  |
-| `mask.rules[].strategy` | string | optional | — | — | redact (only supported strategy) |
+| `mask.rules[].strategy` | string | optional | redact | — | redact | partial | hash | mask |
+| `mask.rules[].keep_last` | int | optional | 4 | — | partial only, 0-64 |
+| `mask.rules[].mask_char` | string | optional | * | — | partial/mask, single character |
+| `mask.rules[].salt` | secret ref | optional | — | — | hash only, secret reference only |
 
 ### `policy`
 
@@ -746,6 +785,14 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `masking.anonymizeUrl` | string | optional | — | `CURLIX_AGENT_MASK_ANONYMIZE_URL` |  |
 | `masking.language` | string | optional | en | `CURLIX_AGENT_MASK_LANGUAGE` |  |
 | `masking.entities` | list of string | optional | — | `CURLIX_AGENT_MASK_ENTITIES` |  |
+| `masking.rules` | object/list | optional | — | — | same strategies as `mask.rules` |
+| `masking.rules[].name` | string | optional | — | — |  |
+| `masking.rules[].entity` | string | optional | — | — |  |
+| `masking.rules[].entities` | list of string | optional | — | — |  |
+| `masking.rules[].strategy` | string | optional | redact | — | redact | partial | hash | mask |
+| `masking.rules[].keepLast` | int | optional | 4 | — | partial only, 0-64 |
+| `masking.rules[].maskChar` | string | optional | * | — | partial/mask, single character |
+| `masking.rules[].salt` | secret ref | optional | — | — | hash only, secret reference only |
 | `masking.allowList` | list of string | optional | — | `CURLIX_AGENT_MASK_ALLOW_LIST` |  |
 | `masking.overlayFile` | string | optional | — | — |  |
 | `masking.recognizersFile` | string | optional | — | `CURLIX_AGENT_MASK_RECOGNIZERS_FILE` |  |
