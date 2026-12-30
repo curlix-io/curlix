@@ -9,5 +9,12 @@ agent:
   upstream: 127.0.0.1:5432
 masking:
   mode: strict
+  # Optional LLM labelling (proposals only, never redacts alone):
+  # llm:
+  #   endpoint: http://llm.internal:8080/complete
+  #   model: label-model-1
+  #   categories: [pii, secret, financial]
+  #   apiKey: {env: CURLIX_LLM_API_KEY}
+  #   minConfidence: 0.5
 env:
   CURLIX_AGENT_PII_OVERLAY: '{"email":"[REDACTED:EMAIL]"}'

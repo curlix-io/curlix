@@ -195,6 +195,24 @@ spec:
             - name: CURLIX_AGENT_MASK_ENTITIES
               value: {{ .Values.masking.entities | quote }}
             {{- end }}
+            {{- if .Values.masking.llm.endpoint }}
+            - name: CURLIX_AGENT_LABELLER_LLM_ENDPOINT
+              value: {{ .Values.masking.llm.endpoint | quote }}
+            - name: CURLIX_AGENT_LABELLER_LLM_CATEGORIES
+              value: {{ .Values.masking.llm.categories | quote }}
+            {{- if .Values.masking.llm.model }}
+            - name: CURLIX_AGENT_LABELLER_LLM_MODEL
+              value: {{ .Values.masking.llm.model | quote }}
+            {{- end }}
+            {{- if .Values.masking.llm.minConfidence }}
+            - name: CURLIX_AGENT_LABELLER_LLM_MIN_CONFIDENCE
+              value: {{ .Values.masking.llm.minConfidence | quote }}
+            {{- end }}
+            {{- if .Values.masking.llm.timeout }}
+            - name: CURLIX_AGENT_LABELLER_LLM_TIMEOUT
+              value: {{ .Values.masking.llm.timeout | quote }}
+            {{- end }}
+            {{- end }}
             - name: CURLIX_AGENT_PII_OVERLAY_URL
               value: {{ printf "%s/api/v1/my-access/native/pii-overlay" .Values.apiBaseUrl | quote }}
             - name: CURLIX_AGENT_MASKING_METRICS_URL

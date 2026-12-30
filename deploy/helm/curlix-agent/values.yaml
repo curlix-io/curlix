@@ -191,6 +191,16 @@ masking:
   enabled: true
   mode: best-effort # CURLIX_AGENT_MASK_MODE
   entities: "" # CURLIX_AGENT_MASK_ENTITIES — empty = all supported entity types
+  # LLM labelling (opt-in, proposals only — never redacts alone).
+  # Equivalent to masking.llm in curlix.yaml; docs/configuration.md.
+  llm:
+    endpoint: "" # CURLIX_AGENT_LABELLER_LLM_ENDPOINT — empty = off
+    model: "" # CURLIX_AGENT_LABELLER_LLM_MODEL
+    categories: "" # CURLIX_AGENT_LABELLER_LLM_CATEGORIES, comma-separated
+    minConfidence: "" # CURLIX_AGENT_LABELLER_LLM_MIN_CONFIDENCE, default 0.5
+    timeout: "" # CURLIX_AGENT_LABELLER_LLM_TIMEOUT, e.g. 10s
+    # API key: set CURLIX_AGENT_LABELLER_LLM_API_KEY via your secret
+    # store / extraEnv; never inline it in values.
   # Fleet (optional): set via control_plane: in curlix.yaml (docs/fleet.md);
   # carried internally as CURLIX_AGENT_FLEET. No Helm value: absent = standalone.
   analyzer:

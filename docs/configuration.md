@@ -128,6 +128,40 @@ The advanced per-listener form is under `agent:` in the nested YAML:
   `ORGANIZATION` for bundled in-process entity detection in free
   text ([entity-detection.md](entity-detection.md)).
 
+## LLM labelling (`masking.llm`, opt-in)
+
+First-class YAML for the LLM/NER labeller — no env escape hatch
+needed. Absent means off and nothing changes; writing the block
+enables it (`enabled: false` disables). The model only *proposes*
+labels for steward confirmation: proposals never redact on their
+own, and the deterministic masking/Safety Rules floor is unchanged.
+
+```yaml
+masking:
+  mode: strict
+  analyzeUrl: http://presidio-analyzer.internal:3000/analyze
+  anonymizeUrl: http://presidio-anonymizer.internal:3000/anonymize
+  entities: [EMAIL_ADDRESS, US_SSN, CREDIT_CARD, PERSON]
+  llm:
+    endpoint: http://llm.internal:8080/complete  # your model/gateway
+    model: label-model-1                          # optional
+    categories: [pii, secret, financial]          # required taxonomy
+    apiKey: {env: CURLIX_LLM_API_KEY}             # {env:}/{file:} only
+    minConfidence: 0.5                            # default 0.5, 0..1
+    timeout: 10s                                  # optional, max 5m
+```
+
+`endpoint` and `categories` are required when the block is set;
+`--validate` errors name the fix. Inline `apiKey` values are
+rejected. The endpoint is operator-configured — a private/customer
+endpoint is the intended deployment, like `analyzeUrl` — but
+cloud-metadata hosts and URL-embedded credentials are rejected.
+Env equivalents (`CURLIX_AGENT_LABELLER_LLM_ENDPOINT` / `_MODEL` /
+`_API_KEY` / `_CATEGORIES` / `_MIN_CONFIDENCE` / `_TIMEOUT`) still
+win over YAML by the precedence above. Sampled values go only to
+the endpoint you configure; keep it inside your network if samples
+must not leave it.
+
 The listener values carry tokens/passwords (secret refs in YAML), are treated as
 secrets, and are redacted in `config print`.
 
