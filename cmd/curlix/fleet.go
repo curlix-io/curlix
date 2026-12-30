@@ -47,13 +47,15 @@ func fleetListeners(cfg config.Agent, httpNames, mcpNames, sshNames []string) []
 	return out
 }
 
-// startFleet launches the outbound fleet client when the Sidecar
-// has a control_plane block. Absent block (or agent role) means
-// fully standalone: nothing starts. Enrollment/heartbeat failure
-// never stops the listeners (see fleet.Client.Run).
+// startFleet launches the outbound fleet client when a
+// control_plane block is configured, in both Sidecar and Agent
+// roles (the role is reported at enroll/heartbeat). Absent block
+// means fully standalone: nothing starts. Enrollment/heartbeat
+// failure never stops the listeners (see fleet.Client.Run).
 func startFleet(ctx context.Context, sidecar bool, cfg config.Agent, httpNames, mcpNames, sshNames []string, logger *slog.Logger) {
-	if !sidecar {
-		return
+	role := "agent"
+	if sidecar {
+		role = "sidecar"
 	}
 	settings, err := fleetConfig()
 	if err != nil {
@@ -77,11 +79,12 @@ func startFleet(ctx context.Context, sidecar bool, cfg config.Agent, httpNames, 
 	}
 	client := &fleet.Client{
 		Settings:  *settings,
+		Role:      role,
 		Version:   version,
 		Listeners: fleetListeners(cfg, httpNames, mcpNames, sshNames),
 		Floor:     floor,
 		Logger:    logger,
 	}
-	logger.Info("fleet: control_plane configured, enrolling outbound", "url", settings.URL, "name", settings.Name)
+	logger.Info("fleet: control_plane configured, enrolling outbound", "url", settings.URL, "name", settings.Name, "role", role)
 	go fleetRun(ctx, client)
 }

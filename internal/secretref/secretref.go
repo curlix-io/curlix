@@ -80,8 +80,24 @@ var (
 	resolveVaultRef          = resolveVaultSecret
 )
 
+// Injectable AWS seams for tests; production uses the default
+// credential chain and real service clients.
+var (
+	loadAWSConfig = awsconfig.LoadDefaultConfig
+	newSSMClient  = func(cfg aws.Config) ssmAPI { return ssm.NewFromConfig(cfg) }
+	newSMClient   = func(cfg aws.Config) smAPI { return secretsmanager.NewFromConfig(cfg) }
+)
+
+type ssmAPI interface {
+	GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error)
+}
+
+type smAPI interface {
+	GetSecretValue(context.Context, *secretsmanager.GetSecretValueInput, ...func(*secretsmanager.Options)) (*secretsmanager.GetSecretValueOutput, error)
+}
+
 func awsConfig(ctx context.Context) (aws.Config, error) {
-	return awsconfig.LoadDefaultConfig(ctx)
+	return loadAWSConfig(ctx)
 }
 
 func resolveSSMParameter(ctx context.Context, ref string) (string, error) {
@@ -90,7 +106,7 @@ func resolveSSMParameter(ctx context.Context, ref string) (string, error) {
 		return "", fmt.Errorf("load AWS config for SSM secret reference: %w", err)
 	}
 	withDecryption := true
-	out, err := ssm.NewFromConfig(cfg).GetParameter(ctx, &ssm.GetParameterInput{
+	out, err := newSSMClient(cfg).GetParameter(ctx, &ssm.GetParameterInput{
 		Name: &ref, WithDecryption: &withDecryption,
 	})
 	if err != nil {
@@ -108,7 +124,7 @@ func resolveSecretsManagerSecret(ctx context.Context, ref string) (string, error
 	if err != nil {
 		return "", fmt.Errorf("load AWS config for Secrets Manager reference: %w", err)
 	}
-	out, err := secretsmanager.NewFromConfig(cfg).GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{
+	out, err := newSMClient(cfg).GetSecretValue(ctx, &secretsmanager.GetSecretValueInput{
 		SecretId: &name,
 	})
 	if err != nil {
@@ -262,10 +278,9 @@ func Resolve(ctx context.Context, kind, ref string) (string, error) {
 		return resolveSSMRef(ctx, ref)
 	case "secretsManager":
 		return resolveSecretsManagerRef(ctx, ref)
-	case "vault":
+	default: // "vault"; Validate above rejected every other kind.
 		return resolveVaultRef(ctx, ref)
 	}
-	return "", fmt.Errorf("unknown secret reference kind %q", kind)
 }
 
 // ParseCentralRef parses the central/console reference grammar:

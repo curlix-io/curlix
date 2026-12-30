@@ -29,6 +29,7 @@ import (
 type Local struct {
 	minLen        int
 	anonymizers   map[string]any
+	anonExplicit  bool
 	allowList     []string
 	allowMatch    AllowListMatch
 	metrics       MetricsRecorder
@@ -37,6 +38,7 @@ type Local struct {
 	nerDetector   ner.Detector
 	nerOff        bool
 	nerFailClosed bool
+	noDefault     bool
 	state         atomic.Pointer[localState]
 }
 
@@ -77,6 +79,10 @@ type LocalConfig struct {
 	NERDetector   ner.Detector
 	NEROff        bool
 	NERFailClosed bool
+	// NoDefaultEntities builds an empty local floor (no default set):
+	// only central-added masking applies. Used when local mode is
+	// off but central policy must still tighten over it.
+	NoDefaultEntities bool
 }
 
 func NewLocal(cfg LocalConfig) *Local {
@@ -93,12 +99,13 @@ func NewLocal(cfg LocalConfig) *Local {
 		allowMatch = AllowListMatchExact
 	}
 	l := &Local{
-		minLen: minLen, anonymizers: anonymizers, allowList: cfg.AllowList,
+		minLen: minLen, anonymizers: anonymizers, anonExplicit: len(cfg.Anonymizers) > 0, allowList: cfg.AllowList,
 		allowMatch: allowMatch, metrics: cfg.Metrics, connectionKey: cfg.ConnectionKey,
 		ignored:     cfg.Ignored,
 		nerDetector: cfg.NERDetector, nerOff: cfg.NEROff, nerFailClosed: cfg.NERFailClosed,
+		noDefault: cfg.NoDefaultEntities,
 	}
-	l.state.Store(buildLocalState(cfg.AdHocRecognizers, cfg.Entities, cfg.Ignored))
+	l.state.Store(buildLocalStateMode(cfg.AdHocRecognizers, cfg.Entities, cfg.Ignored, cfg.NoDefaultEntities))
 	return l
 }
 
@@ -109,15 +116,23 @@ func (l *Local) Enabled() bool { return true }
 // ReplaceConfig hot-swaps entities + custom recognizers from the control
 // plane, mirroring Remote.ReplaceConfig. Empty entities = default set.
 func (l *Local) ReplaceConfig(recognizers []any, entities []string, _ float64) {
-	l.state.Store(buildLocalState(recognizers, entities, l.ignored))
+	l.state.Store(buildLocalStateMode(recognizers, entities, l.ignored, l.noDefault))
 }
 
 func buildLocalState(recognizers []any, entities, ignored []string) *localState {
+	return buildLocalStateMode(recognizers, entities, ignored, false)
+}
+
+func buildLocalStateMode(recognizers []any, entities, ignored []string, noDefault bool) *localState {
 	st := &localState{entities: map[string]bool{}, ignored: map[string]bool{}}
 	for _, e := range normalizeEntities(ignored) {
 		st.ignored[e] = true
 	}
-	for _, e := range SubtractIgnored(entities, ignored) {
+	effective := SubtractIgnored(entities, ignored)
+	if noDefault && len(normalizeEntities(entities)) == 0 {
+		effective = nil
+	}
+	for _, e := range effective {
 		st.entities[e] = true
 	}
 	for _, raw := range recognizers {
@@ -339,12 +354,23 @@ var embeddedNER = &ner.Embedded{}
 
 // entityEnabled unions the local entity set with the fleet overlay
 // (central config can only add mask entities, never remove local
-// ones). No overlay applied = local set only.
-func entityEnabled(st *localState, entity string) bool {
+// ones). No overlay applied = local set only. Central
+// ignored_entities suppress only central-added entities: an entity
+// in the local floor stays enabled.
+func (l *Local) entityEnabled(st *localState, entity string) bool {
 	if st.ignored[entity] {
 		return false // explicit operator subtraction wins, fleet included
 	}
-	return st.entities[entity] || fleet.HasMaskEntity(entity)
+	if st.entities[entity] {
+		return true
+	}
+	if !centralEntities(l.connectionKey)[entity] && !fleet.HasMaskEntity(entity) {
+		return false
+	}
+	if compiled, ok := centralCompiled(); ok && compiled.Ignored[entity] {
+		return false
+	}
+	return true
 }
 
 func (l *Local) detect(text string) []detectedSpan {
@@ -359,7 +385,7 @@ func (l *Local) detectErr(text string) ([]detectedSpan, error) {
 	}
 	var spans []detectedSpan
 	for _, d := range localDetectors {
-		if !entityEnabled(st, d.entity) {
+		if !l.entityEnabled(st, d.entity) {
 			continue
 		}
 		for _, loc := range d.re.FindAllStringSubmatchIndex(text, -1) {
@@ -375,6 +401,9 @@ func (l *Local) detectErr(text string) ([]detectedSpan, error) {
 			if l.allowed(v) {
 				continue
 			}
+			if centralSuppressed(d.entity, v, st.entities[d.entity]) {
+				continue
+			}
 			spans = append(spans, detectedSpan{EntityType: d.entity, Start: start, End: end, Score: 0.9})
 		}
 	}
@@ -382,13 +411,13 @@ func (l *Local) detectErr(text string) ([]detectedSpan, error) {
 		if st.ignored[cr.entity] {
 			continue
 		}
-		if len(st.entities) > 0 && !entityEnabled(st, cr.entity) && len(cr.patterns) == 0 {
+		if len(st.entities) > 0 && !l.entityEnabled(st, cr.entity) && len(cr.patterns) == 0 {
 			continue
 		}
 		for _, re := range cr.patterns {
 			for _, loc := range re.FindAllStringIndex(text, -1) {
 				v := text[loc[0]:loc[1]]
-				if v == "" || l.allowed(v) {
+				if v == "" || l.allowed(v) || centralSuppressed(cr.entity, v, st.entities[cr.entity]) {
 					continue
 				}
 				spans = append(spans, detectedSpan{EntityType: cr.entity, Start: loc[0], End: loc[1], Score: 0.85})
@@ -404,7 +433,9 @@ func (l *Local) detectErr(text string) ([]detectedSpan, error) {
 					break
 				}
 				start := from + i
-				spans = append(spans, detectedSpan{EntityType: cr.entity, Start: start, End: start + len(deny), Score: 1})
+				if !centralSuppressed(cr.entity, deny, st.entities[cr.entity]) {
+					spans = append(spans, detectedSpan{EntityType: cr.entity, Start: start, End: start + len(deny), Score: 1})
+				}
 				from = start + len(deny)
 			}
 		}
@@ -414,42 +445,33 @@ func (l *Local) detectErr(text string) ([]detectedSpan, error) {
 	// NERFailClosed runs the detector even when no NER entity is
 	// enabled, so an unavailable configured model blocks eligible
 	// values instead of silently degrading to no detection.
-	if !l.nerOff && (l.nerFailClosed || entityEnabled(st, ner.Person) || entityEnabled(st, ner.Location) || entityEnabled(st, ner.Organization)) {
+	centralNER := false
+	if compiled, ok := centralCompiled(); ok && compiled.Config.NEREnabled {
+		centralNER = true
+	}
+	if (!l.nerOff || centralNER) && (l.nerFailClosed || l.entityEnabled(st, ner.Person) || l.entityEnabled(st, ner.Location) || l.entityEnabled(st, ner.Organization)) {
 		detector := l.nerDetector
 		if detector == nil {
 			detector = embeddedNER
 		}
-		nerSpans, err := ner.Guard(detector, l.nerFailClosed, text)
+		nerSpans, err := ner.Guard(detector, l.nerFailClosed || centralStrict(l.connectionKey), text)
 		if err != nil {
 			return nil, ErrMaskerUnavailable
 		}
 		for _, ns := range nerSpans {
-			if !entityEnabled(st, ns.Entity) || ns.Start < 0 || ns.End > len(text) || ns.Start >= ns.End {
+			if !l.entityEnabled(st, ns.Entity) || ns.Start < 0 || ns.End > len(text) || ns.Start >= ns.End {
 				continue
 			}
-			if l.allowed(text[ns.Start:ns.End]) {
+			if l.allowed(text[ns.Start:ns.End]) || centralSuppressed(ns.Entity, text[ns.Start:ns.End], st.entities[ns.Entity]) {
 				continue
 			}
 			spans = append(spans, detectedSpan{EntityType: ns.Entity, Start: ns.Start, End: ns.End, Score: ns.Score})
 		}
 	}
-	// Earliest first; on overlap keep the longer span.
-	sort.SliceStable(spans, func(i, j int) bool {
-		if spans[i].Start != spans[j].Start {
-			return spans[i].Start < spans[j].Start
-		}
-		return spans[i].End > spans[j].End
-	})
-	out := spans[:0]
-	end := -1
-	for _, s := range spans {
-		if s.Start < end {
-			continue
-		}
-		out = append(out, s)
-		end = s.End
-	}
-	return out, nil
+	// Central recognizers run in-process; their entities are
+	// central-added unless also in the local floor.
+	spans = append(spans, centralRecognizerSpans(text, st.entities)...)
+	return mergeSpans(spans), nil
 }
 
 // DetectEntities reports every entity type found in text, sorted,
@@ -491,7 +513,7 @@ func (l *Local) Detect(_ context.Context, text string) (string, float64, bool) {
 }
 
 func (l *Local) replacement(entity, value string) string {
-	return applyAnonymizerOp(l.anonymizers, entity, value)
+	return replacementWithCentral(l.anonymizers, l.anonExplicit, l.connectionKey, entity, value)
 }
 
 // MaskRow masks eligible free-text values in-process. Column/mandatory rules
@@ -499,8 +521,13 @@ func (l *Local) replacement(entity, value string) string {
 // never sent to any detector, local or remote.
 func (l *Local) MaskRow(_ context.Context, cols []Column, row [][]byte) ([][]byte, error) {
 	st := l.state.Load()
+	mandatory := maskMandatoryColumns(l.connectionKey, cols, row)
+	strict := centralStrict(l.connectionKey)
 	for i := range row {
-		if i >= len(cols) || row[i] == nil || !cols[i].Text || !cols[i].FreeText || len(row[i]) < l.minLen {
+		if mandatory[i] {
+			continue
+		}
+		if i >= len(cols) || row[i] == nil || !cols[i].Text || !cols[i].FreeText || (len(row[i]) < l.minLen && !strict) {
 			continue
 		}
 		if st != nil && st.compileErr {
@@ -538,7 +565,7 @@ func (l *Local) MaskRow(_ context.Context, cols []Column, row [][]byte) ([][]byt
 // responses). A recognizer compile error fails closed with
 // ErrMaskerUnavailable rather than returning the text unmasked.
 func (l *Local) MaskText(text string) (string, error) {
-	if len(text) < l.minLen {
+	if len(text) < l.minLen && !centralStrict(l.connectionKey) {
 		return text, nil
 	}
 	if st := l.state.Load(); st != nil && st.compileErr {
