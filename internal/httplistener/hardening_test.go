@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"testing"
 	"time"
@@ -18,7 +19,7 @@ func TestRunServerTimeouts(t *testing.T) {
 	orig := listenAndServe
 	defer func() { listenAndServe = orig }()
 	var got *http.Server
-	listenAndServe = func(srv *http.Server) error {
+	listenAndServe = func(srv *http.Server, _ net.Listener) error {
 		got = srv
 		return errors.New("stop")
 	}

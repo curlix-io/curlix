@@ -110,9 +110,28 @@ func RunK8sAPIListener(ctx context.Context, cfg config.NativeProxy, logger *slog
 	if logger == nil {
 		logger = slog.Default()
 	}
-	clientTLS, err := k8sAPIListenerClientTLS(ctx, cfg, logger)
+	if cfg.ListenerOptionsErr != nil {
+		return cfg.ListenerOptionsErr
+	}
+	opts := cfg.ListenerOptions[cfg.K8sListenerName]
+	if cfg.K8sListenerName == "" {
+		opts = cfg.ListenerOptions["kubernetes"]
+	}
+	if opts.IdentityHeader != "" || opts.CallerTokenHeader != "" || len(opts.PassthroughUsers) > 0 {
+		return fmt.Errorf("k8s API listener: identity_header/caller_token header/passthrough_users apply to http/mcp listeners only")
+	}
+	// downstream_tls on the listener is an alternative cert source
+	// to the client_tls_* settings; when set it wins and the pair is
+	// loaded exactly once, here.
+	clientTLS, err := opts.ValidateAndTLS(cfg.K8sAPIListenAddr)
 	if err != nil {
 		return fmt.Errorf("k8s API listener: %w", err)
+	}
+	if opts.DownstreamTLS == nil {
+		clientTLS, err = k8sAPIListenerClientTLS(ctx, cfg, logger)
+		if err != nil {
+			return fmt.Errorf("k8s API listener: %w", err)
+		}
 	}
 	resolver := NewHTTPK8sCredentialResolver(cfg)
 	if resolver == nil {
@@ -123,7 +142,7 @@ func RunK8sAPIListener(ctx context.Context, cfg config.NativeProxy, logger *slog
 		upstreamAddr = "kubernetes.default.svc:443"
 	}
 
-	ln, err := listenTCP("tcp", cfg.K8sAPIListenAddr)
+	ln, err := bindListener(opts, cfg.K8sAPIListenAddr)
 	if err != nil {
 		return fmt.Errorf("k8s API listener: %w", err)
 	}

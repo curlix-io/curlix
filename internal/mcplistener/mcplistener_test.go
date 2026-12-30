@@ -774,8 +774,21 @@ func TestRunShutdownPaths(t *testing.T) {
 	audit := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	origListen, origTimeout := listenAndServe, shutdownTimeout
 	defer func() { listenAndServe, shutdownTimeout = origListen, origTimeout }()
+	// Serve fails on its own, before any ctx cancellation: Run
+	// surfaces that error directly.
+	listenAndServe = func(*http.Server, net.Listener) error { return errors.New("serve failed early") }
+	earlyCfg := baseConfig("https://tools.internal/mcp")
+	earlyCfg.Listen = "127.0.0.1:0"
+	earlySrv, err := New(earlyCfg, Options{Audit: audit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := earlySrv.Run(context.Background()); err == nil ||
+		!strings.Contains(err.Error(), "serve failed early") {
+		t.Fatalf("early serve error: %v", err)
+	}
 	release := make(chan struct{})
-	listenAndServe = func(*http.Server) error { <-release; return errors.New("serve boom") }
+	listenAndServe = func(*http.Server, net.Listener) error { <-release; return errors.New("serve boom") }
 	cfg := baseConfig("https://tools.internal/mcp")
 	srv, err := New(cfg, Options{Audit: audit})
 	if err != nil {

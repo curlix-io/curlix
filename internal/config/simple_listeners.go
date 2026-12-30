@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/curlix-io/curlix/internal/listeneropts"
 	"github.com/curlix-io/curlix/internal/safetyrules"
 )
 
@@ -27,9 +28,9 @@ type simpleListener struct {
 	Upstream string `yaml:"upstream"`
 
 	// http + mcp
-	CallerName    string     `yaml:"caller_name"`
-	CallerToken   *secretRef `yaml:"caller_token"`
-	UpstreamToken *secretRef `yaml:"upstream_token"`
+	CallerName    string          `yaml:"caller_name"`
+	CallerToken   *callerTokenRef `yaml:"caller_token"`
+	UpstreamToken *secretRef      `yaml:"upstream_token"`
 	// http
 	ReadOnly     *bool    `yaml:"read_only"`
 	WriteAction  string   `yaml:"write_action"` // block (default) | hold | allow
@@ -59,6 +60,16 @@ type simpleListener struct {
 	// analyzer_trigger overrides analyzer.trigger for this listener
 	// (any protocol); requires an enabled analyzer: block.
 	AnalyzerTrigger *analyzerTriggerYAML `yaml:"analyzer_trigger"`
+
+	// Shared per-listener knobs (every protocol; see
+	// docs/configuration.md listener table). identity_header and
+	// passthrough_users apply to http/mcp only.
+	MaxConns         *int               `yaml:"max_conns"` // default 200, -1 unlimited
+	IdleTimeout      string             `yaml:"idle_timeout"`
+	Network          string             `yaml:"network"` // tcp (default) | unix
+	DownstreamTLS    *downstreamTLSYAML `yaml:"downstream_tls"`
+	IdentityHeader   string             `yaml:"identity_header"`
+	PassthroughUsers []string           `yaml:"passthrough_users"`
 }
 
 // simpleShared is the mask:/policy: state every simple listener shares.
@@ -119,12 +130,13 @@ func (l simpleListener) fieldSet() map[string]bool {
 		"approver_listen": l.ApproverListen != "", "credential_exchange_url": l.CredentialExchangeURL != "",
 		"client_tls_self_signed": l.ClientTLSSelfSigned != nil,
 		"client_tls_cert_file":   l.ClientTLSCertFile != "", "client_tls_key_file": l.ClientTLSKeyFile != "",
+		"identity_header": l.IdentityHeader != "", "passthrough_users": len(l.PassthroughUsers) > 0,
 	}
 }
 
 var simpleAllowedFields = map[string][]string{
-	"http":       {"caller_name", "caller_token", "upstream_token", "read_only", "write_action", "allowed_paths", "blocked_paths", "deny_words"},
-	"mcp":        {"caller_name", "caller_token", "upstream_token", "allow_tools", "hold_tools", "block_tools"},
+	"http":       {"caller_name", "caller_token", "upstream_token", "read_only", "write_action", "allowed_paths", "blocked_paths", "deny_words", "identity_header", "passthrough_users"},
+	"mcp":        {"caller_name", "caller_token", "upstream_token", "allow_tools", "hold_tools", "block_tools", "identity_header", "passthrough_users"},
 	"ssh":        {"caller_name", "upstream_user", "upstream_password", "upstream_key_file", "upstream_host_key", "host_key_file", "caller_password", "authorized_keys", "blocked_patterns", "hold_patterns", "approver_listen"},
 	"kubernetes": {"credential_exchange_url", "client_tls_self_signed", "client_tls_cert_file", "client_tls_key_file"},
 }
@@ -178,6 +190,60 @@ func (sh simpleShared) analyzer() map[string]any {
 	return a
 }
 
+// listenerOptions resolves this entry's shared knobs, failing closed
+// on any invalid cap/timeout/network/TLS/header combination.
+func (l simpleListener) listenerOptions(src, protocol string) (listeneropts.Options, error) {
+	opts := listeneropts.Options{
+		MaxConns: l.MaxConns, IdleTimeout: l.IdleTimeout, Network: l.Network,
+		IdentityHeader: l.IdentityHeader, PassthroughUsers: l.PassthroughUsers,
+	}
+	if l.CallerToken != nil {
+		opts.CallerTokenHeader = l.CallerToken.Header
+	}
+	if l.DownstreamTLS != nil {
+		if protocol == "kubernetes" && ((l.ClientTLSSelfSigned != nil && *l.ClientTLSSelfSigned) ||
+			l.ClientTLSCertFile != "" || l.ClientTLSKeyFile != "") {
+			return opts, fmt.Errorf("%s: set only one of downstream_tls or client_tls_* for protocol kubernetes", src)
+		}
+		if protocol == "ssh" {
+			return opts, fmt.Errorf("%s: downstream_tls does not apply to protocol ssh (SSH is already encrypted; remove it)", src)
+		}
+		tls, err := resolveDownstreamTLS(l.DownstreamTLS.Cert, l.DownstreamTLS.Key,
+			l.DownstreamTLS.CertFile, l.DownstreamTLS.KeyFile, src+".downstream_tls")
+		if err != nil {
+			return opts, err
+		}
+		opts.DownstreamTLS = tls
+	}
+	if err := opts.Validate(l.Listen); err != nil {
+		return opts, fmt.Errorf("%s: %w", src, err)
+	}
+	return opts, nil
+}
+
+// optsSet reports whether any shared knob was configured, so default
+// listeners do not grow a listener-options entry.
+func optsSet(o listeneropts.Options) bool {
+	return o.MaxConns != nil || o.IdleTimeout != "" || o.Network != "" ||
+		o.DownstreamTLS != nil || o.IdentityHeader != "" ||
+		o.CallerTokenHeader != "" || len(o.PassthroughUsers) > 0
+}
+
+// mergeOpts flattens opts into a listener JSON entry (maxConns,
+// idleTimeout, network, downstreamTls, identityHeader,
+// callerTokenHeader, passthroughUsers).
+func mergeOpts(entry map[string]any, opts listeneropts.Options) {
+	if !optsSet(opts) {
+		return
+	}
+	b, _ := json.Marshal(opts)
+	var flat map[string]any
+	_ = json.Unmarshal(b, &flat)
+	for k, v := range flat {
+		entry[k] = v
+	}
+}
+
 // translateSimpleListeners resolves the unified listeners: list onto
 // the same env values the advanced sections produce, so one Sidecar
 // process binds databases, HTTP, MCP, SSH, and Kubernetes together.
@@ -218,6 +284,7 @@ func translateSimpleListeners(cfg nestedConfig, set func(key, value, source stri
 	seenName := map[string]int{}
 	var targets []map[string]string
 	var httpList, mcpList, sshList []map[string]any
+	listenerOptions := map[string]listeneropts.Options{}
 	dbSeeded, k8sSeen := false, false
 	for i, l := range cfg.Listeners {
 		protocol := strings.ToLower(strings.TrimSpace(l.Protocol))
@@ -248,6 +315,10 @@ func translateSimpleListeners(cfg nestedConfig, set func(key, value, source stri
 			return err
 		}
 		src := fmt.Sprintf("listeners[%d]", i)
+		opts, err := l.listenerOptions(src, protocol)
+		if err != nil {
+			return err
+		}
 		callerName := l.CallerName
 		if callerName == "" {
 			callerName = "caller"
@@ -255,6 +326,9 @@ func translateSimpleListeners(cfg nestedConfig, set func(key, value, source stri
 		switch protocol {
 		case "postgres", "mysql", "mongodb", "mongo", "mssql", "snowflake":
 			targets = append(targets, map[string]string{"name": name, "addr": l.Upstream, "db_type": protocol, "listen": l.Listen})
+			if optsSet(opts) {
+				listenerOptions[name] = opts
+			}
 			if !dbSeeded {
 				dbSeeded = true
 				for _, pair := range [][2]string{
@@ -274,7 +348,7 @@ func translateSimpleListeners(cfg nestedConfig, set func(key, value, source stri
 			if u, err := url.Parse(l.Upstream); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 				return fmt.Errorf("%s: upstream %q must be an http(s) URL without embedded credentials", src, l.Upstream)
 			}
-			callerToken, err := resolveRef(l.CallerToken, src+".caller_token")
+			callerToken, err := l.CallerToken.resolve(src + ".caller_token")
 			if err != nil {
 				return err
 			}
@@ -287,6 +361,7 @@ func translateSimpleListeners(cfg nestedConfig, set func(key, value, source stri
 				"callers": []map[string]any{{"name": callerName, "token": callerToken}},
 				"masking": sh.masking(), "analyzer": sh.analyzer(),
 			}
+			mergeOpts(entry, opts)
 			if upstreamToken != "" {
 				entry["upstreamToken"] = upstreamToken
 			}
@@ -383,6 +458,7 @@ func translateSimpleListeners(cfg nestedConfig, set func(key, value, source stri
 				"upstreamUser": l.UpstreamUser, "upstreamHostKey": l.UpstreamHostKey,
 				"callers": []map[string]any{caller},
 			}
+			mergeOpts(entry, opts)
 			if upstreamPassword != "" {
 				entry["upstreamPassword"] = upstreamPassword
 			}
@@ -426,11 +502,20 @@ func translateSimpleListeners(cfg nestedConfig, set func(key, value, source stri
 				return fmt.Errorf("%s: protocol kubernetes needs credential_exchange_url (session token exchange; no unauthenticated API access)", src)
 			}
 			selfSigned := l.ClientTLSSelfSigned != nil && *l.ClientTLSSelfSigned
-			if !selfSigned && (l.ClientTLSCertFile == "" || l.ClientTLSKeyFile == "") {
-				return fmt.Errorf("%s: protocol kubernetes needs client_tls_cert_file + client_tls_key_file, or client_tls_self_signed: true", src)
+			// downstream_tls + client_tls_* together was already
+			// rejected in listenerOptions above.
+			if opts.DownstreamTLS == nil && !selfSigned && (l.ClientTLSCertFile == "" || l.ClientTLSKeyFile == "") {
+				return fmt.Errorf("%s: protocol kubernetes needs downstream_tls, client_tls_cert_file + client_tls_key_file, or client_tls_self_signed: true", src)
+			}
+			if optsSet(opts) {
+				// The k8s engine terminates downstream TLS itself;
+				// opts carry cap/idle/network plus the TLS pair it
+				// must use (see RunK8sAPIListener).
+				listenerOptions[name] = opts
 			}
 			for _, pair := range [][2]string{
 				{"CURLIX_AGENT_K8S_API_LISTEN_ADDR", l.Listen},
+				{"CURLIX_AGENT_K8S_LISTENER_NAME", name},
 				{"CURLIX_AGENT_K8S_API_UPSTREAM_ADDR", l.Upstream},
 				{"CURLIX_AGENT_K8S_CREDENTIAL_EXCHANGE_URL", l.CredentialExchangeURL},
 				{"CURLIX_AGENT_K8S_CLIENT_TLS_CERT_FILE", l.ClientTLSCertFile},
@@ -449,6 +534,10 @@ func translateSimpleListeners(cfg nestedConfig, set func(key, value, source stri
 	if len(targets) > 0 {
 		b, _ := json.Marshal(targets)
 		_ = set("CURLIX_AGENT_TARGETS", string(b), "listeners")
+	}
+	if len(listenerOptions) > 0 {
+		b, _ := json.Marshal(listenerOptions)
+		_ = set(ListenerOptionsEnvKey, string(b), "listeners")
 	}
 	for _, group := range []struct {
 		key  string

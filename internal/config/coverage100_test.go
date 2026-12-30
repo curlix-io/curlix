@@ -310,14 +310,17 @@ agent:
 		}
 	}
 	// Each secret ref position surfaces its own resolution error.
-	badRefs := map[string]string{
-		"upstream token": "agent:\n  httpListeners:\n    - name: a\n      upstreamToken: {env: CURLIX_TEST_UNSET_XYZ}\n",
-		"approver token": "agent:\n  httpListeners:\n    - name: a\n      approverToken: {env: CURLIX_TEST_UNSET_XYZ}\n",
-		"caller token":   "agent:\n  httpListeners:\n    - name: a\n      callers:\n        - name: c\n          token: {env: CURLIX_TEST_UNSET_XYZ}\n",
+	// Each listener is otherwise complete (listen + upstream) so
+	// validation passes and the named secret ref is the failure.
+	badRefs := map[string]struct{ raw, want string }{
+		"upstream token": {"agent:\n  httpListeners:\n    - name: a\n      listen: 127.0.0.1:18080\n      upstream: https://api.internal\n      upstreamToken: {env: CURLIX_TEST_UNSET_XYZ}\n", "upstreamToken"},
+		"approver token": {"agent:\n  httpListeners:\n    - name: a\n      listen: 127.0.0.1:18080\n      upstream: https://api.internal\n      approverToken: {env: CURLIX_TEST_UNSET_XYZ}\n", "approverToken"},
+		"caller token":   {"agent:\n  httpListeners:\n    - name: a\n      listen: 127.0.0.1:18080\n      upstream: https://api.internal\n      callers:\n        - name: c\n          token: {env: CURLIX_TEST_UNSET_XYZ}\n", "callers[0].token"},
 	}
-	for name, raw := range badRefs {
-		if _, _, _, err := ParseConfigYAML([]byte(raw)); err == nil {
-			t.Errorf("%s: expected secret error", name)
+	for name, tc := range badRefs {
+		if _, _, _, err := ParseConfigYAML([]byte(tc.raw)); err == nil ||
+			!strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: expected secret error naming %s, got %v", name, tc.want, err)
 		}
 	}
 }
