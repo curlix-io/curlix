@@ -99,3 +99,17 @@ or data store. A threat model without a negative test is a hypothesis.
 | Negative test proving each mitigation | `internal/config/llm_yaml_test.go`: inline key, metadata host, embedded credentials, bad scheme/confidence/timeout, missing endpoint/categories rejected; absent/disabled wires nothing |
 | Residual risk + owner | Samples go to the endpoint the operator configures; a public model API means samples leave the network — owner: operator (keep the endpoint internal for residency). Model quality affects proposal quality only, not enforcement |
 | Rollback / kill switch | Remove `masking.llm` (or `enabled: false`) and restart: labeller LLM wiring gone, masking unchanged |
+
+## Model risk analyzer config (`analyzer:`, opt-in)
+
+| Field | Answer |
+|---|---|
+| Feature / change | First-class `analyzer:` YAML (provider/model/endpoint/api_key ref/timeout/max_calls/rate_limit/cache/fail_open/actions/trigger, per-listener `analyzer_trigger`) resolved to `CURLIX_AGENT_ANALYZER`; decision/budget primitives in `internal/analyzer` |
+| Assets | Statement/call metadata sent for scoring, analyzer API key, hold/block decisions |
+| Trust boundaries crossed | Sidecar/Agent → operator-configured model endpoint (outbound, once listener invocation lands); model response → risk advice only |
+| Attacker capabilities assumed | Malicious/compromised model endpoint, prompt injection via statement text, operator misconfiguration pointing at an unintended host, cost exhaustion via call volume |
+| Abuse cases | SSRF to cloud-metadata/internal services via endpoint; API key leakage in YAML/logs; model advice loosening a deterministic hold/block; slow/unavailable model silently allowing calls; unbounded model spend |
+| Mitigations in code | Opt-in only (absent = no behavior change); no hosted default — provider/model/explicit endpoint required; api_key `{env:}`/`{file:}` ref only, inline rejected, never inside the resolved JSON or logged; URL credentials/fragment and cloud-metadata hosts rejected; `Actions.Decide` takes the stricter of floor and model action (never lowers); `fail_open` defaults false so model errors block; timeout capped at 5m, `max_calls`/`rate_limit`/`cache` bound cost via `analyzer.Limiter`; trigger `exclude` wins; listener trigger without an enabled block is a startup error |
+| Negative test proving each mitigation | `internal/config/analyzer_yaml_test.go` (inline key, metadata host, embedded credentials, missing provider/model/endpoint, bad action/rate/cache/glob, inverted actions, trigger without block rejected; absent/disabled wires nothing) and `internal/analyzer/actions_test.go` (floor never lowered, fail-closed default, exclude wins, budget/cache caps) |
+| Residual risk + owner | Listener invocation of the model call is staged, not yet enabled: no statement leaves the process because of this block. When wired, statements go to the endpoint the operator configures — owner: operator (keep it customer-side for residency). Model quality affects advice only, never the floor |
+| Rollback / kill switch | Remove `analyzer:` (or `enabled: false`) and restart: resolved block gone, deterministic floor unchanged |

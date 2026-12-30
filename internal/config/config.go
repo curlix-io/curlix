@@ -322,6 +322,12 @@ type NativeProxy struct {
 	// (CURLIX_AGENT_STATEMENT_GATE / agent.statementGate); empty disables.
 	StatementGateJSON string
 
+	// AnalyzerJSON is the resolved analyzer: block
+	// (CURLIX_AGENT_ANALYZER); empty disables model risk scoring.
+	// AnalyzerAPIKey is its secret-ref key, never inside the JSON.
+	AnalyzerJSON   string
+	AnalyzerAPIKey string
+
 	// RecordingJSON is the session-recording config JSON
 	// (CURLIX_AGENT_RECORDING / agent.recording); empty disables.
 	RecordingJSON string
@@ -457,6 +463,8 @@ func LoadNativeProxy() NativeProxy {
 		SpireSocketPath: env("CURLIX_AGENT_SPIRE_SOCKET_PATH", ""),
 
 		StatementGateJSON:     env("CURLIX_AGENT_STATEMENT_GATE", ""),
+		AnalyzerJSON:          env("CURLIX_AGENT_ANALYZER", ""),
+		AnalyzerAPIKey:        env("CURLIX_AGENT_ANALYZER_API_KEY", ""),
 		RecordingJSON:         env("CURLIX_AGENT_RECORDING", ""),
 		SessionReplayEnabled:  truthy(env("CURLIX_AGENT_SESSION_REPLAY_ENABLED", "")),
 		SessionReplayMaxBytes: atoiDefault(env("CURLIX_AGENT_SESSION_REPLAY_MAX_BYTES", ""), 5<<20),

@@ -222,6 +222,10 @@ spec:
                    directly (see secret.yaml's CURLIX_AGENT_TOKEN comment), which is already set from
                    connection.agentKey above. */ -}}
             {{- end }}
+            {{- if .Values.masking.riskAnalyzer.json }}
+            - name: CURLIX_AGENT_ANALYZER
+              value: {{ .Values.masking.riskAnalyzer.json | quote }}
+            {{- end }}
             - name: CURLIX_AGENT_SESSION_REPLAY_ENABLED
               value: {{ .Values.sessionReplayEnabled | quote }}
             {{- if .Values.connection.skipServerCertVerification }}

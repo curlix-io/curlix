@@ -6,6 +6,8 @@ package config
 // TestKnownEnvKeysCoverCallSites test fails if a call site is missing here.
 var knownEnvKeys = []string{
 	"CURLIX_AGENT_AGENT_ID",
+	"CURLIX_AGENT_ANALYZER",
+	"CURLIX_AGENT_ANALYZER_API_KEY",
 	"CURLIX_AGENT_CA_BUNDLE_FILE",
 	"CURLIX_AGENT_CA_BUNDLE_PEM",
 	"CURLIX_AGENT_CA_CERT_FILE",
