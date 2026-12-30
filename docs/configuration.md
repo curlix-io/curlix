@@ -1,20 +1,56 @@
-# Curlix configuration
+# Curlix configuration reference
 
-One binary, `curlix`, three roles. **Sidecar is the default**
-([sidecar.md](sidecar.md)):
+Every option in `curlix.yaml`, in one place. One binary, `curlix`,
+three roles. **Sidecar is the default** ([sidecar.md](sidecar.md)):
 
-- **Sidecar** (`curlix sidecar --config curlix.yaml`) — one binary next
-  to the resource; local listeners, Safety Rules, masking, and local
-  approvals inline. No Gateway, control plane, or key required.
-  Gateway/control-plane identity, tunnel mode, RDP, recording/replay,
-  access grants, and SAML/SCIM config are rejected fail-closed.
-- **Agent** (`curlix agent`) — fallback: runs in the customer network,
+- **Sidecar** (`curlix sidecar --config curlix.yaml`) — next to the
+  resource; listeners, Safety Rules, masking, and local approvals
+  inline. No Gateway, control plane, or key required. Gateway
+  identity, tunnel mode, RDP, recording/replay, access grants, and
+  SAML/SCIM config are rejected fail-closed in this role.
+- **Agent** (`curlix agent`) — fallback: in the customer network,
   dials out to the Gateway.
-- **Gateway** (`curlix gateway`) — fallback: central, terminates Agent
-  connections and native-client listeners.
-- **Cloud Control Plane** — the separate Paid SaaS service the Gateway
-  talks to (session recording, admission, target resolution). Not a role
-  of this binary, and not required for Sidecar.
+- **Gateway** (`curlix gateway`) — fallback: central, terminates
+  Agent connections and native-client listeners.
+
+Two schemas, one file. Start with the **simple schema**
+(`log_level`, `mask`, `policy`, `listeners`, optional
+`control_plane`). The **advanced schema** (`identity`,
+`controlPlane`, `gateway`, `agent`, `targets`, `tls`, `masking`,
+`observability`, `env`) adds identity, Gateway, and per-listener
+options. Unknown fields are rejected — a typo fails startup, it is
+never silently ignored.
+
+## Quick start (simple schema)
+
+```yaml
+log_level: info                 # debug | info (default) | warn | error
+
+mask:
+  mode: strict                  # strict (default) | best-effort | off
+  entities: [EMAIL_ADDRESS, US_SSN, CREDIT_CARD]
+
+policy:
+  hold_at: 50                   # risk score at/above: hold for approval
+  block_at: 90                  # risk score at/above: refuse
+  approver_token: {env: CURLIX_APPROVER_TOKEN}
+  approver_listen: 127.0.0.1:18091
+  approval_ttl: 15m
+
+listeners:
+  - name: orders
+    protocol: postgres          # postgres | mysql | mongodb | mssql |
+                                # http | mcp | ssh | kubernetes
+    listen: 127.0.0.1:15432     # where clients connect
+    upstream: db.internal:5432  # the real resource
+```
+
+Validate before running (offline, starts nothing):
+
+```bash
+curlix sidecar --config curlix.yaml --validate
+curlix config print --redacted --config curlix.yaml   # resolved, secrets redacted
+```
 
 ## Precedence
 
@@ -24,179 +60,659 @@ Highest first; the first source that sets a value wins:
    `--listen`, `--upstream`, `--db-type`, `--mode`, `--mask-mode`,
    `--log-level`; gateway: `--agent-listen`, `--control-plane-url`,
    `--mux-listen`)
-2. Env: `CURLIX_AGENT_*` (agent) / `CURLIX_GATEWAY_*` (gateway),
-   plus `CURLIX_AGENT_KEY` and
+2. Env: `CURLIX_AGENT_*` (agent/sidecar) / `CURLIX_GATEWAY_*`
+   (gateway), plus `CURLIX_AGENT_KEY` and
    `CURLIX_AGENT_CONFIG` / `CURLIX_GATEWAY_CONFIG`
-3. YAML config file (`--config <file>` or the config env var above)
+3. YAML file (`--config <file>` or the config env var)
 4. Built-in defaults
 
-Inspect resolution (secrets always redacted, source per field):
+Env-only configuration with no file is also supported. Role
+inference for `config print`: listener-only YAML infers `sidecar`;
+identity/Gateway-dial YAML infers `agent`; gateway/control-plane
+YAML infers `gateway`. The CLI subcommand is authoritative.
 
-```bash
-curlix config print --redacted --config curlix.yaml
-curlix sidecar --config curlix.yaml --validate   # default role
-curlix agent --config agent.yaml --validate      # fallback role
-```
+## Secrets
 
-## YAML schema (nested, canonical)
+Secrets are references only, never inline values:
 
 ```yaml
-identity:
-  orgId: org-example
-  agentId: agent-example-1
-  key: {env: CURLIX_AGENT_KEY}        # secrets: {env: NAME} or {file: /path} only
-gateway:
-  addr: enroll.curlix.io:8010
-  dispatchAddr: gateway.curlix.io:8010
-targets:
-  - {name: main, addr: db.internal:5432, type: postgres, listen: ":15432"}
-masking:
-  mode: strict                       # strict | best-effort | off
-  entities: [EMAIL_ADDRESS, US_SSN]
-observability:
-  logLevel: info
+approver_token: {env: CURLIX_APPROVER_TOKEN}   # from environment
+approver_token: {file: /run/secrets/approver}  # from file
 ```
 
-Sections: `identity`, `controlPlane` (`url`, `token` ref), `gateway`,
-`agent` (mode/listen/upstream/dbType/k8s/dispatch/httpListeners/
-mcpListeners/grpcListeners/sshListeners/rdpListeners/plugins/
-statementGate/recording/accessGrants/auth — see
-[`recording-and-grants.md`](recording-and-grants.md),
-[`identity.md`](identity.md), and
-[`ssh-rdp-wasm.md`](ssh-rdp-wasm.md)), `gateway`
-(agentListen/clients/rateLimits/mux/redisUrl ref), `targets`, `tls`,
-`masking`, `observability`, and `env:` — an env-name escape hatch.
-Unknown fields are rejected. Inline secrets are rejected in the nested
-schema; use `{env:}`/`{file:}` references. See
-[`examples/curlix/`](../examples/curlix/) for complete files.
+Exactly one of `env`/`file`. An inline secret string, a missing env
+var, or an unreadable file fails startup. `config print` always
+redacts secret values. Keep the config file `chmod 600` when it
+references secrets.
 
-Env-only configuration with no file at all is also supported. The
-standalone Sidecar example at
-[`examples/standalone/curlix.yaml`](../examples/standalone/curlix.yaml)
-validates without starting anything:
+## Masking: entities, Presidio, LLM
 
-```bash
-curlix sidecar --config examples/standalone/curlix.yaml --validate
-```
+`mask.entities` (simple) or `masking.entities` (advanced) lists what
+to mask. Default entity set when unset: `EMAIL_ADDRESS`,
+`PHONE_NUMBER`, `CREDIT_CARD`, `US_SSN`, `IP_ADDRESS`, `IBAN_CODE`,
+`CRYPTO` — detected in-process, no external service. Add
+`PERSON`, `LOCATION`, `ORGANIZATION` for bundled free-text entity
+detection ([entity-detection.md](entity-detection.md)). Anything
+not listed is not masked by entity detection; remove an entity only
+if you accept that data staying visible. Do not set both
+`mask.entities` and `masking.entities` — pick one schema.
 
-Role inference for `config print`: listener-only YAML infers `sidecar`;
-identity/Gateway-dial YAML infers `agent`; gateway/control-plane YAML
-infers `gateway`. The CLI subcommand is authoritative.
+Modes: `strict` (default) fails closed — unknown lineage or a
+masker failure withholds the result. `best-effort` and `off` are
+explicit escape hatches that weaken masking.
 
-`--validate` prints the resolved gateway/native-proxy/mask-mode summary and
-exits. Environment variables still win over file values.
-
-## Listeners and statement gate
-
-The simple `listeners:` list fronts every popular resource from one
-Sidecar — `protocol: postgres|mysql|mongodb|mssql|http|mcp|ssh|kubernetes`,
-one entry each, shared `mask:`/`policy:` (see [sidecar.md](sidecar.md)).
-The advanced per-listener form is under `agent:` in the nested YAML:
-
-- `agent.httpListeners[]` — managed-agent HTTP proxy listeners
-  ([http-listener.md](http-listener.md)); JSON form
-  `CURLIX_AGENT_HTTP_LISTENERS`.
-- `agent.grpcListeners[]` — generic gRPC proxy listeners
-  ([grpc-listener.md](grpc-listener.md)); JSON form
-  `CURLIX_AGENT_GRPC_LISTENERS`.
-- `agent.sshListeners[]` — governed SSH proxy listeners: caller
-  auth, command safety rules/approval holds, session recording
-  ([ssh-rdp-wasm.md](ssh-rdp-wasm.md)); JSON form
-  `CURLIX_AGENT_SSH_LISTENERS`.
-- `agent.rdpListeners[]` — governed RDP TCP proxy listeners:
-  connection-request policy, session metadata recording
-  ([ssh-rdp-wasm.md](ssh-rdp-wasm.md)); JSON form
-  `CURLIX_AGENT_RDP_LISTENERS`.
-- `agent.plugins[]` — WASM safety rule/masking hooks, sandboxed and
-  fail-closed when enforced; safety rules judge SSH commands and
-  database statements (native + SQL listeners), mask plugins
-  transform already-masked result cells
-  ([ssh-rdp-wasm.md](ssh-rdp-wasm.md));
-  JSON form `CURLIX_AGENT_PLUGINS`.
-- `agent.statementGate` — hold/block risky native database
-  statements and MongoDB write/delete commands for local approval
-  ([native-protocols.md](native-protocols.md)); JSON form
-  `CURLIX_AGENT_STATEMENT_GATE`. Optional `storeDir` persists
-  approval records across restart
-  ([recording-and-grants.md](recording-and-grants.md)). Optional
-  `slack` block (`botToken`/`signingSecret` refs, `channel`,
-  `approverUserIds`) posts held statements to Slack with
-  Approve/Reject buttons; the simple schema spells it
-  `policy.slack` with snake_case fields
-  ([connect-database.md](connect-database.md)).
-- `masking.entities` may include `PERSON`, `LOCATION`, and
-  `ORGANIZATION` for bundled in-process entity detection in free
-  text ([entity-detection.md](entity-detection.md)).
-
-## LLM labelling (`masking.llm`, opt-in)
-
-First-class YAML for the LLM/NER labeller — no env escape hatch
-needed. Absent means off and nothing changes; writing the block
-enables it (`enabled: false` disables). The model only *proposes*
-labels for steward confirmation: proposals never redact on their
-own, and the deterministic masking/Safety Rules floor is unchanged.
+Your own Presidio (advanced schema, same file):
 
 ```yaml
 masking:
   mode: strict
   analyzeUrl: http://presidio-analyzer.internal:3000/analyze
   anonymizeUrl: http://presidio-anonymizer.internal:3000/anonymize
+  language: en
   entities: [EMAIL_ADDRESS, US_SSN, CREDIT_CARD, PERSON]
-  llm:
-    endpoint: http://llm.internal:8080/complete  # your model/gateway
-    model: label-model-1                          # optional
-    categories: [pii, secret, financial]          # required taxonomy
-    apiKey: {env: CURLIX_LLM_API_KEY}             # {env:}/{file:} only
-    minConfidence: 0.5                            # default 0.5, 0..1
-    timeout: 10s                                  # optional, max 5m
+  allowList: []                       # values never masked
+  recognizersFile: /etc/curlix/recognizers.yaml
 ```
 
-`endpoint` and `categories` are required when the block is set;
-`--validate` errors name the fix. Inline `apiKey` values are
-rejected. The endpoint is operator-configured — a private/customer
-endpoint is the intended deployment, like `analyzeUrl` — but
-cloud-metadata hosts and URL-embedded credentials are rejected.
-Env equivalents (`CURLIX_AGENT_LABELLER_LLM_ENDPOINT` / `_MODEL` /
-`_API_KEY` / `_CATEGORIES` / `_MIN_CONFIDENCE` / `_TIMEOUT`) still
-win over YAML by the precedence above. Sampled values go only to
-the endpoint you configure; keep it inside your network if samples
-must not leave it.
+Both URLs are required for remote Presidio; empty means bundled
+in-process masking. `recognizersFile` uses Presidio's own
+recognizer YAML shape (`recognizers:` list with `name`,
+`supported_language`, `patterns`, `context`, `supported_entity`).
 
-The listener values carry tokens/passwords (secret refs in YAML), are treated as
-secrets, and are redacted in `config print`.
+LLM labelling (opt-in; labels only, never redacts on its own, the
+deterministic masking/policy floor is unchanged):
 
-## Identity key DSN
+```yaml
+masking:
+  llm:
+    endpoint: https://model.internal/v1/completions
+    model: your-model
+    categories: [pii, secret, financial]
+    apiKey: {env: CURLIX_LLM_API_KEY}
+    minConfidence: 0.5
+```
 
+`endpoint` and `categories` are required when `masking.llm` is set.
+The endpoint must be http(s) with a host, no embedded credentials,
+no fragment, and must not point at a cloud-metadata address.
+
+## Policy and Slack approvals
+
+`policy.hold_at` / `policy.block_at` are risk-score thresholds
+(1–100): at/above `hold_at` a call waits for a human, at/above
+`block_at` it is refused. `policy.approver_token` +
+`policy.approver_listen` expose the local approver API
+(`GET /_curlix/statements`, approve/reject by id).
+`policy.approval_ttl` bounds how long a held call waits;
+`policy.max_pending` caps the queue.
+
+Slack instead of (or beside) the approver API — held calls post
+Approve/Reject buttons; the statement itself is never posted:
+
+```yaml
+policy:
+  slack:
+    bot_token: {env: SLACK_BOT_TOKEN}
+    signing_secret: {env: SLACK_SIGNING_SECRET}
+    channel: C0123456789
+    approver_user_ids: [U0123456789]
+```
+
+The advanced schema spells the same block
+`agent.statementGate.slack` with camelCase fields. Do not set both
+`policy` and `agent.statementGate` — keep one.
+
+## Listeners per protocol (simple schema)
+
+One `listeners:` list, one Sidecar process, shared `mask:`/`policy:`.
+Every entry needs `name`, `protocol`, `listen`, `upstream`.
+Protocol-specific fields on the wrong protocol are rejected.
+Full example: [`examples/all-listeners/`](../examples/all-listeners/).
+
+| Protocol | Extra fields | Required extras |
+|---|---|---|
+| `postgres` `mysql` `mongodb` `mssql` | — | — |
+| `http` | `caller_name`, `caller_token`, `upstream_token`, `read_only`, `write_action`, `allowed_paths`, `blocked_paths`, `deny_words` | caller token |
+| `mcp` | `caller_name`, `caller_token`, `upstream_token`, `allow_tools`, `hold_tools`, `block_tools` | caller token; unlisted tools blocked by default |
+| `ssh` | `caller_name`, `upstream_user`, `upstream_password`, `upstream_key_file`, `upstream_host_key`, `host_key_file`, `caller_password`, `authorized_keys`, `blocked_patterns`, `hold_patterns`, `approver_listen` | pinned `upstream_host_key`, caller auth |
+| `kubernetes` | `credential_exchange_url`, `client_tls_self_signed`, `client_tls_cert_file`, `client_tls_key_file` | credential-exchange URL + client TLS; one per Sidecar |
+
+Mixing the simple and advanced form of one protocol is rejected
+(e.g. `listeners` http + `agent.httpListeners`), as is setting both
+`listeners` and `targets`. Duplicate `listen` addresses fail
+startup closed.
+
+## Fleet (`control_plane:`)
+
+Optional outbound enrollment/heartbeat/config pull for the Sidecar;
+absent means fully standalone. See [fleet.md](fleet.md).
+
+```yaml
+control_plane:
+  url: https://fleet.example.com
+  enrollment_token: {env: CURLIX_ENROLLMENT_TOKEN}
+  name: orders-sidecar
+  heartbeat_seconds: 30         # default 30, range 5..3600
+  config_pull: true             # default true
+```
+
+`url` must be https (http only for loopback), with no credentials
+or fragment. This is distinct from the Gateway role's
+`controlPlane` section.
+
+## Advanced schema
+
+`identity` / `gateway` / `agent` / `targets` / `tls` configure the
+Agent + Gateway fallback: org/agent identity and key, Gateway
+addresses and rate limits, per-protocol listeners
+(`agent.httpListeners`, `agent.mcpListeners`, `agent.grpcListeners`,
+`agent.sqlListeners`, `agent.sshListeners`, `agent.rdpListeners`),
+WASM `agent.plugins`, `agent.statementGate`, `agent.recording`,
+`agent.accessGrants`, and `agent.auth` (SAML/SCIM). Per-listener
+detail: [http-listener.md](http-listener.md),
+[mcp-listener.md](mcp-listener.md),
+[grpc-listener.md](grpc-listener.md),
+[sql-listeners.md](sql-listeners.md),
+[ssh-rdp-wasm.md](ssh-rdp-wasm.md),
+[native-protocols.md](native-protocols.md),
+[recording-and-grants.md](recording-and-grants.md),
+[identity.md](identity.md). Complete files:
+[`examples/curlix/`](../examples/curlix/).
+
+`env:` is an escape hatch: a map of recognized
+`CURLIX_AGENT_*`/`CURLIX_GATEWAY_*` names to values. Unknown names
+are rejected; secret-looking names warn if set inline.
+
+Identity key DSN:
 `curlix://<org>:<token>@enroll.curlix.io:8010?agent_id=<id>&ca=<base64-pem>`
 
+## Validation errors
+
+`--validate` fails closed and names the fix. Common cases:
+
+| Error | Fix |
+|---|---|
+| `unknown top-level field` | Remove/rename it; fields are listed in the error |
+| `secrets must be a reference` | Use `{env: NAME}` or `{file: /path}` |
+| `secret env var … is not set` | Export it, or point the ref at a file |
+| `listeners[i]: X does not apply to protocol Y` | Remove the field from that listener |
+| `listeners and targets both set` | Keep one |
+| `policy and agent.statementGate both set` | Keep one |
+| `mask.rules[i]: unsupported strategy` | Only `redact` is supported |
+| `control_plane.url …` | https, host required, no credentials/fragment |
+| `control_plane.heartbeat_seconds … out of range` | Use 5..3600 |
+| `masking.llm.endpoint …` | http(s) URL with host, no credentials/fragment/metadata |
+| `env.X: unknown environment variable` | Use a recognized `CURLIX_*` name |
+
+## Field reference
+
+Every YAML field. `required*` means required when its section or
+protocol is used. Types: `secret ref` is `{env:}`/`{file:}` only;
+durations are Go duration strings (`15m`, `30s`); addresses are
+`host:port`.
+
+### `log_level`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `log_level` | string | optional | info | `CURLIX_AGENT_LOG_LEVEL` |  |
+
+### `mask`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `mask` | object/list | optional | — | — |  |
+| `mask.enabled` | bool | optional | — | — |  |
+| `mask.mode` | string | optional | strict | `CURLIX_AGENT_MASK_MODE` | strict (default) | best-effort | off |
+| `mask.entities` | list of string | optional | — | `CURLIX_AGENT_MASK_ENTITIES` |  |
+| `mask.rules` | object/list | optional | — | — |  |
+| `mask.rules[].name` | string | optional | — | — |  |
+| `mask.rules[].entity` | string | optional | — | — |  |
+| `mask.rules[].entities` | list of string | optional | — | — |  |
+| `mask.rules[].strategy` | string | optional | — | — | redact (only supported strategy) |
+
+### `policy`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `policy` | object/list | optional | — | — |  |
+| `policy.hold_at` | int | optional | 50 in examples | — |  |
+| `policy.block_at` | int | optional | 90 in examples | — |  |
+| `policy.approver_token` | secret ref | optional | — | — |  |
+| `policy.approver_listen` | string | optional | — | — |  |
+| `policy.approval_ttl` | string | optional | 15m in examples | — |  |
+| `policy.max_pending` | int | optional | — | — |  |
+| `policy.slack` | object/list | optional | — | — |  |
+| `policy.slack.bot_token` | secret ref | optional | — | — | Slack bot token |
+| `policy.slack.signing_secret` | secret ref | optional | — | — | Slack signing secret |
+| `policy.slack.channel` | string | optional | — | — | channel id |
+| `policy.slack.approver_user_ids` | list of string | optional | — | — | allowed approver user ids |
+| `policy.slack.api_base_url` | string | optional | — | — | Slack API base override |
+
+### `listeners`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `listeners` | object/list | optional | — | — |  |
+| `listeners[].name` | string | required* | — | — | unique listener name |
+| `listeners[].protocol` | string | required* | — | — | postgres | mysql | mongodb | mssql | snowflake | http | mcp | ssh | kubernetes |
+| `listeners[].listen` | string | required* | — | — | local bind host:port |
+| `listeners[].upstream` | string | required* | — | — | real resource host:port or URL |
+| `listeners[].caller_name` | string | optional | — | — | http/mcp/ssh caller identity name |
+| `listeners[].caller_token` | secret ref | optional | — | — | http/mcp caller bearer token |
+| `listeners[].upstream_token` | secret ref | optional | — | — | http/mcp upstream token |
+| `listeners[].read_only` | bool | optional | — | — | http only |
+| `listeners[].write_action` | string | optional | — | — | http: block (default) | hold | allow |
+| `listeners[].allowed_paths` | list of string | optional | — | — | http path allowlist |
+| `listeners[].blocked_paths` | list of string | optional | — | — | http path blocklist |
+| `listeners[].deny_words` | list of string | optional | — | — | http deny words |
+| `listeners[].allow_tools` | list of string | optional | — | — | mcp allow patterns |
+| `listeners[].hold_tools` | list of string | optional | — | — | mcp hold patterns |
+| `listeners[].block_tools` | list of string | optional | — | — | mcp block patterns; unlisted blocked by default |
+| `listeners[].upstream_user` | string | optional | — | — | ssh upstream user |
+| `listeners[].upstream_password` | secret ref | optional | — | — | ssh upstream password |
+| `listeners[].upstream_key_file` | string | optional | — | — | ssh upstream key file |
+| `listeners[].upstream_host_key` | string | optional | — | — | ssh pinned host key (required) |
+| `listeners[].host_key_file` | string | optional | — | — | ssh listener host key file |
+| `listeners[].caller_password` | secret ref | optional | — | — | ssh caller password |
+| `listeners[].authorized_keys` | list of string | optional | — | — | ssh caller authorized keys |
+| `listeners[].blocked_patterns` | list of string | optional | — | — | ssh blocked command patterns |
+| `listeners[].hold_patterns` | list of string | optional | — | — | ssh hold command patterns |
+| `listeners[].approver_listen` | string | optional | — | — | ssh approver API listen |
+| `listeners[].credential_exchange_url` | string | optional | — | — | kubernetes credential-exchange URL (required) |
+| `listeners[].client_tls_self_signed` | bool | optional | — | — | kubernetes client TLS self-signed |
+| `listeners[].client_tls_cert_file` | string | optional | — | — | kubernetes client cert file |
+| `listeners[].client_tls_key_file` | string | optional | — | — | kubernetes client key file |
+
+### `control_plane`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `control_plane` | object/list | optional | — | — |  |
+| `control_plane.url` | string | required* | — | — | https required (http loopback only); no credentials/fragment |
+| `control_plane.enrollment_token` | secret ref | required* | — | — | required when control_plane set |
+| `control_plane.name` | string | optional | — | — | fleet display name |
+| `control_plane.heartbeat_seconds` | int | optional | 30 | — | default 30, range 5..3600 |
+| `control_plane.config_pull` | bool | optional | true | — | default true |
+
+### `identity`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `identity` | object/list | optional | — | — |  |
+| `identity.orgId` | string | optional | — | `CURLIX_AGENT_ORG_ID` |  |
+| `identity.agentId` | string | optional | — | `CURLIX_AGENT_ID` |  |
+| `identity.key` | secret ref | optional | — | `CURLIX_AGENT_KEY` |  |
+| `identity.token` | secret ref | optional | — | — |  |
+| `identity.trustDomain` | string | optional | — | — |  |
+| `identity.tlsDir` | string | optional | — | — |  |
+
+### `controlPlane`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `controlPlane` | object/list | optional | — | — |  |
+| `controlPlane.url` | string | optional | — | — |  |
+| `controlPlane.token` | secret ref | optional | — | — |  |
+
+### `gateway`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `gateway` | object/list | optional | — | — |  |
+| `gateway.addr` | string | optional | — | — | Agent call-home (enroll) endpoint |
+| `gateway.enrollAddr` | string | optional | — | — | enroll endpoint override |
+| `gateway.dispatchAddr` | string | optional | — | `CURLIX_AGENT_GATEWAY_ADDR` | Gateway dispatch endpoint |
+| `gateway.nativeAddr` | string | optional | — | — | native tunnel endpoint |
+| `gateway.caBundleFile` | string | optional | — | — |  |
+| `gateway.caBundle` | secret ref | optional | — | — | public CA cert; ref form for consistency |
+| `gateway.insecure` | bool | optional | — | — |  |
+| `gateway.agentListen` | string | optional | — | — |  |
+| `gateway.requireOrgId` | bool | optional | — | — |  |
+| `gateway.sniOrgResolution` | bool | optional | — | — |  |
+| `gateway.sniOrgSuffix` | string | optional | — | — |  |
+| `gateway.muxListen` | string | optional | — | — |  |
+| `gateway.muxRoutes` | string | optional | — | — |  |
+| `gateway.clients` | object/list | optional | — | — |  |
+| `gateway.clients[].addr` | string | optional | — | — |  |
+| `gateway.clients[].orgId` | string | optional | — | — |  |
+| `gateway.clients[].target` | string | optional | — | — |  |
+| `gateway.rateLimits` | object/list | optional | — | — |  |
+| `gateway.rateLimits.clientConnPerMin` | int | optional | — | — |  |
+| `gateway.rateLimits.orgConnPerMin` | int | optional | — | — |  |
+| `gateway.rateLimits.orgMaxConcurrentClients` | int | optional | — | — |  |
+| `gateway.rateLimits.agentConnPerMin` | int | optional | — | — |  |
+| `gateway.redisUrl` | secret ref | optional | — | — |  |
+
+### `agent`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `agent` | object/list | optional | — | — |  |
+| `agent.listen` | string | optional | — | `CURLIX_AGENT_LISTEN` |  |
+| `agent.upstream` | string | optional | — | `CURLIX_AGENT_UPSTREAM` |  |
+| `agent.dbType` | string | optional | postgres | `CURLIX_AGENT_DB_TYPE` |  |
+| `agent.injectCredentials` | bool | optional | — | — |  |
+| `agent.credentialExchangeUrl` | string | optional | — | — |  |
+| `agent.k8s` | object/list | optional | — | — |  |
+| `agent.k8s.kubeconfig` | string | optional | — | — |  |
+| `agent.k8s.context` | string | optional | — | — |  |
+| `agent.k8s.binary` | string | optional | — | — |  |
+| `agent.k8s.apiListenAddr` | string | optional | — | — |  |
+| `agent.k8s.apiUpstreamAddr` | string | optional | — | — |  |
+| `agent.dispatch` | object/list | optional | — | — |  |
+| `agent.dispatch.targetsJson` | string | optional | — | — |  |
+| `agent.dispatch.maxSessions` | int | optional | — | — |  |
+| `agent.dispatch.dbUser` | string | optional | — | — |  |
+| `agent.dispatch.dbPassword` | secret ref | optional | — | — |  |
+| `agent.httpListeners` | object/list | optional | — | — |  |
+| `agent.httpListeners[].name` | string | optional | — | — |  |
+| `agent.httpListeners[].listen` | string | optional | — | — |  |
+| `agent.httpListeners[].upstream` | string | optional | — | — |  |
+| `agent.httpListeners[].upstreamToken` | secret ref | optional | — | — |  |
+| `agent.httpListeners[].callers` | object/list | optional | — | — |  |
+| `agent.httpListeners[].callers[].name` | string | optional | — | — |  |
+| `agent.httpListeners[].callers[].token` | secret ref | optional | — | — |  |
+| `agent.httpListeners[].callers[].oidc` | object/list | optional | — | — |  |
+| `agent.httpListeners[].callers[].requireGrant` | bool | optional | — | — |  |
+| `agent.httpListeners[].callers[].safetyRules` | object/list | optional | — | — |  |
+| `agent.httpListeners[].callers[].safetyRules.readOnly` | bool | optional | — | — |  |
+| `agent.httpListeners[].callers[].safetyRules.writeAction` | string | optional | — | — | block (default) | hold | allow |
+| `agent.httpListeners[].callers[].safetyRules.allowedPaths` | list of string | optional | — | — |  |
+| `agent.httpListeners[].callers[].safetyRules.blockedPaths` | list of string | optional | — | — |  |
+| `agent.httpListeners[].callers[].safetyRules.allowedMethods` | list of string | optional | — | — |  |
+| `agent.httpListeners[].callers[].safetyRules.denyWords` | list of string | optional | — | — |  |
+| `agent.httpListeners[].masking` | object/list | optional | — | — |  |
+| `agent.httpListeners[].masking.enabled` | bool | optional | — | — |  |
+| `agent.httpListeners[].masking.entities` | list of string | optional | — | — |  |
+| `agent.httpListeners[].masking.fields` | list of string | optional | — | — |  |
+| `agent.httpListeners[].analyzer` | object/list | optional | — | — |  |
+| `agent.httpListeners[].analyzer.holdAt` | int | optional | — | — |  |
+| `agent.httpListeners[].analyzer.blockAt` | int | optional | — | — |  |
+| `agent.httpListeners[].approverToken` | secret ref | optional | — | — |  |
+| `agent.httpListeners[].approverOidc` | object/list | optional | — | — |  |
+| `agent.httpListeners[].approvalTtl` | string | optional | — | — |  |
+| `agent.httpListeners[].maxPending` | int | optional | — | — |  |
+| `agent.httpListeners[].maxRequestBytes` | int | optional | — | — |  |
+| `agent.httpListeners[].maxResponseBytes` | int | optional | — | — |  |
+| `agent.httpListeners[].upstreamTimeout` | string | optional | — | — |  |
+| `agent.httpListeners[].upstreamInsecureSkipVerify` | bool | optional | — | — |  |
+| `agent.mcpListeners` | object/list | optional | — | — |  |
+| `agent.mcpListeners[].name` | string | optional | — | — |  |
+| `agent.mcpListeners[].listen` | string | optional | — | — |  |
+| `agent.mcpListeners[].upstream` | string | optional | — | — |  |
+| `agent.mcpListeners[].upstreamToken` | secret ref | optional | — | — |  |
+| `agent.mcpListeners[].callers` | object/list | optional | — | — |  |
+| `agent.mcpListeners[].callers[].name` | string | optional | — | — |  |
+| `agent.mcpListeners[].callers[].token` | secret ref | optional | — | — |  |
+| `agent.mcpListeners[].callers[].requireGrant` | bool | optional | — | — |  |
+| `agent.mcpListeners[].tools` | object/list | optional | — | — |  |
+| `agent.mcpListeners[].tools[].name` | string | optional | — | — |  |
+| `agent.mcpListeners[].tools[].action` | string | optional | — | — | allow | block | hold |
+| `agent.mcpListeners[].defaultAction` | string | optional | — | — | block (default) | hold | allow |
+| `agent.mcpListeners[].analyzer` | object/list | optional | — | — |  |
+| `agent.mcpListeners[].analyzer.holdAt` | int | optional | — | — |  |
+| `agent.mcpListeners[].analyzer.blockAt` | int | optional | — | — |  |
+| `agent.mcpListeners[].masking` | object/list | optional | — | — |  |
+| `agent.mcpListeners[].masking.enabled` | bool | optional | — | — |  |
+| `agent.mcpListeners[].masking.entities` | list of string | optional | — | — |  |
+| `agent.mcpListeners[].masking.fields` | list of string | optional | — | — |  |
+| `agent.mcpListeners[].approverToken` | secret ref | optional | — | — |  |
+| `agent.mcpListeners[].slack` | object/list | optional | — | — |  |
+| `agent.mcpListeners[].slack.botToken` | secret ref | optional | — | — |  |
+| `agent.mcpListeners[].slack.signingSecret` | secret ref | optional | — | — |  |
+| `agent.mcpListeners[].slack.channel` | string | optional | — | — |  |
+| `agent.mcpListeners[].slack.approverUserIds` | list of string | optional | — | — |  |
+| `agent.mcpListeners[].slack.apiBaseUrl` | string | optional | — | — |  |
+| `agent.mcpListeners[].teams` | object/list | optional | — | — |  |
+| `agent.mcpListeners[].teams.appId` | string | optional | — | — |  |
+| `agent.mcpListeners[].teams.appPassword` | secret ref | optional | — | — |  |
+| `agent.mcpListeners[].teams.serviceUrl` | string | optional | — | — |  |
+| `agent.mcpListeners[].teams.conversationId` | string | optional | — | — |  |
+| `agent.mcpListeners[].teams.approverIds` | list of string | optional | — | — |  |
+| `agent.mcpListeners[].teams.tokenUrl` | string | optional | — | — |  |
+| `agent.mcpListeners[].teams.issuer` | string | optional | — | — |  |
+| `agent.mcpListeners[].teams.jwksUrl` | string | optional | — | — |  |
+| `agent.mcpListeners[].approvalTtl` | string | optional | — | — |  |
+| `agent.mcpListeners[].maxPending` | int | optional | — | — |  |
+| `agent.mcpListeners[].maxRequestBytes` | int | optional | — | — |  |
+| `agent.mcpListeners[].maxResponseBytes` | int | optional | — | — |  |
+| `agent.mcpListeners[].upstreamTimeout` | string | optional | — | — |  |
+| `agent.mcpListeners[].upstreamInsecureSkipVerify` | bool | optional | — | — |  |
+| `agent.grpcListeners` | object/list | optional | — | — |  |
+| `agent.grpcListeners[].name` | string | optional | — | — |  |
+| `agent.grpcListeners[].listen` | string | optional | — | — |  |
+| `agent.grpcListeners[].upstream` | string | optional | — | — |  |
+| `agent.grpcListeners[].upstreamToken` | secret ref | optional | — | — |  |
+| `agent.grpcListeners[].callers` | object/list | optional | — | — |  |
+| `agent.grpcListeners[].callers[].name` | string | optional | — | — |  |
+| `agent.grpcListeners[].callers[].token` | secret ref | optional | — | — |  |
+| `agent.grpcListeners[].callers[].requireGrant` | bool | optional | — | — |  |
+| `agent.grpcListeners[].callers[].safetyRules` | object/list | optional | — | — |  |
+| `agent.grpcListeners[].callers[].safetyRules.readOnly` | bool | optional | — | — |  |
+| `agent.grpcListeners[].callers[].safetyRules.writeAction` | string | optional | — | — | block (default) | hold | allow |
+| `agent.grpcListeners[].callers[].safetyRules.allowedMethods` | list of string | optional | — | — |  |
+| `agent.grpcListeners[].callers[].safetyRules.blockedMethods` | list of string | optional | — | — |  |
+| `agent.grpcListeners[].masking` | object/list | optional | — | — |  |
+| `agent.grpcListeners[].masking.enabled` | bool | optional | — | — |  |
+| `agent.grpcListeners[].masking.entities` | list of string | optional | — | — |  |
+| `agent.grpcListeners[].masking.fields` | list of int | optional | — | — | protobuf field numbers, any depth |
+| `agent.grpcListeners[].masking.strict` | bool | optional | — | — |  |
+| `agent.grpcListeners[].analyzer` | object/list | optional | — | — |  |
+| `agent.grpcListeners[].analyzer.holdAt` | int | optional | — | — |  |
+| `agent.grpcListeners[].analyzer.blockAt` | int | optional | — | — |  |
+| `agent.grpcListeners[].approverToken` | secret ref | optional | — | — |  |
+| `agent.grpcListeners[].approverListen` | string | optional | — | — |  |
+| `agent.grpcListeners[].approvalTtl` | string | optional | — | — |  |
+| `agent.grpcListeners[].maxPending` | int | optional | — | — |  |
+| `agent.grpcListeners[].maxMessageBytes` | int | optional | — | — |  |
+| `agent.grpcListeners[].upstreamTls` | bool | optional | — | — |  |
+| `agent.grpcListeners[].upstreamCaFile` | string | optional | — | — |  |
+| `agent.grpcListeners[].upstreamServerName` | string | optional | — | — |  |
+| `agent.grpcListeners[].upstreamInsecureSkipVerify` | bool | optional | — | — |  |
+| `agent.grpcListeners[].listenCertFile` | string | optional | — | — |  |
+| `agent.grpcListeners[].listenKeyFile` | string | optional | — | — |  |
+| `agent.sqlListeners` | object/list | optional | — | — |  |
+| `agent.sqlListeners[].name` | string | optional | — | — |  |
+| `agent.sqlListeners[].dialect` | string | optional | — | — | clickhouse | oracle | spanner |
+| `agent.sqlListeners[].listen` | string | optional | — | — |  |
+| `agent.sqlListeners[].upstream` | string | optional | — | — |  |
+| `agent.sqlListeners[].clientToken` | secret ref | optional | — | — |  |
+| `agent.sqlListeners[].upstreamUser` | string | optional | — | — |  |
+| `agent.sqlListeners[].upstreamPassword` | secret ref | optional | — | — |  |
+| `agent.sqlListeners[].upstreamToken` | secret ref | optional | — | — |  |
+| `agent.sqlListeners[].upstreamDatabase` | string | optional | — | — |  |
+| `agent.sqlListeners[].writeAction` | string | optional | — | — | block (default) | hold | allow |
+| `agent.sqlListeners[].masking` | object/list | optional | — | — |  |
+| `agent.sqlListeners[].masking.enabled` | bool | optional | — | — |  |
+| `agent.sqlListeners[].masking.entities` | list of string | optional | — | — |  |
+| `agent.sqlListeners[].masking.fields` | list of string | optional | — | — |  |
+| `agent.sqlListeners[].statementGate` | object/list | optional | — | — |  |
+| `agent.sqlListeners[].statementGate.holdAt` | int | optional | — | — |  |
+| `agent.sqlListeners[].statementGate.blockAt` | int | optional | — | — |  |
+| `agent.sqlListeners[].statementGate.approverToken` | secret ref | optional | — | — |  |
+| `agent.sqlListeners[].statementGate.approverListen` | string | optional | — | — |  |
+| `agent.sqlListeners[].statementGate.approvalTtl` | string | optional | — | — |  |
+| `agent.sqlListeners[].statementGate.maxPending` | int | optional | — | — |  |
+| `agent.sqlListeners[].maxRequestBytes` | int | optional | — | — |  |
+| `agent.sqlListeners[].maxResponseBytes` | int | optional | — | — |  |
+| `agent.sqlListeners[].upstreamTimeout` | string | optional | — | — |  |
+| `agent.sqlListeners[].upstreamInsecureSkipVerify` | bool | optional | — | — |  |
+| `agent.sshListeners` | object/list | optional | — | — |  |
+| `agent.sshListeners[].name` | string | optional | — | — |  |
+| `agent.sshListeners[].listen` | string | optional | — | — |  |
+| `agent.sshListeners[].upstream` | string | optional | — | — |  |
+| `agent.sshListeners[].upstreamUser` | string | optional | — | — |  |
+| `agent.sshListeners[].upstreamPassword` | secret ref | optional | — | — |  |
+| `agent.sshListeners[].upstreamKeyFile` | string | optional | — | — |  |
+| `agent.sshListeners[].upstreamHostKey` | string | optional | — | — |  |
+| `agent.sshListeners[].upstreamInsecureSkipVerify` | bool | optional | — | — |  |
+| `agent.sshListeners[].hostKeyFile` | string | optional | — | — |  |
+| `agent.sshListeners[].callers` | object/list | optional | — | — |  |
+| `agent.sshListeners[].callers[].name` | string | optional | — | — |  |
+| `agent.sshListeners[].callers[].authorizedKeys` | list of string | optional | — | — |  |
+| `agent.sshListeners[].callers[].password` | secret ref | optional | — | — |  |
+| `agent.sshListeners[].blockedPatterns` | list of string | optional | — | — |  |
+| `agent.sshListeners[].holdPatterns` | list of string | optional | — | — |  |
+| `agent.sshListeners[].analyzer` | object/list | optional | — | — |  |
+| `agent.sshListeners[].analyzer.holdAt` | int | optional | — | — |  |
+| `agent.sshListeners[].analyzer.blockAt` | int | optional | — | — |  |
+| `agent.sshListeners[].approverToken` | secret ref | optional | — | — |  |
+| `agent.sshListeners[].approverListen` | string | optional | — | — |  |
+| `agent.sshListeners[].approvalTtl` | string | optional | — | — |  |
+| `agent.sshListeners[].maxPending` | int | optional | — | — |  |
+| `agent.sshListeners[].allowedSubsystems` | list of string | optional | — | — |  |
+| `agent.sshListeners[].allowPortForward` | bool | optional | — | — |  |
+| `agent.sshListeners[].dialTimeout` | string | optional | — | — |  |
+| `agent.sshListeners[].maxSessions` | int | optional | — | — |  |
+| `agent.rdpListeners` | object/list | optional | — | — |  |
+| `agent.rdpListeners[].name` | string | optional | — | — |  |
+| `agent.rdpListeners[].listen` | string | optional | — | — |  |
+| `agent.rdpListeners[].upstream` | string | optional | — | — |  |
+| `agent.rdpListeners[].allowedUsers` | list of string | optional | — | — |  |
+| `agent.rdpListeners[].blockedUsers` | list of string | optional | — | — |  |
+| `agent.rdpListeners[].requireNla` | bool | optional | — | — |  |
+| `agent.rdpListeners[].strict` | bool | optional | — | — |  |
+| `agent.rdpListeners[].handshakeTimeout` | string | optional | — | — |  |
+| `agent.rdpListeners[].dialTimeout` | string | optional | — | — |  |
+| `agent.rdpListeners[].idleTimeout` | string | optional | — | — |  |
+| `agent.rdpListeners[].maxSessionDuration` | string | optional | — | — |  |
+| `agent.rdpListeners[].maxSessions` | int | optional | — | — |  |
+| `agent.plugins` | object/list | optional | — | — |  |
+| `agent.plugins[].name` | string | optional | — | — |  |
+| `agent.plugins[].path` | string | optional | — | — |  |
+| `agent.plugins[].hooks` | list of string | optional | — | — |  |
+| `agent.plugins[].enforced` | bool | optional | — | — |  |
+| `agent.plugins[].timeout` | string | optional | — | — |  |
+| `agent.plugins[].memoryPages` | int | optional | — | — |  |
+| `agent.plugins[].maxOutputBytes` | int | optional | — | — |  |
+| `agent.statementGate` | object/list | optional | — | — |  |
+| `agent.statementGate.holdAt` | int | optional | — | — |  |
+| `agent.statementGate.blockAt` | int | optional | — | — |  |
+| `agent.statementGate.approverToken` | secret ref | optional | — | — |  |
+| `agent.statementGate.approverListen` | string | optional | — | — |  |
+| `agent.statementGate.approvalTtl` | string | optional | — | — |  |
+| `agent.statementGate.maxPending` | int | optional | — | — |  |
+| `agent.statementGate.storeDir` | string | optional | — | — |  |
+| `agent.statementGate.slack` | object/list | optional | — | — |  |
+| `agent.recording` | object/list | optional | — | — |  |
+| `agent.recording.enabled` | bool | optional | — | — |  |
+| `agent.recording.dir` | string | optional | — | — |  |
+| `agent.recording.retention` | string | optional | — | — |  |
+| `agent.recording.maxSummaryBytes` | int | optional | — | — |  |
+| `agent.accessGrants` | object/list | optional | — | — |  |
+| `agent.accessGrants.enabled` | bool | optional | — | — |  |
+| `agent.accessGrants.listen` | string | optional | — | — |  |
+| `agent.accessGrants.dir` | string | optional | — | — |  |
+| `agent.accessGrants.approverToken` | secret ref | optional | — | — |  |
+| `agent.accessGrants.requesterToken` | secret ref | optional | — | — |  |
+| `agent.accessGrants.approverOidc` | object/list | optional | — | — |  |
+| `agent.accessGrants.maxTtl` | string | optional | — | — |  |
+| `agent.accessGrants.defaultTtl` | string | optional | — | — |  |
+| `agent.accessGrants.requestTtl` | string | optional | — | — |  |
+| `agent.accessGrants.resources` | list of string | optional | — | — |  |
+| `agent.auth` | object/list | optional | — | — |  |
+| `agent.auth.listen` | string | optional | — | — |  |
+| `agent.auth.saml` | object/list | optional | — | — |  |
+| `agent.auth.scim` | object/list | optional | — | — |  |
+| `agent.auth.scim.token` | secret ref | optional | — | — |  |
+| `agent.statementGate.slack.botToken` | secret ref | optional | — | — | Slack bot token |
+| `agent.statementGate.slack.signingSecret` | secret ref | optional | — | — | Slack signing secret |
+| `agent.statementGate.slack.channel` | string | optional | — | — | channel id |
+| `agent.statementGate.slack.approverUserIds` | list of string | optional | — | — | allowed approver user ids |
+| `agent.statementGate.slack.apiBaseUrl` | string | optional | — | — | Slack API base override |
+| `agent.auth.saml.entityId` | string | optional | — | — | SP entity id |
+| `agent.auth.saml.acsUrl` | string | optional | — | — | assertion consumer URL |
+| `agent.auth.saml.idpEntityId` | string | optional | — | — | IdP entity id |
+| `agent.auth.saml.idpSsoUrl` | string | optional | — | — | IdP SSO URL |
+| `agent.auth.saml.idpCertFile` | string | optional | — | — | IdP cert file (public) |
+| `agent.auth.saml.spCertFile` | string | optional | — | — | SP cert file |
+| `agent.auth.saml.groups` | list of string | optional | — | — | allowed groups |
+| `agent.auth.saml.groupAttribute` | string | optional | — | — | group attribute |
+| `agent.auth.saml.allowInsecureHttp` | bool | optional | — | — | allow http (dev only) |
+
+### `targets`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `targets` | object/list | optional | — | — |  |
+| `targets[].name` | string | optional | — | — |  |
+| `targets[].addr` | string | optional | — | — |  |
+| `targets[].type` | string | optional | — | — |  |
+| `targets[].dbType` | string | optional | — | — |  |
+| `targets[].listen` | string | optional | — | — |  |
+
+### `tls`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `tls` | object/list | optional | — | — |  |
+| `tls.caBundleFile` | string | optional | — | — |  |
+| `tls.certFile` | string | optional | — | — |  |
+| `tls.keyFile` | string | optional | — | — |  |
+| `tls.insecureSkipVerify` | bool | optional | — | — |  |
+| `tls.upstreamMode` | string | optional | — | `CURLIX_AGENT_UPSTREAM_TLS` |  |
+| `tls.upstreamCaFile` | string | optional | — | `CURLIX_AGENT_UPSTREAM_TLS_CA_FILE` |  |
+| `tls.upstreamServerName` | string | optional | — | `CURLIX_AGENT_UPSTREAM_TLS_SERVER_NAME` |  |
+
+### `masking`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `masking` | object/list | optional | — | — |  |
+| `masking.mode` | string | optional | strict | `CURLIX_AGENT_MASK_MODE` |  |
+| `masking.analyzeUrl` | string | optional | — | `CURLIX_AGENT_MASK_ANALYZE_URL` |  |
+| `masking.anonymizeUrl` | string | optional | — | `CURLIX_AGENT_MASK_ANONYMIZE_URL` |  |
+| `masking.language` | string | optional | en | `CURLIX_AGENT_MASK_LANGUAGE` |  |
+| `masking.entities` | list of string | optional | — | `CURLIX_AGENT_MASK_ENTITIES` |  |
+| `masking.allowList` | list of string | optional | — | `CURLIX_AGENT_MASK_ALLOW_LIST` |  |
+| `masking.overlayFile` | string | optional | — | — |  |
+| `masking.recognizersFile` | string | optional | — | `CURLIX_AGENT_MASK_RECOGNIZERS_FILE` |  |
+| `masking.llm.enabled` | bool | optional | — | — | opt-in; writing block enables unless false |
+| `masking.llm.endpoint` | string | required* | — | `CURLIX_AGENT_LABELLER_LLM_ENDPOINT` | required when set; http(s), no credentials/fragment/metadata host |
+| `masking.llm.model` | string | optional | — | — | model name |
+| `masking.llm.categories` | list of string | required* | — | `CURLIX_AGENT_LABELLER_LLM_CATEGORIES` | required label taxonomy, e.g. [pii, secret, financial] |
+| `masking.llm.apiKey` | secret ref | optional | — | `CURLIX_AGENT_LABELLER_LLM_API_KEY` | secret reference only |
+| `masking.llm.minConfidence` | number | optional | 0.5 | `CURLIX_AGENT_LABELLER_LLM_MIN_CONFIDENCE` | default 0.5 |
+| `masking.llm.timeout` | string | optional | — | — | duration |
+
+### `observability`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `observability` | object/list | optional | — | — |  |
+| `observability.logLevel` | string | optional | info | `CURLIX_AGENT_LOG_LEVEL` |  |
+| `observability.sessionReplayEnabled` | bool | optional | — | — |  |
+| `observability.sessionReplayMaxBytes` | int | optional | — | — |  |
+
+### `env`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `env` | map | optional | — | — |  |
+
+### `oidc`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `oidc.issuer` | string | optional | — | — | OIDC issuer |
+| `oidc.audience` | string | optional | — | — | expected audience |
+| `oidc.jwksUrl` | string | optional | — | — | JWKS URL |
+| `oidc.groups` | list of string | optional | — | — | allowed groups |
+| `oidc.groupClaim` | string | optional | — | — | group claim name |
+| `oidc.allowInsecureHttp` | bool | optional | — | — | allow http issuer (dev only) |
 ## Naming
 
 One name per surface; there are no aliases.
 
 | Surface | Name |
 |---|---|
-| Binary | `curlix` (`cmd/curlix`) |
+| Binary | `curlix` |
 | Roles | `sidecar` (default), `agent`, `gateway` |
 | Env | `CURLIX_AGENT_*`, `CURLIX_GATEWAY_*`, `CURLIX_AGENT_KEY` |
-| Config file | `curlix.yaml` (nested schema above) |
+| Config file | `curlix.yaml` |
 | DSN | `curlix://…?agent_id=` |
 | Image | `ghcr.io/curlix-io/curlix` |
 | Helm chart | `deploy/helm/curlix-agent` |
-| Go module | `github.com/curlix-io/curlix` |
 
 Ports and hosts: [gateway-ports.md](gateway-ports.md).
-
-Statement-gated SQL listeners for ClickHouse, Oracle, and Spanner
-(`agent.sqlListeners`, carried as JSON in
-`CURLIX_AGENT_SQL_LISTENERS`; Helm: `sqlListeners.listenersJson`,
-rendered into the chart Secret) are documented in
-[sql-listeners.md](sql-listeners.md); native database protocols in
-[native-protocols.md](native-protocols.md).
-
-## Fleet (`control_plane:`)
-
-Optional outbound fleet enrollment/heartbeat/config pull for the
-Sidecar; absent means fully standalone. See [fleet.md](fleet.md).
-The resolved block is carried internally as `CURLIX_AGENT_FLEET`
-(JSON, treated as secret and redacted in `config print`); operators
-configure the YAML `control_plane:` block, not the env value.
