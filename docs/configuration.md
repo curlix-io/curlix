@@ -97,6 +97,17 @@ not listed is not masked by entity detection; remove an entity only
 if you accept that data staying visible. Do not set both
 `mask.entities` and `masking.entities` — pick one schema.
 
+`mask.ignored` / `masking.ignored` subtracts entity types from the
+entities/default set. `mask.ner` / `masking.ner` (`enabled`,
+`models_dir`/`modelsDir`, `threads` >= 1; enabled with a missing
+model fails closed) configures bundled free-text detection; see
+[entity-detection.md](entity-detection.md) for the full 19-type
+table. Unknown entity names and a type in both `entities` and
+`ignored` are startup errors. Env:
+`CURLIX_AGENT_MASK_IGNORED_ENTITIES`,
+`CURLIX_AGENT_MASK_NER_ENABLED`, `CURLIX_AGENT_MASK_NER_MODELS_DIR`,
+`CURLIX_AGENT_MASK_NER_THREADS`.
+
 Modes: `strict` (default) fails closed — unknown lineage or a
 masker failure withholds the result. `best-effort` and `off` are
 explicit escape hatches that weaken masking.
@@ -365,6 +376,10 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `mask.enabled` | bool | optional | — | — |  |
 | `mask.mode` | string | optional | strict | `CURLIX_AGENT_MASK_MODE` | strict (default) | best-effort | off |
 | `mask.entities` | list of string | optional | — | `CURLIX_AGENT_MASK_ENTITIES` |  |
+| `mask.ignored` | list of string | optional | — | `CURLIX_AGENT_MASK_IGNORED_ENTITIES` | subtracted from entities/default set |
+| `mask.ner.enabled` | bool | optional | — | `CURLIX_AGENT_MASK_NER_ENABLED` |  |
+| `mask.ner.models_dir` | string | optional | — | `CURLIX_AGENT_MASK_NER_MODELS_DIR` | missing model fails closed when enabled |
+| `mask.ner.threads` | int | optional | — | `CURLIX_AGENT_MASK_NER_THREADS` | >= 1 |
 | `mask.rules` | object/list | optional | — | — |  |
 | `mask.rules[].name` | string | optional | — | — |  |
 | `mask.rules[].entity` | string | optional | — | — |  |
@@ -785,6 +800,10 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `masking.anonymizeUrl` | string | optional | — | `CURLIX_AGENT_MASK_ANONYMIZE_URL` |  |
 | `masking.language` | string | optional | en | `CURLIX_AGENT_MASK_LANGUAGE` |  |
 | `masking.entities` | list of string | optional | — | `CURLIX_AGENT_MASK_ENTITIES` |  |
+| `masking.ignored` | list of string | optional | — | `CURLIX_AGENT_MASK_IGNORED_ENTITIES` | subtracted from entities/default set |
+| `masking.ner.enabled` | bool | optional | — | `CURLIX_AGENT_MASK_NER_ENABLED` |  |
+| `masking.ner.modelsDir` | string | optional | — | `CURLIX_AGENT_MASK_NER_MODELS_DIR` | missing model fails closed when enabled |
+| `masking.ner.threads` | int | optional | — | `CURLIX_AGENT_MASK_NER_THREADS` | >= 1 |
 | `masking.rules` | object/list | optional | — | — | same strategies as `mask.rules` |
 | `masking.rules[].name` | string | optional | — | — |  |
 | `masking.rules[].entity` | string | optional | — | — |  |

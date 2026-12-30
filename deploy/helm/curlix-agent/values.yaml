@@ -190,7 +190,12 @@ k8sExec:
 masking:
   enabled: true
   mode: best-effort # CURLIX_AGENT_MASK_MODE
-  entities: "" # CURLIX_AGENT_MASK_ENTITIES — empty = all supported entity types
+  entities: "" # CURLIX_AGENT_MASK_ENTITIES — empty = default 7 entity types
+  ignored: "" # CURLIX_AGENT_MASK_IGNORED_ENTITIES — subtracted from entities/default set
+  ner:
+    enabled: "" # CURLIX_AGENT_MASK_NER_ENABLED — empty = unset, "true"/"false"
+    modelsDir: "" # CURLIX_AGENT_MASK_NER_MODELS_DIR — enabled + missing model fails closed
+    threads: "" # CURLIX_AGENT_MASK_NER_THREADS — explicit value must be >= 1
   # LLM labelling (opt-in, proposals only — never redacts alone).
   # Equivalent to masking.llm in curlix.yaml; docs/configuration.md.
   llm:

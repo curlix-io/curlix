@@ -22,6 +22,8 @@ package ner
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -70,6 +72,73 @@ type Config struct {
 	ModelPath  string
 	FailClosed bool
 	MinScore   float64
+	// ModelsDir is the operator model directory (mask.ner.models_dir
+	// / masking.ner.modelsDir). When set with ModeModel it is the
+	// model location; it must exist and be non-empty.
+	ModelsDir string
+	// Threads bounds model inference parallelism. 0 means unset
+	// (backend default); a negative value is invalid. Configuration
+	// layers reject an explicit threads < 1 before this point.
+	Threads int
+}
+
+// OperatorConfig is the mask.ner / masking.ner YAML shape.
+type OperatorConfig struct {
+	Enabled   *bool // nil = unset (embedded runs iff NER entities are enabled)
+	ModelsDir string
+	Threads   *int // nil = unset; explicit value must be >= 1
+}
+
+// NewFromOperatorConfig builds the detector for mask.ner /
+// masking.ner. Enabled unset returns (nil, nil): the caller keeps
+// today's behavior (embedded detector when PERSON/LOCATION/
+// ORGANIZATION are in the entity set). Enabled=false returns
+// (nil, nil) with off=true. Enabled=true with no ModelsDir returns
+// the embedded detector. Enabled=true with ModelsDir requires that
+// directory to exist, be non-empty, and have a registered model
+// backend — otherwise ErrUnavailable (fail closed, never silently
+// degrade to no detection).
+func NewFromOperatorConfig(cfg OperatorConfig) (detector Detector, off bool, err error) {
+	if cfg.Threads != nil && *cfg.Threads < 1 {
+		return nil, false, fmt.Errorf("%w: ner threads must be >= 1, got %d", ErrUnavailable, *cfg.Threads)
+	}
+	if cfg.Enabled == nil {
+		if cfg.ModelsDir != "" || cfg.Threads != nil {
+			return nil, false, fmt.Errorf("%w: ner models_dir/threads require ner.enabled: true", ErrUnavailable)
+		}
+		return nil, false, nil
+	}
+	if !*cfg.Enabled {
+		return nil, true, nil
+	}
+	threads := 0
+	if cfg.Threads != nil {
+		threads = *cfg.Threads
+	}
+	if cfg.ModelsDir == "" {
+		d, err := New(Config{Mode: ModeEmbedded, Threads: threads})
+		return d, false, err
+	}
+	if err := checkModelsDir(cfg.ModelsDir); err != nil {
+		return nil, false, err
+	}
+	d, err := New(Config{Mode: ModeModel, ModelsDir: cfg.ModelsDir, Threads: threads})
+	return d, false, err
+}
+
+func checkModelsDir(dir string) error {
+	// One ReadDir covers missing, not-a-directory, and unreadable:
+	// all fail closed with ErrUnavailable.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("%w: ner models_dir %q: %v", ErrUnavailable, dir, err)
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			return nil // at least one model file present
+		}
+	}
+	return fmt.Errorf("%w: ner models_dir %q contains no model file", ErrUnavailable, dir)
 }
 
 // ModelFactory builds a Detector from an operator-supplied model
@@ -101,6 +170,9 @@ func lookupFactory(name string) ModelFactory {
 // first, then "model"); without one it fails closed with
 // ErrUnavailable rather than pretending model detection is on.
 func New(cfg Config) (Detector, error) {
+	if cfg.Threads < 0 {
+		return nil, fmt.Errorf("%w: ner threads must be >= 1, got %d", ErrUnavailable, cfg.Threads)
+	}
 	switch cfg.Mode {
 	case "", ModeEmbedded:
 		return &Embedded{MinScore: cfg.MinScore}, nil
@@ -108,7 +180,16 @@ func New(cfg Config) (Detector, error) {
 		return nil, nil
 	case ModeModel:
 		if strings.TrimSpace(cfg.ModelPath) == "" {
+			cfg.ModelPath = strings.TrimSpace(cfg.ModelsDir)
+		}
+		if cfg.ModelPath == "" {
 			return nil, fmt.Errorf("%w: model mode requires a model path", ErrUnavailable)
+		}
+		if cfg.ModelsDir != "" {
+			if err := checkModelsDir(cfg.ModelsDir); err != nil {
+				return nil, err
+			}
+			cfg.ModelPath = filepath.Clean(cfg.ModelsDir)
 		}
 		f := lookupFactory("onnx")
 		if f == nil {

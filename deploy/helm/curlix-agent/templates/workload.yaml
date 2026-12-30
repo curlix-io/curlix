@@ -195,6 +195,22 @@ spec:
             - name: CURLIX_AGENT_MASK_ENTITIES
               value: {{ .Values.masking.entities | quote }}
             {{- end }}
+            {{- if .Values.masking.ignored }}
+            - name: CURLIX_AGENT_MASK_IGNORED_ENTITIES
+              value: {{ .Values.masking.ignored | quote }}
+            {{- end }}
+            {{- if .Values.masking.ner.enabled }}
+            - name: CURLIX_AGENT_MASK_NER_ENABLED
+              value: {{ .Values.masking.ner.enabled | quote }}
+            {{- end }}
+            {{- if .Values.masking.ner.modelsDir }}
+            - name: CURLIX_AGENT_MASK_NER_MODELS_DIR
+              value: {{ .Values.masking.ner.modelsDir | quote }}
+            {{- end }}
+            {{- if .Values.masking.ner.threads }}
+            - name: CURLIX_AGENT_MASK_NER_THREADS
+              value: {{ .Values.masking.ner.threads | quote }}
+            {{- end }}
             {{- if .Values.masking.llm.endpoint }}
             - name: CURLIX_AGENT_LABELLER_LLM_ENDPOINT
               value: {{ .Values.masking.llm.endpoint | quote }}

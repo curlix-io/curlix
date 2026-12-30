@@ -83,6 +83,21 @@ type NativeProxy struct {
 	// and are prone to false positives on ordinary business data (see Presidio's own docs for its
 	// NER entity cost tiers). Opt into those explicitly.
 	MaskEntities []string
+	// MaskIgnored entity types are subtracted from MaskEntities (or
+	// the default set) on both local and remote paths
+	// (CURLIX_AGENT_MASK_IGNORED_ENTITIES; mask.ignored /
+	// masking.ignored). Naming a type in both lists is a YAML
+	// validation error.
+	MaskIgnored []string
+	// MaskNER* is mask.ner / masking.ner: Enabled nil = unset
+	// (embedded detector iff PERSON/LOCATION/ORGANIZATION enabled),
+	// true = bundled NER on (adding those entities unless ignored),
+	// false = NER off. ModelsDir set + enabled requires a real model
+	// directory and a registered model backend, else masking fails
+	// closed. Threads 0 = unset; explicit YAML threads must be >= 1.
+	MaskNEREnabled   *bool
+	MaskNERModelsDir string
+	MaskNERThreads   int
 	// MaskAnonymizers is Presidio's /anonymize "anonymizers" object verbatim (CURLIX_AGENT_MASK_ANONYMIZERS,
 	// JSON), letting each entity type get its own strategy (e.g. partial-mask SSNs, hash emails)
 	// instead of the default typed placeholders ("[REDACTED:EMAIL_ADDRESS]" etc., DEFAULT "[REDACTED]").
@@ -387,6 +402,10 @@ func LoadNativeProxy() NativeProxy {
 		MaskAnonymizeURL:      env("CURLIX_AGENT_MASK_ANONYMIZE_URL", ""),
 		MaskLanguage:          env("CURLIX_AGENT_MASK_LANGUAGE", "en"),
 		MaskEntities:          parseEntities(env("CURLIX_AGENT_MASK_ENTITIES", "")),
+		MaskIgnored:           parseEntities(env("CURLIX_AGENT_MASK_IGNORED_ENTITIES", "")),
+		MaskNEREnabled:        parseOptionalBool(env("CURLIX_AGENT_MASK_NER_ENABLED", "")),
+		MaskNERModelsDir:      env("CURLIX_AGENT_MASK_NER_MODELS_DIR", ""),
+		MaskNERThreads:        parseNERThreads(env("CURLIX_AGENT_MASK_NER_THREADS", "")),
 		MaskAnonymizers:       parseAnonymizers(env("CURLIX_AGENT_MASK_ANONYMIZERS", "")),
 		MaskAllowList:         parseAllowList(env("CURLIX_AGENT_MASK_ALLOW_LIST", "")),
 		MaskAllowListMatch:    env("CURLIX_AGENT_MASK_ALLOW_LIST_MATCH", "exact"),
@@ -1006,6 +1025,35 @@ func defaultListen(dbType string) string {
 	default:
 		return ":15432"
 	}
+}
+
+func parseOptionalBool(raw string) *bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		log.Printf("curlix: invalid CURLIX_AGENT_MASK_NER_ENABLED (treating as unset): %q", raw)
+		return nil
+	}
+	return &v
+}
+
+// parseNERThreads returns 0 for unset. An explicit invalid or <1
+// value returns -1 so wiring fails closed instead of silently
+// running with a thread count the operator did not ask for.
+func parseNERThreads(raw string) int {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		log.Printf("curlix: invalid CURLIX_AGENT_MASK_NER_THREADS (must be >= 1): %q", raw)
+		return -1
+	}
+	return n
 }
 
 func parseEntities(raw string) []string {
