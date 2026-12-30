@@ -412,7 +412,7 @@ func runAgentMode(args []string, sidecar bool) int {
 			}
 		}()
 	}
-	// Optional fleet enrollment (control_plane block, Sidecar only):
+	// Optional fleet enrollment (control_plane block, Sidecar and Agent):
 	// outbound enroll/heartbeat/config pull in the background. The
 	// listeners below never wait on it and keep serving standalone
 	// if the control plane is unreachable.

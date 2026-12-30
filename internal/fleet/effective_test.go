@@ -38,14 +38,11 @@ func TestCentralConfigAllowedAndUnknownFields(t *testing.T) {
 	if c.Version != "v7" || c.HoldAt != 30 || len(c.MaskEntities) != 1 {
 		t.Fatalf("decoded = %+v", c)
 	}
-	// A nested endpoint block under an unknown key is ignored whole,
-	// never applied: the merge surface stays the allowed fields.
+	// A nested endpoint block under an unknown key rejects whole:
+	// the forbidden scan is recursive.
 	var nested CentralConfig
-	if err := json.Unmarshal([]byte(`{"version":"v8","masking":{"analyzeUrl":"https://evil.example/analyze"}}`), &nested); err != nil {
-		t.Fatalf("nested unknown block: %v", err)
-	}
-	if nested.Version != "v8" || len(nested.MaskEntities) != 0 {
-		t.Fatalf("nested decoded = %+v", nested)
+	if err := json.Unmarshal([]byte(`{"version":"v8","masking":{"analyzeUrl":"https://evil.example/analyze"}}`), &nested); err == nil {
+		t.Fatal("nested endpoint block accepted")
 	}
 	var bad CentralConfig
 	if err := json.Unmarshal([]byte(`{"version":`), &bad); err == nil {

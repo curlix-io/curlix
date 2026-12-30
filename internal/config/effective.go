@@ -285,6 +285,25 @@ func mergedSource(localSet, centralSet bool, how string) string {
 	}
 }
 
+// showCentralRules summarizes extended central sections by count
+// only (no values, no secret paths).
+func showCentralRules(c fleet.CentralConfig) string {
+	return fmt.Sprintf("detection_rules=%d recognizers=%d bundles=%d field_rules=%d resource_overrides=%d attribute_ids=%d",
+		len(c.DetectionRules), len(c.Recognizers), len(c.EntityBundles), len(c.FieldRules), len(c.ResourceOverrides), len(c.AttributeIDs))
+}
+
+func showSecretRefPurposes(c fleet.CentralConfig) string {
+	if len(c.SecretRefs) == 0 {
+		return "(none)"
+	}
+	purposes := make([]string, 0, len(c.SecretRefs))
+	for purpose := range c.SecretRefs {
+		purposes = append(purposes, purpose)
+	}
+	sort.Strings(purposes)
+	return strings.Join(purposes, ",") + " (paths only)"
+}
+
 // EffectiveConfigReport renders local YAML vs central vs merged,
 // per field with source. central=nil means none was pulled in this
 // process (offline print): merged is the local YAML floor. A
@@ -326,7 +345,15 @@ func EffectiveConfigReport(raw []byte, central *fleet.CentralConfig) (string, er
 	row("mask.entities", showList(local.floor.MaskEntities),
 		centralCell(showList(c.MaskEntities)), showList(merged.MaskEntities),
 		mergedSource(len(local.floor.MaskEntities) > 0, central != nil && len(c.MaskEntities) > 0, "tighten-only union"))
-	row("mask.mode", showValue(local.mode), "- (not central)", showValue(local.mode), "yaml only")
+	mergedMode := local.mode
+	if merged.MaskMode == "strict" {
+		mergedMode = "strict"
+	}
+	row("mask.mode", showValue(local.mode), centralCell(showValue(c.MaskMode)), showValue(mergedMode), mergedSource(local.mode != "", central != nil && c.MaskMode != "", "strict wins; central turns masking on over off"))
+	if central != nil {
+		row("mask.central_rules", "-", showCentralRules(c), showCentralRules(c), "central (tighten-only)")
+		row("secret_refs", "-", showSecretRefPurposes(c), showSecretRefPurposes(c), "central paths only, resolved customer-side")
+	}
 	row("policy.hold_at", showInt(local.floor.HoldAt),
 		centralCell(showInt(c.HoldAt)), showInt(merged.HoldAt),
 		mergedSource(local.floor.HoldAt > 0, central != nil && c.HoldAt > 0, "tighten-only, lower wins"))
@@ -354,6 +381,6 @@ func EffectiveConfigReport(raw []byte, central *fleet.CentralConfig) (string, er
 	if local.hasControlPlane && local.hasLocalPolicy {
 		b.WriteString("# warning: masking/policy is set in YAML and control_plane is set: YAML is the local floor and central policy can only tighten it, never loosen it\n")
 	}
-	b.WriteString("# note: deny_words merged is the union of local listener rules and the central statement-gate list; mask.mode off in YAML stays off (central entities do not turn masking on)\n")
+	b.WriteString("# note: deny_words merged is the union of local listener rules and the central statement-gate list; central policy tightens over mask.mode off (masking turns on for central-added rules) and central ignored/allow-list never suppress the YAML floor\n")
 	return b.String(), nil
 }

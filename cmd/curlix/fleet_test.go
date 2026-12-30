@@ -30,14 +30,16 @@ func TestStartFleet(t *testing.T) {
 	cfg.NativeProxy.MaskEntities = []string{"EMAIL_ADDRESS"}
 	cfg.NativeProxy.StatementGateJSON = `{"holdAt":50,"blockAt":90,"approverToken":"approver-token-123456","approverListen":"127.0.0.1:18091"}`
 
-	// Agent role: never starts.
+	// Agent role: also starts (control_plane configured), role=agent.
 	fleetConfig = func() (*fleet.Settings, error) {
 		return &fleet.Settings{URL: "https://control.example.com", EnrollmentToken: "x", HeartbeatSeconds: 30, ConfigPull: true}, nil
 	}
 	startFleet(context.Background(), false, cfg, nil, nil, nil, fleetTestLogger())
-	if started != nil {
-		t.Fatal("fleet started in agent role")
+	<-done
+	if started == nil || started.Role != "agent" {
+		t.Fatalf("fleet did not start in agent role: %+v", started)
 	}
+	started = nil
 	// Absent block: standalone.
 	fleetConfig = func() (*fleet.Settings, error) { return nil, nil }
 	startFleet(context.Background(), true, cfg, nil, nil, nil, fleetTestLogger())
@@ -58,6 +60,9 @@ func TestStartFleet(t *testing.T) {
 	<-done
 	if started == nil {
 		t.Fatal("fleet not started")
+	}
+	if started.Role != "sidecar" {
+		t.Fatalf("role = %q, want sidecar", started.Role)
 	}
 	if started.Settings.Name != "host-1" {
 		t.Fatalf("name = %q, want hostname default", started.Settings.Name)

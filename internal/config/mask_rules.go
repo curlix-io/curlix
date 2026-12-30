@@ -58,11 +58,10 @@ func compileMaskRules(inputs []maskRuleInput, source string) (compiledMaskRules,
 		if err != nil {
 			return compiledMaskRules{}, err
 		}
+		// resolveRef fails closed on an empty resolved secret, so a
+		// configured salt ref can never yield an empty salt here.
 		strat := in.strategy
 		strat.Salt = salt
-		if in.saltRef != nil && salt == "" {
-			return compiledMaskRules{}, fmt.Errorf("%s.salt: secret resolved empty", src)
-		}
 		if err := strat.Validate(); err != nil {
 			return compiledMaskRules{}, fmt.Errorf("%s: %w", src, err)
 		}

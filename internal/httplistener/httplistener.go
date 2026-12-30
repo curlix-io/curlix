@@ -457,7 +457,7 @@ func New(cfg Config, opts Options) (*Server, error) {
 	cfg.Masking.Entities, cfg.Masking.Fields = cfg.Options.MergeMaskOverride(cfg.Masking.Entities, cfg.Masking.Fields)
 	s := &Server{
 		cfg: cfg, audit: audit, client: client, verifiers: map[string]*identity.Verifier{},
-		pathMasker: mask.NewLocal(mask.LocalConfig{Anonymizers: cfg.Masking.Anonymizers}),
+		pathMasker: mask.NewLocal(mask.LocalConfig{Anonymizers: cfg.Masking.Anonymizers, ConnectionKey: cfg.Name}),
 		pending:    map[string]*pending{},
 		now:        opts.Now,
 		recorder:   opts.Recorder,
@@ -506,7 +506,7 @@ func New(cfg Config, opts Options) (*Server, error) {
 		for _, e := range entities {
 			upper = append(upper, strings.ToUpper(e))
 		}
-		s.masker = mask.NewLocal(mask.LocalConfig{Entities: upper, Anonymizers: cfg.Masking.Anonymizers})
+		s.masker = mask.NewLocal(mask.LocalConfig{Entities: upper, Anonymizers: cfg.Masking.Anonymizers, ConnectionKey: cfg.Name})
 		s.fields = map[string]bool{}
 		for _, f := range cfg.Masking.Fields {
 			s.fields[strings.ToLower(strings.TrimSpace(f))] = true

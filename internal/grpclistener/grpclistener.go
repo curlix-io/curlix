@@ -407,7 +407,7 @@ func New(cfg Config, opts Options) (*Server, error) {
 			for _, e := range entities {
 				upper = append(upper, strings.ToUpper(e))
 			}
-			pm.masker = mask.NewLocal(mask.LocalConfig{Entities: upper, Anonymizers: cfg.Masking.Anonymizers})
+			pm.masker = mask.NewLocal(mask.LocalConfig{Entities: upper, Anonymizers: cfg.Masking.Anonymizers, ConnectionKey: cfg.Name})
 		}
 		s.masker = pm
 	}
