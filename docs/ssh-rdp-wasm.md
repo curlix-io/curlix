@@ -192,8 +192,13 @@ tokens, and `key=value` secrets in the governed text are scrubbed
 never sent:
 
 ```json
-{"kind":"judge","protocol":"postgres","actor":"alice","resource":"orders","action":"statement","statement_hash":"<sha256>","statement_length":57,"redacted_text":"DELETE FROM users WHERE email='?' AND id=?"}
+{"kind":"judge","protocol":"postgres","actor":"alice","resource":"orders","action":"statement","statement_hash":"<hmac-sha256>","statement_length":57,"redacted_text":"DELETE FROM users WHERE email='?' AND id=?"}
 ```
+
+`statement_hash` is HMAC-SHA256 of `redacted_text` under a
+per-process key that never leaves the agent host: a correlation
+value for the judge, not reproducible across restarts and not
+usable to confirm candidate statement text.
 
 Reply with exactly `{"decision":"allow|hold|deny","reason":"…"}`
 (`block` is accepted for `deny`); unknown fields, oversized or
