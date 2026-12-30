@@ -30,6 +30,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/curlix-io/curlix/internal/secretref"
 )
 
 // Settings is the resolved control_plane block. EnrollmentToken is
@@ -59,6 +61,12 @@ type CentralConfig struct {
 	HoldAt       int      `json:"hold_at"`
 	BlockAt      int      `json:"block_at"`
 	DenyWords    []string `json:"deny_words"`
+	// SecretRefs maps a purpose (masking_llm, analyzer, presidio) to a
+	// reference only: "ssm:/path", "secrets-manager:name#key",
+	// "vault:secret/data/path#key", "env:NAME", or "file:/path".
+	// Values never travel central; this Sidecar resolves each path
+	// customer-side with its own identity. Endpoints stay YAML-only.
+	SecretRefs map[string]string `json:"secret_refs,omitempty"`
 }
 
 // LocalFloor is the operator's local config: the floor central
@@ -109,7 +117,40 @@ func ValidateCentral(c CentralConfig) error {
 			return errors.New("fleet config: deny_words entry is empty")
 		}
 	}
+	if len(c.SecretRefs) > 32 {
+		return errors.New("fleet config: secret_refs has too many entries")
+	}
+	for purpose, ref := range c.SecretRefs {
+		if purpose == "" || len(purpose) > 64 || strings.ContainsAny(purpose, " \t") {
+			return fmt.Errorf("fleet config: secret_refs purpose %q is invalid", purpose)
+		}
+		if _, _, err := secretref.ParseCentralRef(ref); err != nil {
+			return fmt.Errorf("fleet config: secret_refs[%s]: %w", purpose, err)
+		}
+	}
 	return nil
+}
+
+// resolveSecretRefs resolves every central reference customer-side.
+// Any failure rejects the whole pulled config (last good keeps
+// applying); resolved values are held in memory only.
+func resolveSecretRefs(refs map[string]string) (map[string]string, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]string, len(refs))
+	for purpose, ref := range refs {
+		kind, path, err := secretref.ParseCentralRef(ref)
+		if err != nil {
+			return nil, err
+		}
+		v, err := secretref.Resolve(context.Background(), kind, path)
+		if err != nil {
+			return nil, fmt.Errorf("secret_refs[%s]: %w", purpose, err)
+		}
+		out[purpose] = v
+	}
+	return out, nil
 }
 
 // MergeTightenOnly merges central config over the local floor
@@ -168,6 +209,19 @@ type appliedState struct {
 	effective Effective
 	version   string
 	central   *CentralConfig
+	secrets   map[string]string
+}
+
+// ResolvedSecret returns a customer-side resolved central secret
+// reference value by purpose (masking_llm, analyzer, presidio).
+// The value never came from central config; only its path did.
+func ResolvedSecret(purpose string) (string, bool) {
+	st := applied.Load()
+	if st == nil {
+		return "", false
+	}
+	v, ok := st.secrets[purpose]
+	return v, ok && v != ""
 }
 
 var applied atomic.Pointer[appliedState]
@@ -340,7 +394,17 @@ func (c *Client) applyConfig(cfg *CentralConfig) {
 		c.logger().Warn("fleet: ignoring invalid central config, keeping last good", "error", err)
 		return
 	}
+	secrets, err := resolveSecretRefs(cfg.SecretRefs)
+	if err != nil {
+		c.logger().Warn("fleet: ignoring central config, secret reference did not resolve customer-side, keeping last good", "error", err)
+		return
+	}
 	SetAppliedCentral(MergeTightenOnly(c.Floor, *cfg), *cfg)
+	if st := applied.Load(); st != nil {
+		cp := *st
+		cp.secrets = secrets
+		applied.Store(&cp)
+	}
 	c.appliedVer = cfg.Version
 	c.logger().Info("fleet: applied central config", "config_version", cfg.Version)
 }

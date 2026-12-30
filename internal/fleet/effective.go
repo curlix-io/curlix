@@ -16,13 +16,15 @@ import (
 //     deny words) is tighten-only over the YAML floor: entities and
 //     deny words union, thresholds take the lower set value. Central
 //     config can never loosen what YAML set.
-//   - Customer endpoints and secrets (Presidio/LLM URLs, API key
-//     references, approver/enrollment tokens) are YAML-only, never
-//     central and never set from a console. A pulled config that
-//     carries an endpoint or secret field is rejected below, so a
-//     compromised or misconfigured control plane cannot redirect
-//     customer-side calls or plant a credential.
-const Precedence = "OSS: YAML only; Paid central policy (mask entities, hold/block thresholds, deny words) tighten-only over YAML; customer endpoints/secrets (Presidio/LLM URLs, key refs) YAML only, never central"
+//   - Customer endpoints and secret values are YAML-only, never
+//     central. The one exception is secret_refs: purpose -> path
+//     reference only (ssm:/..., secrets-manager:name#key,
+//     vault:path#key, env:NAME, file:/path), resolved by this
+//     Sidecar customer-side. A pulled config carrying an endpoint
+//     or a secret value is rejected below, so a compromised or
+//     misconfigured control plane cannot redirect customer-side
+//     calls or plant a credential.
+const Precedence = "OSS: YAML only; Paid central policy (mask entities, hold/block thresholds, deny words) tighten-only over YAML; customer endpoints/secret values YAML only, never central; secret_refs paths only, resolved customer-side"
 
 // centralAllowedFields is the complete central policy surface.
 // Anything else is either rejected (endpoint/secret-shaped, below)
@@ -34,6 +36,7 @@ var centralAllowedFields = map[string]bool{
 	"hold_at":       true,
 	"block_at":      true,
 	"deny_words":    true,
+	"secret_refs":   true,
 }
 
 // forbiddenCentralField reports whether a central-config field name
