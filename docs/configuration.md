@@ -71,6 +71,46 @@ inference for `config print`: listener-only YAML infers `sidecar`;
 identity/Gateway-dial YAML infers `agent`; gateway/control-plane
 YAML infers `gateway`. The CLI subcommand is authoritative.
 
+## One place: where each field is set
+
+One source of truth per tier. The same field is never edited in two
+places with undefined precedence:
+
+| Field | OSS Sidecar | Paid (central policy) | Paid YAML role |
+|---|---|---|---|
+| Mask entities | `mask.entities` / `masking.entities` | Console policy, pulled as `mask_entities` | Local floor; central only adds (union) |
+| Mask mode | `mask.mode` / `masking.mode` | Not central | YAML only; `off` stays off |
+| Hold / block thresholds | `policy.hold_at` / `policy.block_at` | Console policy, pulled as `hold_at` / `block_at` | Local floor; central only lowers |
+| Deny words | Listener `deny_words` | Console policy, pulled as `deny_words` | Local floor; central only adds (union) |
+| Presidio URLs / language | `masking.analyzeUrl` / `anonymizeUrl` / `language` | Never central, never console | YAML only (customer endpoint) |
+| LLM endpoint / model / key ref | `masking.llm.*` | Never central, never console | YAML only (customer endpoint, `{env:}`/`{file:}` key ref) |
+| Approver / enrollment tokens | `{env:}`/`{file:}` refs in YAML | Never central | YAML only, refs only |
+| Listeners / upstreams | `listeners:` | Not central | YAML only (wiring) |
+| Fleet enrollment | — (standalone) | `control_plane:` opts in | YAML bootstrap: URL + enrollment token ref |
+
+Precedence, stated once: **OSS is YAML only. Paid central policy
+(mask entities, hold/block thresholds, deny words) is tighten-only
+over YAML — it can add entities/deny words and lower thresholds,
+never loosen what YAML set. Customer endpoints and secrets
+(Presidio/LLM URLs, key references) are YAML only, never central
+and never set from a console.** A pulled central config carrying an
+endpoint or secret field is rejected whole and the last good config
+keeps applying.
+
+See the merge before you run it (offline, read-only, secrets shown
+as references only):
+
+```bash
+curlix sidecar --config curlix.yaml --print-effective-config
+# preview a central config file against your YAML floor:
+curlix sidecar --config curlix.yaml --print-effective-config --central-config central.json
+```
+
+Each row shows local YAML vs central vs merged with its source.
+`--validate` warns when masking/policy is set in YAML while
+`control_plane:` is also set, because YAML then acts as the local
+floor that central policy can only tighten.
+
 ## Secrets
 
 Secrets are references only, never inline values:
