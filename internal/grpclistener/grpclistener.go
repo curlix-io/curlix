@@ -100,17 +100,18 @@ type Caller struct {
 // neither text nor a nested message, instead of forwarding it
 // uninspected.
 type Masking struct {
-	Enabled  *bool    `json:"enabled,omitempty"`
-	Entities []string `json:"entities,omitempty"`
-	Fields   []int    `json:"fields,omitempty"`
-	Strict   bool     `json:"strict,omitempty"`
+	Enabled     *bool          `json:"enabled,omitempty"`
+	Entities    []string       `json:"entities,omitempty"`
+	Fields      []int          `json:"fields,omitempty"`
+	Strict      bool           `json:"strict,omitempty"`
+	Anonymizers map[string]any `json:"anonymizers,omitempty"`
 }
 
 func (m Masking) active() bool {
 	if m.Enabled != nil && !*m.Enabled {
 		return false
 	}
-	return len(m.Entities) > 0 || len(m.Fields) > 0
+	return len(m.Entities) > 0 || len(m.Fields) > 0 || len(m.Anonymizers) > 0
 }
 
 // Analyzer configures local risk-score thresholds (1..100); zero
@@ -268,6 +269,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("masking entity %q is not a detector entity (want one of %s, or *)", e, strings.Join(httplistener.KnownEntities(), ", "))
 		}
 	}
+	if err := mask.ValidateAnonymizers(c.Masking.Anonymizers); err != nil {
+		return err
+	}
 	for _, f := range c.Masking.Fields {
 		if f <= 0 || f > 536870911 {
 			return fmt.Errorf("masking field number %d is out of range", f)
@@ -384,7 +388,7 @@ func New(cfg Config, opts Options) (*Server, error) {
 		for _, f := range cfg.Masking.Fields {
 			pm.fields[f] = true
 		}
-		if len(cfg.Masking.Entities) > 0 {
+		if len(cfg.Masking.Entities) > 0 || len(cfg.Masking.Anonymizers) > 0 {
 			entities := cfg.Masking.Entities
 			if len(entities) == 1 && entities[0] == "*" {
 				entities = nil // detector default set
@@ -393,7 +397,7 @@ func New(cfg Config, opts Options) (*Server, error) {
 			for _, e := range entities {
 				upper = append(upper, strings.ToUpper(e))
 			}
-			pm.masker = mask.NewLocal(mask.LocalConfig{Entities: upper})
+			pm.masker = mask.NewLocal(mask.LocalConfig{Entities: upper, Anonymizers: cfg.Masking.Anonymizers})
 		}
 		s.masker = pm
 	}

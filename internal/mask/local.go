@@ -2,8 +2,6 @@ package mask
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"net"
 	"regexp"
 	"sort"
@@ -366,29 +364,7 @@ func (l *Local) Detect(_ context.Context, text string) (string, float64, bool) {
 }
 
 func (l *Local) replacement(entity, value string) string {
-	op, _ := l.anonymizers[entity].(map[string]any)
-	if op == nil {
-		op, _ = l.anonymizers["DEFAULT"].(map[string]any)
-	}
-	if op == nil {
-		return "[REDACTED:" + entity + "]"
-	}
-	switch op["type"] {
-	case "replace":
-		if nv, ok := op["new_value"].(string); ok {
-			return nv
-		}
-		return "[REDACTED:" + entity + "]"
-	case "redact":
-		return ""
-	case "hash":
-		sum := sha256.Sum256([]byte(value))
-		return hex.EncodeToString(sum[:])
-	case "mask":
-		return string(partialMask([]byte(value)))
-	default:
-		return "[REDACTED:" + entity + "]"
-	}
+	return applyAnonymizerOp(l.anonymizers, entity, value)
 }
 
 // MaskRow masks eligible free-text values in-process. Column/mandatory rules

@@ -62,6 +62,7 @@ type simpleListener struct {
 // simpleShared is the mask:/policy: state every simple listener shares.
 type simpleShared struct {
 	entities       []string
+	anonymizers    map[string]any
 	maskOff        bool
 	holdAt         *int
 	blockAt        *int
@@ -71,28 +72,28 @@ type simpleShared struct {
 	maxPending     *int
 }
 
-func sharedSimple(cfg nestedConfig) simpleShared {
+func sharedSimple(cfg nestedConfig) (simpleShared, error) {
 	var sh simpleShared
+	compiled, err := topLevelMaskRules(cfg)
+	if err != nil {
+		return sh, err
+	}
+	sh.anonymizers = compiled.anonymizers
 	if cfg.Mask != nil {
 		sh.entities = append(sh.entities, cfg.Mask.Entities...)
-		for _, r := range cfg.Mask.Rules {
-			if r.Entity != "" {
-				sh.entities = append(sh.entities, r.Entity)
-			}
-			sh.entities = append(sh.entities, r.Entities...)
-		}
 		sh.maskOff = cfg.Mask.Mode == ModeOff || (cfg.Mask.Enabled != nil && !*cfg.Mask.Enabled)
+	} else {
+		sh.entities = append(sh.entities, cfg.Masking.Entities...)
 	}
+	sh.entities = append(sh.entities, compiled.entities...)
 	if cfg.Policy != nil {
 		sh.holdAt, sh.blockAt = cfg.Policy.HoldAt, cfg.Policy.BlockAt
 		sh.approverListen, sh.approvalTTL, sh.maxPending = cfg.Policy.ApproverListen, cfg.Policy.ApprovalTTL, cfg.Policy.MaxPending
 		if cfg.Policy.ApproverToken != nil {
-			// marshalPolicy already resolved (and errored on) this
-			// ref before listeners translate; ignore the repeat.
 			sh.approverToken, _ = cfg.Policy.ApproverToken.resolve()
 		}
 	}
-	return sh
+	return sh, nil
 }
 
 // fieldSet names every protocol-specific field that is set, so a
@@ -154,6 +155,9 @@ func (sh simpleShared) masking() map[string]any {
 	if len(sh.entities) > 0 {
 		m["entities"] = sh.entities
 	}
+	if len(sh.anonymizers) > 0 {
+		m["anonymizers"] = sh.anonymizers
+	}
 	return m
 }
 
@@ -197,7 +201,10 @@ func translateSimpleListeners(cfg nestedConfig, set func(key, value, source stri
 			}
 		}
 	}
-	sh := sharedSimple(cfg)
+	sh, err := sharedSimple(cfg)
+	if err != nil {
+		return err
+	}
 	seenListen := map[string]string{}
 	if sh.approverListen != "" {
 		seenListen[sh.approverListen] = "policy.approver_listen"

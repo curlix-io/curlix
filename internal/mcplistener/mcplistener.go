@@ -93,9 +93,10 @@ type Caller struct {
 // default set (the default when none are listed). Fields are JSON object
 // keys masked at any depth (case-insensitive).
 type Masking struct {
-	Enabled  *bool    `json:"enabled,omitempty"`
-	Entities []string `json:"entities,omitempty"`
-	Fields   []string `json:"fields,omitempty"`
+	Enabled     *bool          `json:"enabled,omitempty"`
+	Entities    []string       `json:"entities,omitempty"`
+	Fields      []string       `json:"fields,omitempty"`
+	Anonymizers map[string]any `json:"anonymizers,omitempty"`
 }
 
 func (m Masking) active() bool { return m.Enabled == nil || *m.Enabled }
@@ -264,6 +265,9 @@ func (c *Config) Validate() error {
 		if !knownEntity(e) {
 			return fmt.Errorf("masking entity %q is not a detector entity (want one of %s, or *)", e, strings.Join(KnownEntities(), ", "))
 		}
+	}
+	if err := mask.ValidateAnonymizers(c.Masking.Anonymizers); err != nil {
+		return err
 	}
 	return nil
 }
@@ -492,7 +496,7 @@ func New(cfg Config, opts Options) (*Server, error) {
 		for _, e := range entities {
 			upper = append(upper, strings.ToUpper(e))
 		}
-		s.masker = mask.NewLocal(mask.LocalConfig{Entities: upper})
+		s.masker = mask.NewLocal(mask.LocalConfig{Entities: upper, Anonymizers: cfg.Masking.Anonymizers})
 		s.fields = map[string]bool{}
 		for _, f := range cfg.Masking.Fields {
 			s.fields[strings.ToLower(strings.TrimSpace(f))] = true

@@ -463,3 +463,25 @@ func TestAnalyzerConfigValidation(t *testing.T) {
 		t.Fatalf("ParseConfigs analyzer: %v %+v", err, cfgs)
 	}
 }
+
+// A malformed masking strategy op fails listener validation at
+// startup; the same config with a valid partial op passes.
+func TestConfigValidateAnonymizers(t *testing.T) {
+	cfg := Config{
+		Name: "x", Listen: "127.0.0.1:18080", Upstream: "https://api.internal",
+		Callers: []Caller{{Name: "c", Token: readerToken}},
+		Masking: Masking{
+			Entities: []string{"US_SSN"},
+			Anonymizers: map[string]any{"US_SSN": map[string]any{
+				"type": "partial", "curlix_strategy": true, "keep_last": float64(99),
+			}},
+		},
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "masking anonymizer") {
+		t.Fatalf("invalid anonymizer: err = %v", err)
+	}
+	cfg.Masking.Anonymizers["US_SSN"].(map[string]any)["keep_last"] = float64(4)
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid anonymizer: %v", err)
+	}
+}

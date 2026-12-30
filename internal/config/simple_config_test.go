@@ -136,7 +136,7 @@ func TestSimpleConfigRejectsBoilerplate(t *testing.T) {
 
 func TestSimpleConfigErrors(t *testing.T) {
 	for name, doc := range map[string]string{
-		"mask strategy":      "mask:\n  rules:\n    - {name: x, entity: EMAIL_ADDRESS, strategy: hash}\n",
+		"mask strategy":      "mask:\n  rules:\n    - {name: x, entity: EMAIL_ADDRESS, strategy: scramble}\n",
 		"policy and gate":    "policy:\n  hold_at: 25\nagent:\n  statementGate:\n    holdAt: 25\n",
 		"listeners+targets":  "listeners:\n  - {protocol: postgres, listen: 127.0.0.1:15432, upstream: db.internal:5432}\ntargets:\n  - {name: db, addr: db.internal:5432}\n",
 		"bad protocol":       "listeners:\n  - {protocol: oracle, listen: 127.0.0.1:11521, upstream: db.internal:1521}\n",

@@ -22,9 +22,10 @@ func marshalSQLListeners(cfg nestedConfig) (string, error) {
 		return v, nil
 	}
 	type masking struct {
-		Enabled  *bool    `json:"enabled,omitempty"`
-		Entities []string `json:"entities,omitempty"`
-		Fields   []string `json:"fields,omitempty"`
+		Enabled     *bool          `json:"enabled,omitempty"`
+		Entities    []string       `json:"entities,omitempty"`
+		Fields      []string       `json:"fields,omitempty"`
+		Anonymizers map[string]any `json:"anonymizers,omitempty"`
 	}
 	type gate struct {
 		HoldAt         int    `json:"holdAt,omitempty"`
@@ -55,13 +56,16 @@ func marshalSQLListeners(cfg nestedConfig) (string, error) {
 	out := make([]listener, 0, len(cfg.Agent.SQLListeners))
 	for i, l := range cfg.Agent.SQLListeners {
 		src := fmt.Sprintf("agent.sqlListeners[%d]", i)
+		maskEntities, anonymizers, err := listenerMasking(cfg, l.Masking.Entities, l.Masking.Rules, src+".masking.rules")
+		if err != nil {
+			return "", err
+		}
 		entry := listener{
 			Name: l.Name, Dialect: l.Dialect, Listen: l.Listen, Upstream: l.Upstream,
 			UpstreamUser: l.UpstreamUser, UpstreamDatabase: l.UpstreamDatabase,
 			WriteAction: l.WriteAction, UpstreamTimeout: l.UpstreamTimeout,
-			Masking: masking{Enabled: l.Masking.Enabled, Entities: l.Masking.Entities, Fields: l.Masking.Fields},
+			Masking: masking{Enabled: l.Masking.Enabled, Entities: maskEntities, Fields: l.Masking.Fields, Anonymizers: anonymizers},
 		}
-		var err error
 		if entry.ClientToken, err = resolve(l.ClientToken, src+".clientToken"); err != nil {
 			return "", err
 		}
