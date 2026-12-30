@@ -1394,7 +1394,10 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, caller, subject, 
 	for k, v := range riskExtra(risk) {
 		extra[k] = v
 	}
-	extra["identity_subject"] = subject
+	// Byte count only: subject may be a raw identity-header value,
+	// which must never land in the audit log in clear text. The
+	// recording actor and upstream identity header keep attribution.
+	extra["identity_subject_bytes"] = len(subject)
 	extra["upstream_status"] = resp.StatusCode
 	extra["masked_values"] = maskedCount
 	extra["response_bytes"] = len(respBody)

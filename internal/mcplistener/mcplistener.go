@@ -670,6 +670,17 @@ func (s *Server) record(caller, method, tool, decision string, status, riskScore
 	if actor == "" {
 		actor = "unauthenticated"
 	}
+	// Session names must never carry a raw identity-header value:
+	// use the config caller name, else a constant. Computed before
+	// the recorder nil-check so every path exercises it.
+	sessionActor := s.callerConfig(actor).Name
+	if sessionActor == "" {
+		if actor == "unauthenticated" {
+			sessionActor = "unauthenticated"
+		} else {
+			sessionActor = "identity"
+		}
+	}
 	action := method
 	if tool != "" {
 		action = method + " " + tool
@@ -678,7 +689,7 @@ func (s *Server) record(caller, method, tool, decision string, status, riskScore
 		action = "mcp"
 	}
 	_, err := s.recorder.Record(recording.Input{
-		SessionID: "mcp-" + s.cfg.Name + "-" + actor,
+		SessionID: "mcp-" + s.cfg.Name + "-" + sessionActor,
 		Actor:     actor,
 		Resource:  s.cfg.Name,
 		Protocol:  "mcp",
@@ -1357,10 +1368,20 @@ func (s *Server) maskValue(v any, key string, count *int) any {
 // auditEvent writes one audit record. No arguments, no payloads, no
 // tokens: caller, method, tool, decision, and the call fingerprint only.
 func (s *Server) auditEvent(start time.Time, caller, method, tool, decision string, status int, extra map[string]any) {
+	// Caller may be a raw identity-header value: audit logs carry
+	// the config caller name (or a constant) and the byte count,
+	// never the identity itself in clear text.
+	auditCaller := s.callerConfig(caller).Name
+	identityBytes := 0
+	if auditCaller == "" && caller != "" {
+		auditCaller = "identity"
+		identityBytes = len(caller)
+	}
 	attrs := []any{
 		"event", "mcp_listener_request",
 		"listener", s.cfg.Name,
-		"caller", caller,
+		"caller", auditCaller,
+		"identity_bytes", identityBytes,
 		"method", method,
 		"tool", tool,
 		"decision", decision,
