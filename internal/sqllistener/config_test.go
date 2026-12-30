@@ -100,7 +100,7 @@ func TestValidateErrors(t *testing.T) {
 	if empty.writeAction() != WriteBlock || empty.upstreamTimeout() != defaultUpstreamTimeout {
 		t.Fatal("defaults wrong")
 	}
-	if len(KnownEntities()) != 7 || !knownEntity("email_address") || knownEntity("NAME") {
+	if len(KnownEntities()) != 45 || !knownEntity("email_address") || knownEntity("NAME") {
 		t.Fatal("known entities wrong")
 	}
 }

@@ -52,6 +52,7 @@ import (
 	"github.com/curlix-io/curlix/internal/accessgrant"
 	"github.com/curlix-io/curlix/internal/analyzer"
 	"github.com/curlix-io/curlix/internal/httplistener"
+	"github.com/curlix-io/curlix/internal/listeneropts"
 	"github.com/curlix-io/curlix/internal/mask"
 	"github.com/curlix-io/curlix/internal/recording"
 	"github.com/curlix-io/curlix/internal/statementgate"
@@ -145,8 +146,11 @@ type Config struct {
 	MaxMessageBytes int `json:"maxMessageBytes,omitempty"`
 	// UpstreamTLS dials the upstream with TLS (system roots unless
 	// UpstreamCAFile is set; UpstreamServerName overrides SNI).
-	UpstreamTLS        bool   `json:"upstreamTls,omitempty"`
-	UpstreamCAFile     string `json:"upstreamCaFile,omitempty"`
+	UpstreamTLS    bool   `json:"upstreamTls,omitempty"`
+	UpstreamCAFile string `json:"upstreamCaFile,omitempty"`
+	// UpstreamCAPEM is the trust.ca_file/ca_dir root bundle
+	// (injected by the config layer); implies upstream TLS.
+	UpstreamCAPEM      string `json:"upstreamCaPem,omitempty"`
 	UpstreamServerName string `json:"upstreamServerName,omitempty"`
 	// UpstreamInsecureSkipVerify is development-only.
 	UpstreamInsecureSkipVerify bool `json:"upstreamInsecureSkipVerify,omitempty"`
@@ -248,6 +252,12 @@ func (c *Config) Validate() error {
 		if _, err := time.ParseDuration(c.ApprovalTTL); err != nil {
 			return fmt.Errorf("approvalTtl: %w", err)
 		}
+	}
+	if c.UpstreamCAPEM != "" && c.UpstreamCAFile != "" {
+		return errors.New("upstreamCaPem (trust) and upstreamCaFile both set; keep one")
+	}
+	if err := listeneropts.ValidateUpstreamCA(c.UpstreamCAPEM, c.UpstreamInsecureSkipVerify); err != nil {
+		return err
 	}
 	if c.MaxMessageBytes < 0 {
 		return errors.New("maxMessageBytes must not be negative")
@@ -423,10 +433,15 @@ var (
 
 func dialUpstream(ctx context.Context, cfg Config) (*grpc.ClientConn, error) {
 	var creds credentials.TransportCredentials
-	if cfg.UpstreamTLS || cfg.UpstreamInsecureSkipVerify {
-		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12} //nolint:gosec // InsecureSkipVerify is an explicit dev-only opt-in below
-		if cfg.UpstreamInsecureSkipVerify {
-			tlsCfg.InsecureSkipVerify = true //nolint:gosec // development-only, documented in config
+	if cfg.UpstreamTLS || cfg.UpstreamInsecureSkipVerify || cfg.UpstreamCAPEM != "" {
+		// InsecureSkipVerify is an explicit dev-only opt-in and
+		// conflicts with a CA bundle (Validate rejects both).
+		tlsCfg, err := listeneropts.UpstreamTLSConfig(cfg.UpstreamCAPEM, cfg.UpstreamInsecureSkipVerify)
+		if err != nil {
+			return nil, err
+		}
+		if tlsCfg == nil {
+			tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
 		}
 		if cfg.UpstreamCAFile != "" {
 			pem, err := readCAFile(cfg.UpstreamCAFile)

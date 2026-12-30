@@ -8,7 +8,11 @@ import (
 	"net"
 
 	"github.com/curlix-io/curlix/internal/config"
+	"github.com/curlix-io/curlix/internal/listeneropts"
+	"github.com/curlix-io/curlix/internal/safetyrules"
+	"github.com/curlix-io/curlix/internal/statementgate"
 	"github.com/curlix-io/curlix/internal/tunnel"
+	"github.com/curlix-io/curlix/internal/wasmplugin"
 	"github.com/curlix-io/curlix/internal/wire/k8sapi"
 )
 
@@ -17,6 +21,10 @@ import (
 // than a one-time login handshake (see k8sapi's package doc) — deps.Engine/deps.Resolver's
 // per-connection shapes don't fit, so this builds the k8sapi engine and resolver directly from cfg.
 func serveK8sStream(ctx context.Context, st *tunnel.Stream, sess *tunnel.Session, meta tunnel.OpenMeta, cfg config.NativeProxy, logger *slog.Logger) {
+	serveK8sStreamGate(ctx, st, sess, meta, cfg, nil, logger)
+}
+
+func serveK8sStreamGate(ctx context.Context, st *tunnel.Stream, sess *tunnel.Session, meta tunnel.OpenMeta, cfg config.NativeProxy, gate *statementgate.Gate, logger *slog.Logger) {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -54,6 +62,10 @@ func serveK8sStream(ctx context.Context, st *tunnel.Stream, sess *tunnel.Session
 	defer flushTranscript(recorder, sess, logger)
 	defer flushReplayEvents(recorder, sess, logger)
 	engine := k8sapi.New(clientTLS)
+	if err := attachK8sPolicyFn(engine, cfg, gate); err != nil {
+		logger.Error(fmt.Sprintf("stream open: target %q kubernetes Safety Rules: %v", meta.Target, err))
+		return
+	}
 	if err := engine.ProxyInject(ctx, st, upstream, resolver, recorder); err != nil {
 		logger.Info(fmt.Sprintf("target %q kubernetes proxy session ended: %v", meta.Target, err))
 	}
@@ -113,12 +125,9 @@ func RunK8sAPIListener(ctx context.Context, cfg config.NativeProxy, logger *slog
 	if cfg.ListenerOptionsErr != nil {
 		return cfg.ListenerOptionsErr
 	}
-	opts := cfg.ListenerOptions[cfg.K8sListenerName]
-	if cfg.K8sListenerName == "" {
-		opts = cfg.ListenerOptions["kubernetes"]
-	}
-	if opts.IdentityHeader != "" || opts.CallerTokenHeader != "" || len(opts.PassthroughUsers) > 0 {
-		return fmt.Errorf("k8s API listener: identity_header/caller_token header/passthrough_users apply to http/mcp listeners only")
+	name, opts := k8sListenerOpts(cfg)
+	if err := rejectHTTPOnlyOpts(name, opts); err != nil {
+		return fmt.Errorf("k8s API listener: %w", err)
 	}
 	// downstream_tls on the listener is an alternative cert source
 	// to the client_tls_* settings; when set it wins and the pair is
@@ -136,6 +145,13 @@ func RunK8sAPIListener(ctx context.Context, cfg config.NativeProxy, logger *slog
 	resolver := NewHTTPK8sCredentialResolver(cfg)
 	if resolver == nil {
 		return fmt.Errorf("k8s API listener: CURLIX_AGENT_K8S_CREDENTIAL_EXCHANGE_URL is not set")
+	}
+	// Validate the effective policy and build/clone its gate once
+	// at startup, not per connection: a built override gate owns
+	// the approver API and pending queue every connection shares.
+	gate, _, err := prepareK8sGate(ctx, cfg, nil, nil, logger)
+	if err != nil {
+		return fmt.Errorf("k8s API listener: %w", err)
 	}
 	upstreamAddr := cfg.K8sAPIUpstreamAddr
 	if upstreamAddr == "" {
@@ -170,6 +186,10 @@ func RunK8sAPIListener(ctx context.Context, cfg config.NativeProxy, logger *slog
 			}
 			defer upstream.Close()
 			engine := k8sapi.New(clientTLS)
+			if err := attachK8sPolicyFn(engine, cfg, gate); err != nil {
+				logger.Error(fmt.Sprintf("k8s API proxy Safety Rules: %v", err))
+				return
+			}
 			recorder := newHTTPReplayRecorder(cfg, "kubernetes")
 			defer flushHTTPTranscript(ctx, recorder, logger)
 			if err := engine.ProxyInject(ctx, client, upstream, resolver, recorder); err != nil {
@@ -177,4 +197,84 @@ func RunK8sAPIListener(ctx context.Context, cfg config.NativeProxy, logger *slog
 			}
 		}()
 	}
+}
+
+// k8sListenerOpts resolves the Kubernetes listener's options entry.
+func k8sListenerOpts(cfg config.NativeProxy) (string, listeneropts.Options) {
+	name := cfg.K8sListenerName
+	if name == "" {
+		name = "kubernetes"
+	}
+	return name, cfg.ListenerOptions[name]
+}
+
+// prepareK8sGate validates the effective Kubernetes policy and
+// returns the one gate every connection/stream shares: the shared
+// gate cloned with the listener override/labels, or a gate built
+// once from the global approver fields when no shared gate exists
+// (its approver API is served here, exactly once). A policy-free,
+// label-free listener gets a nil gate and is unchanged.
+func prepareK8sGate(ctx context.Context, cfg config.NativeProxy, gate *statementgate.Gate, plugins *wasmplugin.Set, logger *slog.Logger) (*statementgate.Gate, safetyrules.Policy, error) {
+	name, opts := k8sListenerOpts(cfg)
+	if err := rejectHTTPOnlyOpts(name, opts); err != nil {
+		return nil, safetyrules.Policy{}, err
+	}
+	policy, err := effectiveListenerPolicy(cfg, opts)
+	if err != nil {
+		return nil, safetyrules.Policy{}, err
+	}
+	if policy.Empty() && len(opts.Labels) == 0 {
+		return nil, policy, nil
+	}
+	if gate == nil {
+		// An approver-only statementGate block (no thresholds or
+		// global rules) is the base for a per-listener override
+		// gate; buildStatementGate rejects it standalone, so only
+		// build the shared gate when global policy, recording,
+		// plugins, or fleet settings actually need it.
+		// effectiveListenerPolicy above already parsed the gate
+		// JSON, so this re-parse cannot fail.
+		base, _ := globalGateConfig(cfg)
+		fleetSettings, err := config.FleetSettings()
+		if err != nil {
+			return nil, safetyrules.Policy{}, err
+		}
+		if base.HoldAt > 0 || base.BlockAt > 0 || len(base.Rules) > 0 ||
+			cfg.RecordingJSON != "" || plugins.HasSafetyRule() || fleetSettings != nil {
+			gate, err = buildStatementGate(ctx, cfg, logger, plugins)
+			if err != nil {
+				return nil, safetyrules.Policy{}, err
+			}
+		}
+	}
+	clone, built, err := listenerGate(ctx, gate, cfg, opts, logger)
+	if err != nil {
+		return nil, safetyrules.Policy{}, err
+	}
+	if built {
+		serveBuiltApprover(ctx, clone, logger)
+	}
+	return clone, policy, nil
+}
+
+// attachK8sPolicy wires the prepared gate (see prepareK8sGate) and
+// the effective policy into one connection's engine. It never
+// builds a gate: per-connection construction would split the
+// pending queue and rebind the approver API.
+// attachK8sPolicyFn is a test seam: prepareK8sGate validated the
+// policy at startup, so a per-connection attach failure is
+// defensive only (and still fails closed: no proxying).
+var attachK8sPolicyFn = attachK8sPolicy
+
+func attachK8sPolicy(engine *k8sapi.Engine, cfg config.NativeProxy, gate *statementgate.Gate) error {
+	_, opts := k8sListenerOpts(cfg)
+	policy, err := effectiveListenerPolicy(cfg, opts)
+	if err != nil {
+		return err
+	}
+	if policy.Empty() && len(opts.Labels) == 0 {
+		return nil
+	}
+	engine.SetPolicy(policy, opts.Labels, gate)
+	return nil
 }

@@ -7,8 +7,11 @@ import "context"
 // Argument values and payloads are never included, so a model running
 // outside the customer boundary receives labels only.
 type ModelInput struct {
-	Kind         string // e.g. "mcp_tool_call"
-	Name         string // tool / statement kind name
+	Kind         string // e.g. "mcp_tool_call", "statement"
+	Name         string // tool / operation name
+	Resource     string // listener/resource label
+	Operation    string // operation label (select, delete, tool name, ...)
+	Tables       []string
 	ArgumentKeys []string
 	Floor        Result
 }

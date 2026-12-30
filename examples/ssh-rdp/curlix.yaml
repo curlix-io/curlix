@@ -18,9 +18,10 @@ agent:
     dir: /var/lib/curlix/recordings
   plugins:
     - name: safety-rule
-      path: /etc/curlix/safetyRule.wasm
-      hooks: [safety-rule, mask]
-      enforced: true
+      module: /etc/curlix/safetyRule.wasm
+      sha256: 0000000000000000000000000000000000000000000000000000000000000000  # replace: shasum -a 256 safetyRule.wasm
+      hooks: [safety_rule, mask]
+      on_error: deny
       timeout: 1s
   sshListeners:
     - name: bastion

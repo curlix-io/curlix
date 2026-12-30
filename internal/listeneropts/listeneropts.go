@@ -21,6 +21,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/curlix-io/curlix/internal/identity"
+	"github.com/curlix-io/curlix/internal/safetyrules"
 )
 
 // DefaultMaxConns caps concurrent connections per listener when
@@ -82,6 +85,31 @@ type Options struct {
 	// any other identity is refused. Requires IdentityHeader.
 	// Masking and Safety Rules still apply to listed users.
 	PassthroughUsers []string `json:"passthroughUsers,omitempty"`
+	// Labels is the listener context map: operator-set metadata
+	// (e.g. env=prod, team=payments) propagated to audit records
+	// and metadata Safety Rules on every call through this
+	// listener. Keys must not shadow reserved metadata keys
+	// (protocol, caller, listener, ...). Values are config, never
+	// caller-supplied, so rules can trust them.
+	Labels map[string]string `json:"labels,omitempty"`
+	// CredentialPool rotates agent-held upstream credentials
+	// (http/mcp bearer tokens, ssh username/password). See
+	// extensions.go. Database/Kubernetes listeners reject it:
+	// their upstream identity is per-session, never pooled.
+	CredentialPool *PoolConfig `json:"credentialPool,omitempty"`
+	// GoogleIdentity enables Google ID-token caller auth
+	// (http/mcp only), mapping a verified subject in an allowed
+	// domain to one configured caller entry.
+	GoogleIdentity *identity.GoogleConfig `json:"googleIdentity,omitempty"`
+	// PolicyOverride adds typed Safety Rules for this listener
+	// only. Tighten-only against the global policy: rules are
+	// additive, observe never loosens an enforced global, and a
+	// global rule name cannot be redefined (safetyrules.MergeTighten).
+	PolicyOverride *safetyrules.Policy `json:"policyOverride,omitempty"`
+	// MaskOverride adds masking entities/fields for this listener
+	// only (http/mcp response masking). Tighten-only: it can add
+	// entities/fields, never remove global ones or disable masking.
+	MaskOverride *MaskOverride `json:"maskOverride,omitempty"`
 }
 
 // EffectiveMaxConns resolves the cap: 0 means unlimited.
@@ -196,6 +224,9 @@ func (o Options) validate(listen string) error {
 	}
 	if len(o.PassthroughUsers) > 0 && o.IdentityHeader == "" {
 		return errors.New("passthrough_users requires identity_header (the header carrying each user identity)")
+	}
+	if err := o.validateExtensions(); err != nil {
+		return err
 	}
 	seen := map[string]bool{}
 	for _, u := range o.PassthroughUsers {

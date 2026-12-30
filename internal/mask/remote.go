@@ -179,12 +179,7 @@ var defaultEntities = []string{
 // RemoteConfig.Anonymizers overrides this wholesale when set.
 var defaultAnonymizer = func() map[string]any {
 	m := map[string]any{"DEFAULT": map[string]any{"type": "replace", "new_value": "[REDACTED]"}}
-	for _, e := range []string{
-		"EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "US_SSN", "IP_ADDRESS", "IBAN_CODE",
-		"CRYPTO", "PERSON", "LOCATION", "ORGANIZATION", "NRP", "DATE_TIME", "URL",
-		"US_PASSPORT", "US_DRIVER_LICENSE", "US_BANK_NUMBER", "US_ITIN", "MEDICAL_LICENSE",
-		"MAC_ADDRESS",
-	} {
+	for _, e := range KnownEntities() {
 		m[e] = map[string]any{"type": "replace", "new_value": "[REDACTED:" + e + "]"}
 	}
 	return m

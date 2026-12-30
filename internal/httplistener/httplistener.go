@@ -187,6 +187,9 @@ type Config struct {
 	UpstreamTimeout  string           `json:"upstreamTimeout,omitempty"` // Go duration, default 30s
 	// UpstreamInsecureSkipVerify is development-only.
 	UpstreamInsecureSkipVerify bool `json:"upstreamInsecureSkipVerify,omitempty"`
+	// UpstreamCAPEM is the trust.ca_file/ca_dir root bundle for
+	// upstream TLS verification (injected by the config layer).
+	UpstreamCAPEM string `json:"upstreamCaPem,omitempty"`
 }
 
 // ParseConfigs decodes and validates the listener list JSON.
@@ -230,6 +233,9 @@ func (c *Config) Validate() error {
 	if u.User != nil {
 		return errors.New("upstream URL must not embed credentials; use upstreamToken")
 	}
+	if err := listeneropts.ValidateUpstreamCA(c.UpstreamCAPEM, c.UpstreamInsecureSkipVerify); err != nil {
+		return err
+	}
 	if len(c.Callers) == 0 {
 		return errors.New("at least one caller is required (no anonymous access)")
 	}
@@ -242,7 +248,11 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("callers[%d]: duplicate caller name %q", i, caller.Name)
 		}
 		names[caller.Name] = true
-		if (caller.Token == "") == (caller.OIDC == nil) {
+		googleCaller := c.GoogleIdentity != nil && caller.Name == c.GoogleIdentity.CallerName()
+		if caller.Token == "" && caller.OIDC == nil && !googleCaller {
+			return fmt.Errorf("callers[%d] %q: set exactly one of token or oidc", i, caller.Name)
+		}
+		if caller.Token != "" && caller.OIDC != nil {
 			return fmt.Errorf("callers[%d] %q: set exactly one of token or oidc", i, caller.Name)
 		}
 		if caller.Token != "" && len(caller.Token) < 16 {
@@ -298,10 +308,24 @@ func (c *Config) Validate() error {
 	if err := mask.ValidateAnonymizers(c.Masking.Anonymizers); err != nil {
 		return err
 	}
-	if err := c.RulePolicy.Validate(); err != nil {
+	if c.GoogleIdentity != nil && !names[c.GoogleIdentity.CallerName()] {
+		return fmt.Errorf("google_identity caller %q matches no configured caller; add a callers entry with that name (its safety rules apply to verified Google subjects)", c.GoogleIdentity.CallerName())
+	}
+	if c.CredentialPool != nil && c.UpstreamToken != "" {
+		return errors.New("set only one of upstreamToken or credentialPool (one upstream credential source)")
+	}
+	if c.MaskOverride != nil {
+		for _, e := range c.MaskOverride.Entities {
+			if !knownEntity(e) {
+				return fmt.Errorf("mask_override entity %q is not a detector entity (want one of %s, or *)", e, strings.Join(KnownEntities(), ", "))
+			}
+		}
+	}
+	effective, err := c.Options.EffectivePolicy(c.RulePolicy)
+	if err != nil {
 		return err
 	}
-	if c.RulePolicy.HasHoldFor(safetyrules.TypeHTTPResource, safetyrules.TypeHTTPStatus,
+	if effective.HasHoldFor(safetyrules.TypeHTTPResource, safetyrules.TypeHTTPStatus,
 		safetyrules.TypeHTTPHeader, safetyrules.TypePII, safetyrules.TypeMetadata) &&
 		c.ApproverToken == "" && c.ApproverOIDC == nil {
 		return errors.New("a hold Safety Rule needs approverToken or approverOidc so a human can decide")
@@ -309,9 +333,16 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+// EffectivePolicy is the global rule policy merged with this
+// listener's tighten-only override.
+func (c Config) EffectivePolicy() safetyrules.Policy {
+	effective, _ := c.Options.EffectivePolicy(c.RulePolicy) // validated
+	return effective
+}
+
 // KnownEntities lists detector entity types usable in masking.entities.
 func KnownEntities() []string {
-	return []string{"EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "US_SSN", "IP_ADDRESS", "IBAN_CODE", "CRYPTO"}
+	return mask.LocalEntities()
 }
 
 func knownEntity(e string) bool {
@@ -376,6 +407,9 @@ type Server struct {
 	fields     map[string]bool
 	verifiers  map[string]*identity.Verifier // caller name -> OIDC verifier
 	approverV  *identity.Verifier
+	google     GoogleVerifier
+	pool       *listeneropts.Pool
+	policy     safetyrules.Policy // effective: global + tighten-only override
 	recorder   *recording.Store
 	grants     *accessgrant.Service
 
@@ -391,6 +425,14 @@ type Options struct {
 	Now      func() time.Time
 	Recorder *recording.Store
 	Grants   *accessgrant.Service
+	// GoogleVerifier overrides the Google ID-token verifier
+	// (tests inject a local-JWKS verifier).
+	GoogleVerifier GoogleVerifier
+}
+
+// GoogleVerifier verifies one Google ID token.
+type GoogleVerifier interface {
+	Verify(ctx context.Context, token string) (identity.Identity, error)
 }
 
 // New validates cfg and builds a Server. Audit defaults to stdout JSON.
@@ -412,6 +454,7 @@ func New(cfg Config, opts Options) (*Server, error) {
 		}
 	}
 	cfg.RulePolicy = cfg.RulePolicy.Normalized()
+	cfg.Masking.Entities, cfg.Masking.Fields = cfg.Options.MergeMaskOverride(cfg.Masking.Entities, cfg.Masking.Fields)
 	s := &Server{
 		cfg: cfg, audit: audit, client: client, verifiers: map[string]*identity.Verifier{},
 		pathMasker: mask.NewLocal(mask.LocalConfig{Anonymizers: cfg.Masking.Anonymizers}),
@@ -419,6 +462,20 @@ func New(cfg Config, opts Options) (*Server, error) {
 		now:        opts.Now,
 		recorder:   opts.Recorder,
 		grants:     opts.Grants,
+		policy:     cfg.EffectivePolicy(),
+	}
+	if cfg.CredentialPool != nil {
+		// Validate() above already accepted the pool config.
+		s.pool, _ = listeneropts.NewPool(*cfg.CredentialPool, opts.Now)
+	}
+	if cfg.GoogleIdentity != nil {
+		if opts.GoogleVerifier != nil {
+			s.google = opts.GoogleVerifier
+		} else {
+			// Validate() above already accepted the google config;
+			// issuer/JWKS are pinned constants.
+			s.google, _ = identity.NewGoogleVerifier(*cfg.GoogleIdentity, nil, opts.Now)
+		}
 	}
 	if s.now == nil {
 		s.now = time.Now
@@ -672,8 +729,8 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	// would-deny/would-hold and forwards with the decision above
 	// unchanged (caller rules and thresholds still enforce).
 	var ruleMatch *safetyrules.Match
-	if !s.cfg.RulePolicy.Empty() {
-		m, merr := s.cfg.RulePolicy.MatchHTTPRequest(r.Method, r.URL.Path, r.URL.RawQuery, r.Header, body, s.httpMetadata(caller.Name, subject, r))
+	if !s.policy.Empty() {
+		m, merr := s.policy.MatchHTTPRequest(r.Method, r.URL.Path, r.URL.RawQuery, r.Header, body, s.httpMetadata(caller.Name, subject, r))
 		if merr != nil {
 			_ = s.record(r, caller.Name, subject, "deny_safety_rule_unavailable", http.StatusServiceUnavailable, risk, "safety rule scan unavailable")
 			s.auditEvent(start, caller.Name, r.Method, r.URL.Path, "deny_safety_rule_unavailable", http.StatusServiceUnavailable, riskExtra(risk))
@@ -681,7 +738,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ruleMatch = m
-		if ruleMatch != nil && s.cfg.RulePolicy.Observe() {
+		if ruleMatch != nil && s.policy.Observe() {
 			would := "would_deny"
 			if ruleMatch.Rule.Action == safetyrules.ActionHold {
 				would = "would_hold"
@@ -775,6 +832,21 @@ func (s *Server) httpMetadata(caller, subject string, r *http.Request) map[strin
 			key := strings.ToLower(strings.TrimPrefix(http.CanonicalHeaderKey(k), "X-Curlix-Metadata-"))
 			md[strings.ReplaceAll(key, "-", "_")] = vs[0]
 		}
+	}
+	// Operator labels overwrite caller-supplied metadata: a caller
+	// cannot spoof env=prod into a metadata rule. Reserved keys
+	// (caller/listener/method/protocol/subject) stay authoritative.
+	reserved := map[string]string{}
+	for _, k := range []string{"caller", "listener", "method", "protocol", "subject"} {
+		if v, ok := md[k]; ok {
+			reserved[k] = v
+		}
+	}
+	for k, v := range s.cfg.Labels {
+		md[k] = v
+	}
+	for k, v := range reserved {
+		md[k] = v
 	}
 	return md
 }
@@ -961,6 +1033,25 @@ func (s *Server) authenticate(r *http.Request) (Caller, string, bool) {
 		}
 		if id, err := v.Verify(r.Context(), token); err == nil {
 			return caller, id.Subject, true
+		}
+	}
+	if s.google != nil {
+		// Google ID tokens arrive as Authorization: Bearer, even
+		// when caller tokens use a custom header. A verified
+		// subject maps to the one operator-bound caller entry;
+		// token claims never pick a role.
+		if gt := bearerToken(r); gt != "" {
+			if id, err := s.google.Verify(r.Context(), gt); err == nil {
+				for _, caller := range s.cfg.Callers {
+					if caller.Name == s.cfg.GoogleIdentity.CallerName() {
+						subject := id.Email
+						if subject == "" {
+							subject = id.Subject
+						}
+						return caller, subject, true
+					}
+				}
+			}
 		}
 	}
 	return Caller{}, "", false
@@ -1261,7 +1352,18 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, caller, subject, 
 		return
 	}
 	req.Header = s.forwardHeaders(headers)
-	if s.cfg.UpstreamToken != "" {
+	poolCred := ""
+	if s.pool != nil {
+		cred, err := s.pool.Next()
+		if err != nil {
+			s.markExecuted(approvalID, false)
+			s.auditEvent(start, caller, method, path, "deny_credential_pool", http.StatusServiceUnavailable, approvalExtra(approvalID))
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "credential_pool_unavailable", "detail": "every upstream credential is in failure cooldown"})
+			return
+		}
+		poolCred = cred.Name
+		req.Header.Set("Authorization", "Bearer "+cred.Token)
+	} else if s.cfg.UpstreamToken != "" {
 		req.Header.Set("Authorization", "Bearer "+s.cfg.UpstreamToken)
 	}
 	// subject is always set here: token callers carry their required
@@ -1275,10 +1377,23 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, caller, subject, 
 
 	resp, err := s.client.Do(req)
 	if err != nil {
+		if poolCred != "" {
+			s.pool.MarkFailure(poolCred)
+		}
 		s.markExecuted(approvalID, false)
 		s.auditEvent(start, caller, method, path, "upstream_error", http.StatusBadGateway, approvalExtra(approvalID))
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "upstream_unavailable"})
 		return
+	}
+	if poolCred != "" {
+		// Health skip: auth/rate-limit/server failures cool the
+		// credential down; any other response proves it works.
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
+			resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			s.pool.MarkFailure(poolCred)
+		} else {
+			s.pool.MarkSuccess(poolCred)
+		}
 	}
 	defer resp.Body.Close()
 	maxResp := s.cfg.MaxResponseBytes
@@ -1313,7 +1428,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, caller, subject, 
 	// stores it for approval (the upstream call already ran, and
 	// the audit record says hold, not allow); observe audits
 	// would-deny/would-hold and releases it.
-	if respMatch := s.cfg.RulePolicy.MatchHTTPResponse(resp.StatusCode, resp.Header); respMatch != nil {
+	if respMatch := s.policy.MatchHTTPResponse(resp.StatusCode, resp.Header); respMatch != nil {
 		extra := approvalExtra(approvalID)
 		for k, v := range riskExtra(risk) {
 			extra[k] = v
@@ -1323,7 +1438,7 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, caller, subject, 
 		}
 		extra["upstream_status"] = resp.StatusCode
 		switch {
-		case s.cfg.RulePolicy.Observe():
+		case s.policy.Observe():
 			would := "would_deny"
 			if respMatch.Rule.Action == safetyrules.ActionHold {
 				would = "would_hold"
@@ -1398,6 +1513,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, caller, subject, 
 	// which must never land in the audit log in clear text. The
 	// recording actor and upstream identity header keep attribution.
 	extra["identity_subject_bytes"] = len(subject)
+	if poolCred != "" {
+		extra["credential_pool"] = poolCred
+	}
 	extra["upstream_status"] = resp.StatusCode
 	extra["masked_values"] = maskedCount
 	extra["response_bytes"] = len(respBody)
@@ -1513,6 +1631,9 @@ func (s *Server) auditEvent(start time.Time, caller, method, path, decision stri
 		"decision", decision,
 		"status", status,
 		"duration_ms", s.now().Sub(start).Milliseconds(),
+	}
+	if len(s.cfg.Labels) > 0 {
+		attrs = append(attrs, "labels", s.cfg.Labels)
 	}
 	keys := make([]string, 0, len(extra))
 	for k := range extra {

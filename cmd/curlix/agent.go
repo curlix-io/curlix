@@ -18,6 +18,8 @@ import (
 	"github.com/curlix-io/curlix/internal/agent/nativeproxy"
 	"github.com/curlix-io/curlix/internal/agent/querytransport"
 	"github.com/curlix-io/curlix/internal/agent/transport"
+	"github.com/curlix-io/curlix/internal/analyzer"
+	"github.com/curlix-io/curlix/internal/approver"
 	"github.com/curlix-io/curlix/internal/config"
 	"github.com/curlix-io/curlix/internal/grpclistener"
 	"github.com/curlix-io/curlix/internal/httplistener"
@@ -85,13 +87,15 @@ CLI > env > YAML > defaults. Common env vars:
     (allow / block / hold, default block), exact-call approvals (local
     approver or signed Slack buttons; approval arms one identical retry),
     response masking, audit to stdout with no payload.
-  Governed SSH / RDP listeners + WASM plugins (YAML
-  agent.sshListeners / agent.rdpListeners / agent.plugins; see
-  docs/ssh-rdp-wasm.md)
+  Governed SSH / RDP listeners + plugins (YAML
+  agent.sshListeners / agent.rdpListeners, top-level plugins: or
+  agent.plugins:; see docs/ssh-rdp-wasm.md)
     SSH proxy: caller key/password auth, command safety rules and
     approval holds, session recording. RDP proxy: connection-request
-    policy and session metadata recording. WASM plugins: sandboxed
-    safety rule/masking hooks, fail-closed when enforced.
+    policy and session metadata recording. Plugins: sandboxed wasm
+    safety rule/masking/judge hooks (sha256-pinned) and http/grpc
+    judge endpoints (redacted metadata only), fail-closed per
+    on_error deny/hold.
 
   Session recording + access grants (YAML agent.recording /
   agent.accessGrants; see docs/recording-and-grants.md)
@@ -274,7 +278,9 @@ func runAgentMode(args []string, sidecar bool) int {
 	}
 	cfg := config.LoadAgent()
 	config.NormalizeAgent(&cfg)
-	logger := skylog.New(stderr, "curlix-"+roleName, skylog.ParseLevel(cfg.LogLevel))
+	levelVar := &slog.LevelVar{}
+	levelVar.Set(skylog.ParseLevel(cfg.LogLevel))
+	logger := skylog.NewDynamic(stderr, "curlix-"+roleName, levelVar)
 	// Admin/audit knobs (admin:/audit: YAML, carried as
 	// CURLIX_AGENT_ADMIN_AUDIT). Absent = existing stdout audit and
 	// no admin surface. The sink is not opened for --validate.
@@ -299,7 +305,7 @@ func runAgentMode(args []string, sidecar bool) int {
 		if auditSink != nil {
 			return auditSink.Logger(component, skylog.ParseLevel(cfg.LogLevel))
 		}
-		return slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: skylog.ParseLevel(cfg.LogLevel)})).With("component", component)
+		return slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: levelVar})).With("component", component)
 	}
 	auditLogger := auditLoggerFor("curlix-access-grants")
 	httpListeners, err := httplistener.ParseConfigs(config.LookupEnv("CURLIX_AGENT_HTTP_LISTENERS"))
@@ -337,6 +343,20 @@ func runAgentMode(args []string, sidecar bool) int {
 		fmt.Fprintf(stderr, "curlix agent: %v\n", err)
 		return 2
 	}
+	// Model risk analyzer (analyzer:) + approver routing
+	// (approvers:): parsed once, shared by MCP/SQL listeners; the
+	// native gate parses the same resolved blocks itself. A bad
+	// block is a startup error, never silently off.
+	modelRuntime, err := analyzer.ParseRuntimeConfig(cfg.NativeProxy.AnalyzerJSON, cfg.NativeProxy.AnalyzerAPIKey)
+	if err != nil {
+		fmt.Fprintf(stderr, "curlix agent: %v\n", err)
+		return 2
+	}
+	approverRouting, err := approver.ParseConfig(cfg.NativeProxy.ApproversJSON)
+	if err != nil {
+		fmt.Fprintf(stderr, "curlix agent: %v\n", err)
+		return 2
+	}
 	recorder, grants, err := buildRecordingAndGrants(auditLogger)
 	if err != nil {
 		fmt.Fprintf(stderr, "curlix agent: %v\n", err)
@@ -345,6 +365,10 @@ func runAgentMode(args []string, sidecar bool) int {
 	authConfig, err := identity.ParseAuthConfig(config.LookupEnv("CURLIX_AGENT_AUTH"))
 	if err != nil {
 		fmt.Fprintf(stderr, "curlix agent: %v\n", err)
+		return 2
+	}
+	if err := validateLiveConfig(); err != nil {
+		fmt.Fprintf(stderr, "curlix %s: %v\n", roleName, err)
 		return 2
 	}
 	if *validate {
@@ -360,6 +384,10 @@ func runAgentMode(args []string, sidecar bool) int {
 	}
 	ctx, stop := notifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if err := startLiveConfigFn(ctx, roleName, logger, auditLoggerFor("curlix-config"), levelVar); err != nil {
+		fmt.Fprintf(stderr, "curlix %s: %v\n", roleName, err)
+		return 2
+	}
 	if auditSink != nil && !adminAuditCfg.FailOpen {
 		// Fail closed: an audit write failure stops serving
 		// instead of running unaudited (audit.fail_open: false).
@@ -402,10 +430,11 @@ func runAgentMode(args []string, sidecar bool) int {
 			names(len(sshListeners), func(i int) string { return sshListeners[i].Name }),
 			logger)
 	}
-	// WASM plugins (agent.plugins): compiled at startup, before any
-	// governed listener starts, so a broken enforced plugin is a
-	// startup error — never a silent policy gap on the SSH, native
-	// database, or SQL listener paths that judge with them.
+	// Plugins (plugins:/agent.plugins:): loaded at startup, before
+	// any governed listener starts, so a broken or hash-mismatched
+	// plugin is a startup error — never a silent policy gap on the
+	// SSH, native database, or SQL listener paths that judge with
+	// them.
 	var plugins *wasmplugin.Set
 	if len(pluginCfgs) > 0 {
 		plugins, err = pluginsLoad(ctx, pluginCfgs)
@@ -504,7 +533,7 @@ func runAgentMode(args []string, sidecar bool) int {
 	if len(mcpListeners) > 0 {
 		auditLogger := auditLoggerFor("curlix-mcp-listener")
 		go func(run func(context.Context, []mcplistener.Config, mcplistener.Options) error) {
-			opts := mcplistener.Options{Audit: auditLogger, Recorder: recorder, Grants: grants}
+			opts := mcplistener.Options{Audit: auditLogger, Recorder: recorder, Grants: grants, Model: modelRuntime, ApproverRouting: approverRouting}
 			if err := run(ctx, mcpListeners, opts); err != nil && ctx.Err() == nil {
 				logger.Error("mcp listener ended", "error", err)
 				stop()
@@ -519,7 +548,7 @@ func runAgentMode(args []string, sidecar bool) int {
 	if len(sqlListeners) > 0 {
 		auditLogger := auditLoggerFor("curlix-sql-listener")
 		go func(run func(context.Context, []sqllistener.Config, sqllistener.Options) error) {
-			opts := sqllistener.Options{Audit: auditLogger, Recorder: recorder, Plugins: plugins}
+			opts := sqllistener.Options{Audit: auditLogger, Recorder: recorder, Plugins: plugins, Model: modelRuntime, ApproverRouting: approverRouting}
 			if err := run(ctx, sqlListeners, opts); err != nil && ctx.Err() == nil {
 				logger.Error("sql listener ended", "error", err)
 				stop()

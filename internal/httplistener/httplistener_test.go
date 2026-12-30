@@ -3,6 +3,7 @@ package httplistener
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/pem"
 	"io"
 	"log/slog"
 	"net/http"
@@ -335,7 +336,7 @@ func TestValidateFailClosed(t *testing.T) {
 		"bad writeAction": func(c *Config) { c.Callers[0].SafetyRules.WriteAction = "maybe" },
 		"bad upstream":    func(c *Config) { c.Upstream = "ftp://x" },
 		"upstream creds":  func(c *Config) { c.Upstream = "https://user:pass@api.internal" },
-		"bad entity":      func(c *Config) { c.Masking.Entities = []string{"PERSON"} },
+		"bad entity":      func(c *Config) { c.Masking.Entities = []string{"NRP"} }, // remote-only: local listener cannot mask it
 		"bad listen":      func(c *Config) { c.Listen = "nope" },
 		"dup caller": func(c *Config) {
 			c.Callers = append(c.Callers, Caller{Name: "a", Token: writerToken})
@@ -484,4 +485,48 @@ func TestConfigValidateAnonymizers(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("valid anonymizer: %v", err)
 	}
+}
+
+func TestUpstreamCAPEMValidation(t *testing.T) {
+	cfg := Config{Name: "a", Listen: "127.0.0.1:18080", Upstream: "https://api.internal",
+		Callers: []Caller{{Name: "r", Token: readerToken}}}
+	cfg.UpstreamCAPEM = "not pem"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("bad upstreamCaPem accepted")
+	}
+	cfg.UpstreamCAPEM = ""
+	cfg.UpstreamInsecureSkipVerify = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	// Client transport carries a TLS config (system roots default).
+	tr, ok := defaultClient(cfg).Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil || !tr.TLSClientConfig.InsecureSkipVerify {
+		t.Fatalf("transport=%+v", tr)
+	}
+}
+
+// Trust roots actually verify: a TLS upstream with a private CA is
+// reachable with upstreamCaPem and rejected without it.
+func TestUpstreamTrustCAVerifiesTLS(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	certPEM := pemEncodeCert(srv.Certificate().Raw)
+	cfg := Config{Name: "a", Listen: "127.0.0.1:18080", Upstream: srv.URL,
+		Callers: []Caller{{Name: "r", Token: readerToken}}, UpstreamCAPEM: certPEM}
+	resp, err := defaultClient(cfg).Get(srv.URL)
+	if err != nil {
+		t.Fatalf("with trust CA: %v", err)
+	}
+	resp.Body.Close()
+	cfg.UpstreamCAPEM = ""
+	if _, err := defaultClient(cfg).Get(srv.URL); err == nil {
+		t.Fatal("private-CA upstream verified against system roots")
+	}
+}
+
+func pemEncodeCert(der []byte) string {
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
 }

@@ -220,6 +220,25 @@ masking:
   # CURLIX_AGENT_ANALYZER_API_KEY; never inline it in values.
   riskAnalyzer:
     json: "" # CURLIX_AGENT_ANALYZER
+  # Approver routing (opt-in): resolved approvers: JSON from
+  # curlix.yaml (docs/configuration.md). Empty = no routing.
+  approvers:
+    json: "" # CURLIX_AGENT_APPROVERS
+  # Telemetry OTLP exporter (opt-in, off by default). Equivalent to
+  # telemetry: in curlix.yaml; docs/configuration.md. Header secrets:
+  # set CURLIX_AGENT_TELEMETRY_OTLP_HEADERS (JSON object) via your
+  # secret store / extraEnv; never inline it in values. Trust roots
+  # for upstream TLS: trust.ca_file/ca_dir in curlix.yaml, or
+  # CURLIX_AGENT_TRUST_CA_PEM via extraEnv.
+  telemetry:
+    endpoint: "" # CURLIX_AGENT_TELEMETRY_OTLP_ENDPOINT — empty = off; https (http loopback only)
+    serviceName: "" # CURLIX_AGENT_TELEMETRY_SERVICE_NAME
+    sampleRatio: "" # CURLIX_AGENT_TELEMETRY_SAMPLE_RATIO, 0..1 (traces)
+  # Config hot reload (curlix.yaml/curlix.json): reloadable fields
+  # apply live, the rest need a restart; docs/configuration.md.
+  configReload:
+    enabled: "" # CURLIX_AGENT_CONFIG_RELOAD_ENABLED — empty = true
+    pollSeconds: "" # CURLIX_AGENT_CONFIG_RELOAD_POLL_SECONDS, 1..60, default 2
   # Fleet (optional): set via control_plane: in curlix.yaml (docs/fleet.md);
   # carried internally as CURLIX_AGENT_FLEET. No Helm value: absent = standalone.
   analyzer:

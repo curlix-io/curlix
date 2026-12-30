@@ -42,6 +42,7 @@ import (
 	"time"
 
 	"github.com/curlix-io/curlix/internal/analyzer"
+	"github.com/curlix-io/curlix/internal/approver"
 	"github.com/curlix-io/curlix/internal/fleet"
 	"github.com/curlix-io/curlix/internal/persiststore"
 	"github.com/curlix-io/curlix/internal/recording"
@@ -120,7 +121,8 @@ func (c Config) Validate() error {
 			return err
 		}
 	}
-	holdRule := c.policy().HasHoldFor(safetyrules.TypeTable, safetyrules.TypePII, safetyrules.TypeMetadata)
+	holdRule := c.policy().HasHoldFor(safetyrules.TypeTable, safetyrules.TypePII, safetyrules.TypeMetadata,
+		safetyrules.TypeMCPTool, safetyrules.TypeSSHCommand, safetyrules.TypeKubernetes)
 	if c.HoldAt > 0 || holdRule || (c.AllowForceOnly && !c.ForceOnlyNoApprover) {
 		if len(c.ApproverToken) < 16 && c.Slack == nil {
 			return errors.New("statementGate approverToken must be at least 16 characters when holdAt or a hold Safety Rule is set (or configure slack)")
@@ -179,6 +181,7 @@ type pending struct {
 	expiresAt time.Time
 	status    string // pending | approved | rejected | expired
 	done      chan struct{}
+	route     approver.Decision // approver routing for this hold
 }
 
 // Gate scores statements and holds risky ones for approval.
@@ -189,11 +192,17 @@ type Gate struct {
 	now      func() time.Time
 	recorder *recording.Store
 	plugins  *wasmplugin.Set
+	model    *analyzer.Runtime
+	routing  *approver.Config
 	store    approvalStore
 	slackDo  func(req *http.Request) (*http.Response, error)
 
-	mu      sync.Mutex
+	// mu/pending are shared with per-listener clones
+	// (WithListener) so one approver API decides holds from every
+	// listener; the clone differs only in policy and labels.
+	mu      *sync.Mutex
 	pending map[string]*pending
+	labels  map[string]string
 }
 
 // approvalStore is the embedded persistence surface for approval
@@ -234,7 +243,7 @@ func New(cfg Config, audit *slog.Logger, now func() time.Time) (*Gate, error) {
 	if now == nil {
 		now = time.Now
 	}
-	g := &Gate{cfg: cfg, audit: audit, now: now, pending: map[string]*pending{}, slackDo: (&http.Client{Timeout: 10 * time.Second}).Do}
+	g := &Gate{cfg: cfg, audit: audit, now: now, mu: &sync.Mutex{}, pending: map[string]*pending{}, slackDo: (&http.Client{Timeout: 10 * time.Second}).Do}
 	if strings.TrimSpace(cfg.StoreDir) != "" {
 		store, err := openStore(cfg.StoreDir)
 		if err != nil {
@@ -324,6 +333,25 @@ type Request struct {
 	// Metadata feeds metadata Safety Rules; the gate always adds
 	// protocol=<protocol>.
 	Metadata map[string]string
+	// Resource is the listener/resource label approver routing and
+	// the model trigger match on. Empty means the protocol name.
+	Resource string
+	// Operation is the operation label (select/delete/tool name)
+	// the model trigger matches on. Empty on a SQL protocol means
+	// the statement's first word.
+	Operation string
+	// RuleContext carries the non-statement rule inputs (MCP tool,
+	// SSH command, Kubernetes verb/resource/namespace). Tables,
+	// PIIText, and Metadata above win over the same fields here.
+	RuleContext safetyrules.Context
+	// Labels is the listener context map for this call; merged
+	// into rule metadata (below Metadata) and audit. A gate clone
+	// from WithListener supplies its own when this is empty.
+	Labels map[string]string
+	// PolicyOverride adds per-listener rules for this call,
+	// tighten-only against the gate policy. Prefer WithListener
+	// at startup; this is for callers that already hold a gate.
+	PolicyOverride *safetyrules.Policy
 }
 
 // HashBytes returns the truncated hex hash used in audit records.
@@ -351,6 +379,81 @@ func (g *Gate) SetRecorder(recorder *recording.Store) {
 // the plugin's raw reason/error output.
 func (g *Gate) SetPlugins(plugins *wasmplugin.Set) {
 	g.plugins = plugins
+}
+
+// SetModel attaches the model risk analyzer (analyzer: block). On
+// triggered calls the model score folds into the deterministic
+// floor and the configured high/medium/low action tightens the
+// floor decision; it can never lower a hold or block, and a model
+// error blocks unless fail_open was configured. Only label fields
+// leave the process (see analyzer.ResourceCheck).
+func (g *Gate) SetModel(model *analyzer.Runtime) {
+	g.model = model
+}
+
+// SetApproverRouting attaches approver routing (approvers: block):
+// held calls route to groups by risk level and resource, and the
+// approver API then only accepts decisions from a routed human
+// candidate (X-Curlix-Approver-Id). AI groups advise only.
+func (g *Gate) SetApproverRouting(routing *approver.Config) {
+	g.routing = routing
+}
+
+// WithListener returns a per-listener clone: same approver,
+// pending queue, recorder, and plugins, with the listener's
+// policy override merged tighten-only into the gate policy and
+// its context labels attached to rule metadata and audit. A
+// hold rule with no approver is a startup error here, not a
+// runtime surprise. A nil gate with an override builds a
+// block/hold gate from the override alone (approver fields
+// come from base); nil with no override stays nil.
+func (g *Gate) WithListener(override *safetyrules.Policy, labels map[string]string, base Config) (*Gate, error) {
+	if g == nil {
+		if override == nil || len(override.Rules) == 0 {
+			return nil, nil
+		}
+		merged, err := safetyrules.MergeTighten(base.policy(), *override)
+		if err != nil {
+			return nil, err
+		}
+		cfg := base
+		cfg.Mode, cfg.Rules = merged.Mode, merged.Rules
+		cfg.AllowForceOnly = true
+		if cfg.ApproverToken == "" && cfg.Slack == nil {
+			// Deny/observe-only override: no approver exists, and
+			// Validate still rejects a hold rule in this state.
+			cfg.ForceOnlyNoApprover = true
+		}
+		built, err := New(cfg, nil, nil)
+		if err != nil {
+			return nil, err
+		}
+		built.labels = labels
+		return built, nil
+	}
+	clone := *g
+	clone.labels = labels
+	if override != nil && len(override.Rules) > 0 {
+		merged, err := safetyrules.MergeTighten(g.cfg.policy(), *override)
+		if err != nil {
+			return nil, err
+		}
+		clone.cfg.Mode, clone.cfg.Rules = merged.Mode, merged.Rules
+		if merged.HasHoldFor(safetyrules.TypeTable, safetyrules.TypePII, safetyrules.TypeMetadata,
+			safetyrules.TypeMCPTool, safetyrules.TypeSSHCommand, safetyrules.TypeKubernetes) &&
+			!clone.HasApprover() && !clone.cfg.ForceOnlyNoApprover {
+			return nil, errors.New("statementGate: a hold Safety Rule in policy_override needs an approver (policy.approver_token + approver_listen, or slack)")
+		}
+	}
+	return &clone, nil
+}
+
+// Labels returns the listener context labels attached to this gate.
+func (g *Gate) Labels() map[string]string {
+	if g == nil {
+		return nil
+	}
+	return g.labels
 }
 
 // RecordOnly reports whether this gate only records decisions and
@@ -428,33 +531,59 @@ func (g *Gate) CheckRequest(ctx context.Context, req Request) error {
 			}
 		}
 	}
-	// Typed Safety Rules (table/pii/metadata here; http_* rules do
-	// not apply to statements). Deny blocks before thresholds are
-	// consulted; hold tightens an allow to a hold below; observe
-	// audits would-deny/would-hold and forwards, with thresholds
-	// still enforcing exactly as before.
+	// Typed Safety Rules: table/pii/metadata on statements, plus
+	// mcp_tool / ssh_command / kubernetes when the caller supplies
+	// that context. Deny blocks before thresholds are consulted;
+	// hold tightens an allow to a hold below; observe audits
+	// would-deny/would-hold and forwards, with thresholds still
+	// enforcing exactly as before. A per-listener override merges
+	// tighten-only; a loosening override fails closed here too.
 	pol := g.cfg.policy()
+	if req.PolicyOverride != nil {
+		merged, merr := safetyrules.MergeTighten(pol, *req.PolicyOverride)
+		if merr != nil {
+			g.log(protocol, hash, risk, "block", "", "", nil)
+			return fmt.Errorf("%w: %v", ErrBlocked, merr)
+		}
+		pol = merged
+	}
 	var match *safetyrules.Match
 	if !pol.Empty() {
 		text := req.PluginText
 		if text == "" {
 			text = req.Summary
 		}
-		tables := req.Tables
-		piiText := req.PIIText
+		ruleCtx := req.RuleContext
+		if req.Tables != nil {
+			ruleCtx.Tables = req.Tables
+		}
+		if req.PIIText != "" {
+			ruleCtx.PIIText = req.PIIText
+		}
 		if isSQLProtocol(protocol) {
-			if tables == nil {
-				tables = safetyrules.SQLTables(text)
+			if ruleCtx.Tables == nil {
+				ruleCtx.Tables = safetyrules.SQLTables(text)
 			}
-			if piiText == "" {
-				piiText = text
+			if ruleCtx.PIIText == "" {
+				ruleCtx.PIIText = text
 			}
 		}
-		metadata := map[string]string{"protocol": protocol}
+		metadata := map[string]string{}
+		for k, v := range g.labels {
+			metadata[k] = v
+		}
+		for k, v := range req.Labels {
+			metadata[strings.ToLower(k)] = v
+		}
+		for k, v := range ruleCtx.Metadata {
+			metadata[strings.ToLower(k)] = v
+		}
 		for k, v := range req.Metadata {
 			metadata[strings.ToLower(k)] = v
 		}
-		m, merr := pol.MatchStatement(tables, piiText, metadata)
+		metadata["protocol"] = protocol
+		ruleCtx.Metadata = metadata
+		m, merr := pol.MatchContext(ruleCtx)
 		if merr != nil {
 			g.log(protocol, hash, risk, "block", "", "", nil)
 			return fmt.Errorf("%w: %v", ErrBlocked, merr)
@@ -517,9 +646,46 @@ func (g *Gate) CheckRequest(ctx context.Context, req Request) error {
 			}
 		}
 	}
+	resource := req.Resource
+	if resource == "" {
+		resource = protocol
+	}
+	if action != analyzer.ActionBlock && g.model != nil {
+		operation := strings.ToLower(strings.TrimSpace(req.Operation))
+		if operation == "" && isSQLProtocol(protocol) {
+			text := req.PluginText
+			if text == "" {
+				text = req.Summary
+			}
+			if fields := strings.Fields(strings.ToLower(text)); len(fields) > 0 {
+				operation = strings.Trim(fields[0], "();")
+			}
+		}
+		var tables []string
+		for _, t := range req.Tables {
+			tables = append(tables, t.Name)
+		}
+		if tables == nil && isSQLProtocol(protocol) {
+			text := req.PluginText
+			if text == "" {
+				text = req.Summary
+			}
+			for _, t := range safetyrules.SQLTables(text) {
+				tables = append(tables, t.Name)
+			}
+		}
+		risk, action = g.model.Evaluate(ctx, action, analyzer.ModelInput{
+			Kind: "statement", Name: operation, Resource: resource,
+			Operation: operation, Tables: tables, Floor: risk,
+		})
+	}
 	switch action {
-	case analyzer.ActionAllow:
-		if err := g.log(protocol, hash, risk, "allow", "", pluginDecision, match); err != nil {
+	case analyzer.ActionAllow, analyzer.ActionWarn:
+		decision := "allow"
+		if action == analyzer.ActionWarn {
+			decision = "warn"
+		}
+		if err := g.log(protocol, hash, risk, decision, "", pluginDecision, match); err != nil {
 			return fmt.Errorf("%w: recording unavailable: %v", ErrBlocked, err)
 		}
 		return nil
@@ -536,12 +702,16 @@ func (g *Gate) CheckRequest(ctx context.Context, req Request) error {
 		g.log(protocol, hash, risk, "deny_hold_unavailable", "", pluginDecision, match)
 		return fmt.Errorf("%w: hold requires an approver token or slack", ErrBlocked)
 	}
-	p, err := g.hold(protocol, req.Summary, hash, risk)
+	route := g.routing.Route(risk.Level, resource)
+	if g.routing != nil && !route.Matched {
+		route = g.routing.Route(risk.Level, protocol)
+	}
+	p, err := g.hold(protocol, req.Summary, hash, risk, route)
 	if err != nil {
 		_ = g.log(protocol, hash, risk, "deny_hold_unavailable", "", pluginDecision, match)
 		return fmt.Errorf("%w: %v", ErrBlocked, err)
 	}
-	_ = g.log(protocol, hash, risk, "hold", p.id, pluginDecision, match)
+	_ = g.log(protocol, hash, risk, "hold", p.id, pluginDecision, match, p.route)
 	if g.cfg.Slack != nil {
 		if err := g.postSlackApproval(ctx, p); err != nil {
 			g.decide(p.id, "rejected")
@@ -566,7 +736,7 @@ func (g *Gate) CheckRequest(ctx context.Context, req Request) error {
 	g.mu.Lock()
 	status := p.status
 	g.mu.Unlock()
-	recordErr := g.log(protocol, hash, risk, status, p.id, pluginDecision, match)
+	recordErr := g.log(protocol, hash, risk, status, p.id, pluginDecision, match, p.route)
 	if status == "approved" {
 		if recordErr != nil {
 			return fmt.Errorf("%w: recording unavailable: %v", ErrBlocked, recordErr)
@@ -592,7 +762,12 @@ func isSQLProtocol(protocol string) bool {
 // Rule that fired (name/type/action/detail only, never payload or
 // the operator message); decision would_deny/would_hold marks an
 // observe-mode match that was forwarded anyway.
-func (g *Gate) log(protocol, hash string, risk analyzer.Result, decision, id, pluginDecision string, match *safetyrules.Match) error {
+func (g *Gate) log(protocol, hash string, risk analyzer.Result, decision, id, pluginDecision string, match *safetyrules.Match, routes ...approver.Decision) error {
+	approverGroups, approverCandidates := "", ""
+	if len(routes) > 0 {
+		approverGroups = strings.Join(routes[0].Groups, ",")
+		approverCandidates = strings.Join(routes[0].Candidates, ",")
+	}
 	ruleName, ruleType, ruleAction, ruleDetail := "", "", "", ""
 	if match != nil {
 		ruleName, ruleType = match.Rule.Name, match.Rule.Type
@@ -604,7 +779,8 @@ func (g *Gate) log(protocol, hash string, risk analyzer.Result, decision, id, pl
 		"risk_level", risk.Level, "risk_rules", risk.Rules(),
 		"decision", decision, "approval_id", id,
 		"plugin_decision", pluginDecision,
-		"policy_mode", g.cfg.Mode, "safety_rule", ruleName,
+		"approver_groups", approverGroups, "approver_candidates", approverCandidates,
+		"policy_mode", g.cfg.Mode, "labels", g.labels, "safety_rule", ruleName,
 		"safety_rule_type", ruleType, "safety_rule_action", ruleAction,
 		"safety_rule_detail", ruleDetail)
 	if g.recorder == nil {
@@ -630,7 +806,7 @@ func (g *Gate) log(protocol, hash string, risk analyzer.Result, decision, id, pl
 // unreachable, and hold must fail closed when it happens.
 var randRead = rand.Read
 
-func (g *Gate) hold(protocol, statement, hash string, risk analyzer.Result) (*pending, error) {
+func (g *Gate) hold(protocol, statement, hash string, risk analyzer.Result, route approver.Decision) (*pending, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.expireLocked()
@@ -656,7 +832,7 @@ func (g *Gate) hold(protocol, statement, hash string, risk analyzer.Result) (*pe
 		id: "stmt_" + hex.EncodeToString(b[:]), protocol: protocol,
 		statement: statement, hash: hash, risk: risk,
 		createdAt: now, expiresAt: now.Add(g.cfg.ttl()),
-		status: "pending", done: make(chan struct{}),
+		status: "pending", done: make(chan struct{}), route: route,
 	}
 	g.pending[p.id] = p
 	if err := g.persistLocked(); err != nil {
@@ -746,8 +922,10 @@ func (g *Gate) Handler() http.Handler {
 					"summary_available": p.statement != "",
 					"statement_hash":    p.hash,
 					"risk_score":        p.risk.Score, "risk_level": p.risk.Level,
-					"risk_rules": p.risk.Rules(),
-					"expires_at": p.expiresAt.UTC().Format(time.RFC3339),
+					"risk_rules":      p.risk.Rules(),
+					"expires_at":      p.expiresAt.UTC().Format(time.RFC3339),
+					"approver_groups": p.route.Groups, "approver_candidates": p.route.Candidates,
+					"advisory_groups": p.route.AdvisoryGroups,
 				})
 			}
 			g.mu.Unlock()
@@ -761,6 +939,10 @@ func (g *Gate) Handler() http.Handler {
 		rest := strings.TrimPrefix(r.URL.Path, "/_curlix/statements/")
 		parts := strings.Split(rest, "/")
 		if r.Method == http.MethodPost && len(parts) == 2 && (parts[1] == "approve" || parts[1] == "reject") {
+			if g.routing != nil && !g.routeCanDecide(parts[0], r.Header.Get("X-Curlix-Approver-Id")) {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "approver_not_routed", "detail": "approver routing is configured; send X-Curlix-Approver-Id naming a routed human candidate"})
+				return
+			}
 			status := "approved"
 			if parts[1] == "reject" {
 				status = "rejected"
@@ -774,6 +956,17 @@ func (g *Gate) Handler() http.Handler {
 		}
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "not_found"})
 	})
+}
+
+// routeCanDecide reports whether approverID is a routed human
+// candidate for one pending hold. Unknown ids and unrouted holds
+// decide nobody while routing is configured (fail closed).
+func (g *Gate) routeCanDecide(id, approverID string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.expireLocked()
+	p, ok := g.pending[id]
+	return ok && p.status == "pending" && p.route.CanDecide(approverID)
 }
 
 // ServeApprover runs the approver API until ctx ends.
