@@ -213,6 +213,11 @@ func TestCoverage100LoadConfigFileWarnings(t *testing.T) {
 	if err := os.WriteFile(path, []byte("env:\n  CURLIX_AGENT_TOKEN: inline-secret\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Explicit mode: WriteFile honors umask, and a 0600 result would
+	// suppress the group/world-readable warning this test checks.
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := LoadConfigFile(path); err != nil {
 		t.Fatal(err)
 	}

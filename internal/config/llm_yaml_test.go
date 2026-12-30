@@ -1,9 +1,12 @@
 package config
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
+
+var errSetBoom = errors.New("set boom")
 
 func TestMaskingLLMYAMLWiresLabellerEnv(t *testing.T) {
 	t.Setenv("CURLIX_LLM_KEY_FOR_TEST", "test-key-value")
@@ -80,5 +83,47 @@ func TestMaskingLLMValidationErrorsNameTheFix(t *testing.T) {
 		} else if name != "unknown field" && !strings.Contains(err.Error(), "masking.llm") && !strings.Contains(err.Error(), "secret") {
 			t.Errorf("%s: error %q does not name the fix", name, err)
 		}
+	}
+}
+
+func TestMaskingLLMValidTimeoutConfidenceAndBlankCategory(t *testing.T) {
+	values, _, _, err := ParseConfigYAML([]byte("masking:\n  llm:\n    endpoint: https://llm.internal/x\n    categories: [pii, ' ', secret]\n    minConfidence: 0.75\n    timeout: 10s\n"))
+	if err != nil {
+		t.Fatalf("ParseConfigYAML: %v", err)
+	}
+	if got := values["CURLIX_AGENT_LABELLER_LLM_TIMEOUT"].value; got != "10s" {
+		t.Errorf("timeout = %q, want 10s", got)
+	}
+	if got := values["CURLIX_AGENT_LABELLER_LLM_MIN_CONFIDENCE"].value; got != "0.75" {
+		t.Errorf("minConfidence = %q, want 0.75", got)
+	}
+	if got := values["CURLIX_AGENT_LABELLER_LLM_CATEGORIES"].value; got != "pii,secret" {
+		t.Errorf("categories = %q, want pii,secret", got)
+	}
+}
+
+func TestMaskingLLMMoreValidationErrors(t *testing.T) {
+	cases := map[string]string{
+		"fragment":            "masking:\n  llm:\n    endpoint: https://llm.internal/x#frag\n    categories: [pii]\n",
+		"metadata google":     "masking:\n  llm:\n    endpoint: http://metadata.google.internal/x\n    categories: [pii]\n",
+		"confidence negative": "masking:\n  llm:\n    endpoint: https://llm.internal/x\n    categories: [pii]\n    minConfidence: -0.1\n",
+		"timeout too long":    "masking:\n  llm:\n    endpoint: https://llm.internal/x\n    categories: [pii]\n    timeout: 6m\n",
+		"timeout negative":    "masking:\n  llm:\n    endpoint: https://llm.internal/x\n    categories: [pii]\n    timeout: -5s\n",
+		"blank categories":    "masking:\n  llm:\n    endpoint: https://llm.internal/x\n    categories: [' ']\n",
+	}
+	for name, raw := range cases {
+		if _, _, _, err := ParseConfigYAML([]byte(raw)); err == nil {
+			t.Errorf("%s: want error, got nil", name)
+		}
+	}
+}
+
+func TestTranslateMaskingLLMSetErrorPropagates(t *testing.T) {
+	conf := 0.5
+	llm := &llmYAML{Endpoint: "https://llm.internal/x", Categories: []string{"pii"}, MinConfidence: &conf}
+	set := func(string, string, string) error { return errSetBoom }
+	setSecret := func(string, *secretRef, string) error { return nil }
+	if err := translateMaskingLLM(llm, set, setSecret); err != errSetBoom {
+		t.Fatalf("err = %v, want errSetBoom", err)
 	}
 }
