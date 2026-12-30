@@ -87,6 +87,13 @@ listeners:
     client_tls_key_file: /etc/curlix/k8s-key.pem
 ```
 
+Every listener also accepts `max_conns` (default 200, `-1` unlimited),
+`idle_timeout`, `network: tcp|unix` (unix socket path, `0600`),
+`downstream_tls` (cert/key secret refs or files, TLS 1.2 floor; not
+SSH), and — for http/mcp — `caller_token: {header, env/file}`,
+`identity_header`, and `passthrough_users`. See the listener table in
+[configuration.md](configuration.md#per-listener-limits-tls-and-identity).
+
 Per-protocol detail: [http-listener.md](http-listener.md),
 [mcp-listener.md](mcp-listener.md), [ssh-rdp-wasm.md](ssh-rdp-wasm.md),
 [kubernetes.md](kubernetes.md). Full per-listener options (OIDC

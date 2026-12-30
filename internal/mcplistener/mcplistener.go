@@ -51,6 +51,7 @@ import (
 	"github.com/curlix-io/curlix/internal/accessgrant"
 	"github.com/curlix-io/curlix/internal/analyzer"
 	"github.com/curlix-io/curlix/internal/identity"
+	"github.com/curlix-io/curlix/internal/listeneropts"
 	"github.com/curlix-io/curlix/internal/mask"
 	"github.com/curlix-io/curlix/internal/recording"
 )
@@ -120,6 +121,7 @@ type Slack struct {
 // the nested YAML config (secrets as {env:}/{file:} refs) and carried to
 // the agent as JSON; see internal/config.
 type Config struct {
+	listeneropts.Options
 	Name     string `json:"name"`
 	Listen   string `json:"listen"`
 	Upstream string `json:"upstream"` // MCP server URL, e.g. https://tools.internal/mcp
@@ -190,8 +192,8 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Name) == "" {
 		return errors.New("name is required")
 	}
-	if _, _, err := net.SplitHostPort(c.Listen); err != nil {
-		return fmt.Errorf("listen %q is not host:port", c.Listen)
+	if err := c.Options.Validate(c.Listen); err != nil {
+		return err
 	}
 	u, err := url.Parse(c.Upstream)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -535,7 +537,7 @@ func defaultClient(cfg Config) *http.Client {
 
 // Seams for fault-injection tests.
 var (
-	listenAndServe  = func(srv *http.Server) error { return srv.ListenAndServe() }
+	listenAndServe  = func(srv *http.Server, ln net.Listener) error { return srv.Serve(ln) }
 	shutdownTimeout = 5 * time.Second
 	approvalRand    = rand.Read
 	marshalJSON     = json.Marshal
@@ -543,14 +545,22 @@ var (
 
 // Run serves until ctx is cancelled.
 func (s *Server) Run(ctx context.Context) error {
+	ln, err := s.cfg.Options.Listen(s.cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("mcp listener %q listen: %w", s.cfg.Name, err)
+	}
+	idle := s.cfg.Options.Idle()
+	if idle <= 0 {
+		idle = 2 * time.Minute
+	}
 	srv := &http.Server{
 		Addr:              s.cfg.Listen,
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       2 * time.Minute,
+		IdleTimeout:       idle,
 	}
 	errCh := make(chan error, 1)
-	go func() { errCh <- listenAndServe(srv) }()
+	go func() { errCh <- listenAndServe(srv, ln) }()
 	s.audit.Info("mcp listener started",
 		"event", "listener_start", "listener", s.cfg.Name,
 		"listen", s.cfg.Listen, "upstream_host", upstreamHost(s.cfg.Upstream),
@@ -712,6 +722,15 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, start time.Tim
 			writeRPCError(w, nil, http.StatusForbidden, -32001, "a current approved access grant is required for this caller")
 			return
 		}
+	}
+	if identity, configured, ierr := s.cfg.Options.Identity(r); configured {
+		if ierr != nil {
+			_ = s.record(caller, "", "", "deny_identity", http.StatusForbidden, 0, ierr.Error())
+			s.auditEvent(start, caller, "", "", "deny_identity", http.StatusForbidden, nil)
+			writeRPCError(w, nil, http.StatusForbidden, -32001, ierr.Error())
+			return
+		}
+		caller = identity
 	}
 	maxReq := s.cfg.MaxRequestBytes
 	if maxReq <= 0 {
@@ -1116,10 +1135,7 @@ func (s *Server) serveApproval(w http.ResponseWriter, r *http.Request, start tim
 }
 
 func (s *Server) authenticate(r *http.Request) (string, bool) {
-	token := bearerToken(r)
-	if token == "" {
-		token = r.Header.Get("X-Curlix-Caller-Token")
-	}
+	token := s.cfg.Options.CallerToken(r)
 	if token == "" {
 		return "", false
 	}

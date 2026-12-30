@@ -3,6 +3,8 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+
+	"github.com/curlix-io/curlix/internal/listeneropts"
 )
 
 // Marshal helpers for agent.sshListeners / agent.rdpListeners /
@@ -43,8 +45,9 @@ func marshalSSHListeners(cfg nestedConfig) (string, error) {
 		Password       string   `json:"password,omitempty"`
 	}
 	type listener struct {
-		Name                       string   `json:"name"`
-		Listen                     string   `json:"listen"`
+		Name   string `json:"name"`
+		Listen string `json:"listen"`
+		listeneropts.Options
 		Upstream                   string   `json:"upstream"`
 		UpstreamUser               string   `json:"upstreamUser"`
 		UpstreamPassword           string   `json:"upstreamPassword,omitempty"`
@@ -85,7 +88,14 @@ func marshalSSHListeners(cfg nestedConfig) (string, error) {
 			}
 			callers = append(callers, caller{Name: c.Name, AuthorizedKeys: c.AuthorizedKeys, Password: password})
 		}
-		out = append(out, listener{
+		opts, err := resolveAdvancedOpts(l.listenerOptsYAMLAdvanced, l.Listen, src, false)
+		if err != nil {
+			return "", err
+		}
+		if opts.DownstreamTLS != nil {
+			return "", fmt.Errorf("%s: downstreamTls does not apply to ssh listeners (SSH is already encrypted)", src)
+		}
+		entry := listener{
 			Name: l.Name, Listen: l.Listen, Upstream: l.Upstream,
 			UpstreamUser: l.UpstreamUser, UpstreamPassword: upstreamPassword,
 			UpstreamKeyFile: l.UpstreamKeyFile, UpstreamHostKey: l.UpstreamHostKey,
@@ -98,7 +108,9 @@ func marshalSSHListeners(cfg nestedConfig) (string, error) {
 			AllowedSubsystems: l.AllowedSubsystems,
 			AllowPortForward:  boolOr(l.AllowPortForward, false),
 			DialTimeout:       l.DialTimeout, MaxSessions: intOr(l.MaxSessions),
-		})
+		}
+		entry.Options = opts
+		out = append(out, entry)
 	}
 	b, _ := json.Marshal(out) // plain data, cannot fail
 	return string(b), nil

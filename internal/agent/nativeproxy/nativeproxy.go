@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 
 	"github.com/curlix-io/curlix/internal/config"
+	"github.com/curlix-io/curlix/internal/listeneropts"
 	"github.com/curlix-io/curlix/internal/mask"
 	"github.com/curlix-io/curlix/internal/mask/metrics"
 	"github.com/curlix-io/curlix/internal/ner"
@@ -514,6 +515,29 @@ type nativeListenerSpec struct {
 	dbType   string
 	listen   string
 	upstream string
+	opts     listeneropts.Options
+	// tlsConfig is opts' downstream TLS pair, loaded once during
+	// RunListener validation (nil when downstream_tls is unset).
+	tlsConfig *tls.Config
+}
+
+// bindListener binds one native/Kubernetes listener honoring its
+// options. TCP goes through the listenTCP seam; unix sockets go
+// through listeneropts (0600, fail-closed on an existing path,
+// removed on Close). Downstream TLS is terminated in-band by the
+// wire engine, never wrapped here.
+func bindListener(opts listeneropts.Options, addr string) (net.Listener, error) {
+	if err := opts.Validate(addr); err != nil {
+		return nil, err
+	}
+	if opts.NetworkOrDefault() == "unix" {
+		return opts.ListenPlain(addr)
+	}
+	ln, err := listenTCP("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	return opts.Wrap(ln), nil
 }
 
 // listenerSpecs resolves the native listeners to bind. Configured
@@ -550,14 +574,14 @@ func listenerSpecs(cfg config.NativeProxy) ([]nativeListenerSpec, error) {
 			}
 			seenListen[listen] = name
 			seenName[name] = true
-			specs = append(specs, nativeListenerSpec{name: name, dbType: target.DBType, listen: listen, upstream: target.Addr})
+			specs = append(specs, nativeListenerSpec{name: name, dbType: target.DBType, listen: listen, upstream: target.Addr, opts: cfg.ListenerOptions[name]})
 		}
 		return specs, nil
 	}
 	if cfg.UpstreamAddr == "" {
 		return nil, fmt.Errorf("set CURLIX_AGENT_UPSTREAM to the database address (host:port)")
 	}
-	return []nativeListenerSpec{{name: cfg.DBType, dbType: cfg.DBType, listen: cfg.ListenAddr, upstream: cfg.UpstreamAddr}}, nil
+	return []nativeListenerSpec{{name: cfg.DBType, dbType: cfg.DBType, listen: cfg.ListenAddr, upstream: cfg.UpstreamAddr, opts: cfg.ListenerOptions[cfg.DBType]}}, nil
 }
 
 // RunListener serves native clients directly (listener mode): every
@@ -573,9 +597,33 @@ func RunListener(ctx context.Context, cfg config.NativeProxy, logger *slog.Logge
 	if logger == nil {
 		logger = slog.Default()
 	}
+	if cfg.ListenerOptionsErr != nil {
+		return cfg.ListenerOptionsErr
+	}
 	specs, err := listenerSpecs(cfg)
 	if err != nil {
 		return err
+	}
+	knownOpts := map[string]bool{}
+	for i := range specs {
+		spec := &specs[i]
+		knownOpts[spec.name] = true
+		if spec.opts.IdentityHeader != "" || spec.opts.CallerTokenHeader != "" || len(spec.opts.PassthroughUsers) > 0 {
+			return fmt.Errorf("listener %q: identity_header/caller_token header/passthrough_users apply to http/mcp listeners only", spec.name)
+		}
+		tlsCfg, err := spec.opts.ValidateAndTLS(spec.listen)
+		if err != nil {
+			return fmt.Errorf("listener %q: %w", spec.name, err)
+		}
+		spec.tlsConfig = tlsCfg
+	}
+	if cfg.K8sListenerName != "" {
+		knownOpts[cfg.K8sListenerName] = true
+	}
+	for name := range cfg.ListenerOptions {
+		if !knownOpts[name] {
+			return fmt.Errorf("listener options for %q match no listener; fix the name or remove them", name)
+		}
 	}
 	clientTLS, err := listenerClientTLSConfig(ctx, cfg, logger)
 	if err != nil {
@@ -618,14 +666,21 @@ func RunListener(ctx context.Context, cfg config.NativeProxy, logger *slog.Logge
 	bound := make([]boundListener, 0, len(specs))
 	coverageLogged := map[string]bool{}
 	for _, spec := range specs {
-		engine, err := engineFactoryWithGate(clientTLS, cfg.OrgID, pgCatalog, collectorOrNil(trafficSampler), cfg.MaskStrict(), gate)(spec.dbType)
+		specTLS := clientTLS
+		if spec.opts.DownstreamTLS != nil {
+			// Per-listener downstream_tls wins over the shared
+			// client-TLS config for this listener only. The pair
+			// was loaded once during validation above.
+			specTLS = spec.tlsConfig
+		}
+		engine, err := engineFactoryWithGate(specTLS, cfg.OrgID, pgCatalog, collectorOrNil(trafficSampler), cfg.MaskStrict(), gate)(spec.dbType)
 		if err != nil {
 			return err
 		}
 		// MySQL negotiates upstream TLS inside its handshake, so it is configured on the engine here;
 		// Postgres/Mongo are wrapped at the connection level in the accept loop below.
 		engine = upTLS.configureEngine(engine, spec.dbType, spec.upstream)
-		logClientTLSMode(cfg, clientTLS, engine, logger)
+		logClientTLSMode(cfg, specTLS, engine, logger)
 		logCredentialMode(cfg, engine, resolver, logger)
 		if !coverageLogged[spec.dbType] {
 			coverageLogged[spec.dbType] = true
@@ -643,7 +698,7 @@ func RunListener(ctx context.Context, cfg config.NativeProxy, logger *slog.Logge
 	// Bind all listeners before serving any: one bad listen address
 	// fails the whole startup closed instead of a partial surface.
 	for i := range bound {
-		ln, err := listenTCP("tcp", bound[i].spec.listen)
+		ln, err := bindListener(bound[i].spec.opts, bound[i].spec.listen)
 		if err != nil {
 			for _, b := range bound[:i] {
 				_ = b.ln.Close()

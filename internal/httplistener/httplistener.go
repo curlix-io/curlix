@@ -52,6 +52,7 @@ import (
 	"github.com/curlix-io/curlix/internal/accessgrant"
 	"github.com/curlix-io/curlix/internal/analyzer"
 	"github.com/curlix-io/curlix/internal/identity"
+	"github.com/curlix-io/curlix/internal/listeneropts"
 	"github.com/curlix-io/curlix/internal/mask"
 	"github.com/curlix-io/curlix/internal/recording"
 	"github.com/curlix-io/curlix/internal/safetyrules"
@@ -154,6 +155,7 @@ func (m Masking) active() bool {
 // the nested YAML config (tokens as {env:}/{file:} secret refs) and carried
 // to the agent as JSON; see internal/config.
 type Config struct {
+	listeneropts.Options
 	Name     string `json:"name"`
 	Listen   string `json:"listen"`
 	Upstream string `json:"upstream"` // base URL, e.g. https://api.internal:8443/v1
@@ -218,8 +220,8 @@ func (c *Config) Validate() error {
 	if strings.TrimSpace(c.Name) == "" {
 		return errors.New("name is required")
 	}
-	if _, _, err := net.SplitHostPort(c.Listen); err != nil {
-		return fmt.Errorf("listen %q is not host:port", c.Listen)
+	if err := c.Options.Validate(c.Listen); err != nil {
+		return err
 	}
 	u, err := url.Parse(c.Upstream)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -465,21 +467,29 @@ func (stdout) Write(p []byte) (int, error) { return fmt.Print(string(p)) }
 // already validates both OIDC configs, so identity.NewVerifier
 // cannot fail on them today.
 var (
-	listenAndServe      = func(srv *http.Server) error { return srv.ListenAndServe() }
+	listenAndServe      = func(srv *http.Server, ln net.Listener) error { return srv.Serve(ln) }
 	shutdownTimeout     = 5 * time.Second
 	newIdentityVerifier = identity.NewVerifier
 )
 
 // Run serves until ctx is cancelled.
 func (s *Server) Run(ctx context.Context) error {
+	ln, err := s.cfg.Options.Listen(s.cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("http listener %q listen: %w", s.cfg.Name, err)
+	}
+	idle := s.cfg.Options.Idle()
+	if idle <= 0 {
+		idle = 2 * time.Minute
+	}
 	srv := &http.Server{
 		Addr:              s.cfg.Listen,
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
-		IdleTimeout:       2 * time.Minute,
+		IdleTimeout:       idle,
 	}
 	errCh := make(chan error, 1)
-	go func() { errCh <- listenAndServe(srv) }()
+	go func() { errCh <- listenAndServe(srv, ln) }()
 	s.audit.Info("http listener started",
 		"event", "listener_start", "listener", s.cfg.Name,
 		"listen", s.cfg.Listen, "upstream_host", upstreamHost(s.cfg.Upstream),
@@ -609,6 +619,15 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		s.auditEvent(start, "", r.Method, r.URL.Path, "deny_unauthenticated", http.StatusUnauthorized, nil)
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized", "detail": "caller token or OIDC JWT required"})
 		return
+	}
+	if identity, configured, ierr := s.cfg.Options.Identity(r); configured {
+		if ierr != nil {
+			_ = s.record(r, caller.Name, "", "deny_identity", http.StatusForbidden, analyzer.Result{}, ierr.Error())
+			s.auditEvent(start, caller.Name, r.Method, r.URL.Path, "deny_identity", http.StatusForbidden, nil)
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "identity_refused", "detail": ierr.Error()})
+			return
+		}
+		subject = identity
 	}
 	if caller.RequireGrant {
 		granted, gerr := s.grants.Check(subject, s.cfg.Name)
@@ -926,10 +945,7 @@ func pathMatch(pattern, path string) bool {
 // returns the caller and the audit subject (caller name for token
 // callers, token sub for OIDC callers).
 func (s *Server) authenticate(r *http.Request) (Caller, string, bool) {
-	token := bearerToken(r)
-	if token == "" {
-		token = r.Header.Get("X-Curlix-Caller-Token")
-	}
+	token := s.cfg.Options.CallerToken(r)
 	if token == "" {
 		return Caller{}, "", false
 	}
@@ -990,7 +1006,7 @@ func (s *Server) hold(caller, subject string, r *http.Request, body []byte, risk
 	now := s.now()
 	p := &pending{
 		id: id, caller: caller, subject: subject, method: r.Method, path: r.URL.Path,
-		rawQuery: r.URL.RawQuery, headers: forwardHeaders(r.Header),
+		rawQuery: r.URL.RawQuery, headers: s.forwardHeaders(r.Header),
 		body: append([]byte(nil), body...), risk: risk, kind: "request",
 		createdAt: now, expiresAt: now.Add(s.cfg.approvalTTL()), status: "pending",
 	}
@@ -1027,7 +1043,7 @@ func (s *Server) holdResponse(caller, subject string, r *http.Request, body []by
 	now := s.now()
 	p := &pending{
 		id: id, caller: caller, subject: subject, method: r.Method, path: r.URL.Path,
-		rawQuery: r.URL.RawQuery, headers: forwardHeaders(r.Header),
+		rawQuery: r.URL.RawQuery, headers: s.forwardHeaders(r.Header),
 		body: append([]byte(nil), body...), risk: risk, kind: "response",
 		respStatus: status, respHeaders: headers,
 		respBody:  append([]byte(nil), respBody...),
@@ -1212,7 +1228,7 @@ var hopHeaders = map[string]bool{
 	"X-Curlix-Session-Id": true,
 }
 
-func forwardHeaders(h http.Header) http.Header {
+func (s *Server) forwardHeaders(h http.Header) http.Header {
 	out := http.Header{}
 	for k, vs := range h {
 		if hopHeaders[http.CanonicalHeaderKey(k)] {
@@ -1220,6 +1236,7 @@ func forwardHeaders(h http.Header) http.Header {
 		}
 		out[k] = append([]string(nil), vs...)
 	}
+	s.cfg.Options.StripIdentityHeaders(out)
 	return out
 }
 
@@ -1243,11 +1260,14 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, caller, subject, 
 		writeJSON(w, http.StatusBadGateway, map[string]any{"error": "upstream_unavailable"})
 		return
 	}
-	req.Header = forwardHeaders(headers)
+	req.Header = s.forwardHeaders(headers)
 	if s.cfg.UpstreamToken != "" {
 		req.Header.Set("Authorization", "Bearer "+s.cfg.UpstreamToken)
 	}
-	req.Header.Set("X-Curlix-Agent-Identity", caller)
+	// subject is always set here: token callers carry their required
+	// caller name, OIDC callers a required sub, and a configured
+	// identity header replaces it with a non-empty identity.
+	req.Header.Set("X-Curlix-Agent-Identity", subject)
 	req.Header.Set("X-Curlix-Listener", s.cfg.Name)
 	if approvalID != "" {
 		req.Header.Set("X-Curlix-Approval-Id", approvalID)

@@ -881,13 +881,14 @@ func TestCoverage100ServeTunnelConnContextCancel(t *testing.T) {
 // engine is built with the gate attached.
 func TestCoverage100StatementGateBuildAndModes(t *testing.T) {
 	ctx := context.Background()
-	bad := config.NativeProxy{DBType: "postgres", UpstreamAddr: "127.0.0.1:5432",
+	bad := config.NativeProxy{DBType: "postgres", ListenAddr: "127.0.0.1:0", UpstreamAddr: "127.0.0.1:5432",
 		StatementGateJSON: `{"holdAt":`}
 	if gate, err := buildStatementGate(ctx, bad, covLogger(), nil); err == nil || gate != nil {
 		t.Fatalf("malformed gate config: gate=%v err=%v", gate, err)
 	}
-	if err := RunListener(ctx, bad, covLogger()); err == nil {
-		t.Fatal("RunListener must fail closed on malformed gate config")
+	if err := RunListener(ctx, bad, covLogger()); err == nil ||
+		!strings.Contains(err.Error(), "statement gate") {
+		t.Fatalf("RunListener must fail closed on malformed gate config, got %v", err)
 	}
 	tunnelCfg := config.NativeProxy{GatewayAddr: "127.0.0.1:1", StatementGateJSON: bad.StatementGateJSON}
 	if err := RunTunnel(ctx, tunnelCfg, Deps{}, covLogger()); err == nil {

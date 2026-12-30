@@ -590,9 +590,13 @@ func TestConfigValidateAndParse(t *testing.T) {
 	if _, err := ParseConfigs(`[{"name":"a"}]`); err == nil {
 		t.Error("invalid entry must error")
 	}
-	dup := `[{"name":"a","listen":"x","upstream":"y","upstreamUser":"u","upstreamPassword":"p","upstreamHostKey":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl","callers":[{"name":"c","password":"x"}]},{"name":"a","listen":"x","upstream":"y","upstreamUser":"u","upstreamPassword":"p","upstreamHostKey":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl","callers":[{"name":"c","password":"x"}]}]`
-	if _, err := ParseConfigs(dup); err == nil {
-		t.Error("duplicate names must error")
+	// Both entries are otherwise valid (host:port listen/upstream)
+	// so per-listener validation passes and the duplicate-name
+	// check is what fails.
+	dup := `[{"name":"a","listen":"127.0.0.1:2222","upstream":"127.0.0.1:22","upstreamUser":"u","upstreamPassword":"p","upstreamHostKey":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl","callers":[{"name":"c","password":"x"}]},{"name":"a","listen":"127.0.0.1:2223","upstream":"127.0.0.1:22","upstreamUser":"u","upstreamPassword":"p","upstreamHostKey":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl","callers":[{"name":"c","password":"x"}]}]`
+	if _, err := ParseConfigs(dup); err == nil ||
+		!strings.Contains(err.Error(), `ssh listener name "a" is duplicated`) {
+		t.Errorf("duplicate names must error as duplicated, got %v", err)
 	}
 }
 

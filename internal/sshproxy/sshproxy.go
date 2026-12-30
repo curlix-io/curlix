@@ -45,6 +45,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/curlix-io/curlix/internal/analyzer"
+	"github.com/curlix-io/curlix/internal/listeneropts"
 	"github.com/curlix-io/curlix/internal/recording"
 	"github.com/curlix-io/curlix/internal/statementgate"
 	"github.com/curlix-io/curlix/internal/wasmplugin"
@@ -63,6 +64,7 @@ type Caller struct {
 // Config is one agent.sshListeners[] entry (JSON in
 // CURLIX_AGENT_SSH_LISTENERS).
 type Config struct {
+	listeneropts.Options
 	Name   string `json:"name"`
 	Listen string `json:"listen"`
 	// Upstream is the SSH server host:port.
@@ -133,6 +135,15 @@ func (c Config) Validate() error {
 	}
 	if strings.TrimSpace(c.Listen) == "" {
 		return fmt.Errorf("ssh listener %q listen is required", c.Name)
+	}
+	if c.DownstreamTLS != nil {
+		return fmt.Errorf("ssh listener %q downstreamTls does not apply (SSH is already encrypted)", c.Name)
+	}
+	if c.IdentityHeader != "" || c.CallerTokenHeader != "" || len(c.PassthroughUsers) > 0 {
+		return fmt.Errorf("ssh listener %q identityHeader/callerTokenHeader/passthroughUsers apply to http/mcp listeners only", c.Name)
+	}
+	if err := c.Options.Validate(c.Listen); err != nil {
+		return fmt.Errorf("ssh listener %q: %w", c.Name, err)
 	}
 	if strings.TrimSpace(c.Upstream) == "" {
 		return fmt.Errorf("ssh listener %q upstream is required", c.Name)
@@ -443,7 +454,13 @@ func constantTimeEqual(a, b string) bool {
 // Run listens until ctx ends. The approver API (when a gate exists)
 // runs alongside.
 func (s *Server) Run(ctx context.Context) error {
-	lis, err := netListen("tcp", s.cfg.Listen)
+	var lis net.Listener
+	var err error
+	if s.cfg.Options.NetworkOrDefault() == "unix" {
+		lis, err = s.cfg.Options.ListenPlain(s.cfg.Listen)
+	} else {
+		lis, err = netListen("tcp", s.cfg.Listen)
+	}
 	if err != nil {
 		return fmt.Errorf("ssh listener %q listen: %w", s.cfg.Name, err)
 	}
@@ -452,6 +469,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 // Serve accepts sessions on lis until ctx ends.
 func (s *Server) Serve(ctx context.Context, lis net.Listener) error {
+	lis = s.cfg.Options.Wrap(lis)
 	if s.gate != nil {
 		go func() {
 			if err := s.gate.ServeApprover(ctx); err != nil && ctx.Err() == nil {

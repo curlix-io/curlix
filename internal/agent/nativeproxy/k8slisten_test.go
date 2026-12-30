@@ -41,19 +41,48 @@ func TestRunK8sAPIListenerMissingResolver(t *testing.T) {
 	}
 }
 
-func TestRunK8sAPIListenerBadListenAddr(t *testing.T) {
+// An occupied listen address is a valid host:port (so option
+// validation passes) but fails at bind time; that bind error must
+// surface. With no upstream configured the in-cluster default
+// kubernetes.default.svc:443 applies, observed in the startup log
+// when the bind succeeds.
+func TestRunK8sAPIListenerBindErrorAndDefaultUpstream(t *testing.T) {
 	certPEM, keyPEM, err := selfSignedCertPEMForTest(t)
 	if err != nil {
 		t.Fatal(err)
 	}
+	occupied, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
 	cfg := config.NativeProxy{
-		K8sAPIListenAddr:         "not-a-valid-address",
+		K8sAPIListenAddr:         occupied.Addr().String(),
 		K8sClientTLSCertPEM:      certPEM,
 		K8sClientTLSKeyPEM:       keyPEM,
 		K8sCredentialExchangeURL: "http://127.0.0.1:0",
 	}
-	if err := RunK8sAPIListener(context.Background(), cfg, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))); err == nil {
-		t.Fatal("expected a listen error for a malformed address")
+	err = RunK8sAPIListener(context.Background(), cfg, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("k8s API listener:")) {
+		t.Fatalf("expected a wrapped bind error for an occupied address, got %v", err)
+	}
+
+	buf := &syncBuffer{}
+	cfg.K8sAPIListenAddr = freeTCPAddr(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- RunK8sAPIListener(ctx, cfg, slog.New(slog.NewTextHandler(buf, nil))) }()
+	covWaitFor(t, "default upstream startup log", func() bool {
+		return bytes.Contains([]byte(buf.String()), []byte("kubernetes.default.svc:443"))
+	})
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("RunK8sAPIListener after cancel: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunK8sAPIListener did not stop on cancel")
 	}
 }
 

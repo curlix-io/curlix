@@ -373,7 +373,7 @@ func TestCoverage100RunShutdownPaths(t *testing.T) {
 
 	// Serve failure arriving after cancellation is drained and returned.
 	release := make(chan struct{})
-	listenAndServe = func(*http.Server) error { <-release; return errors.New("serve boom") }
+	listenAndServe = func(*http.Server, net.Listener) error { <-release; return errors.New("serve boom") }
 	srv, err := New(covConfig(), Options{Audit: audit})
 	if err != nil {
 		t.Fatal(err)
