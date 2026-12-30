@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/curlix-io/curlix/internal/analyzer"
+	"github.com/curlix-io/curlix/internal/safetyrules"
 	"github.com/curlix-io/curlix/internal/statementgate"
 )
 
@@ -401,11 +402,25 @@ func mongoGateRequest(msg []byte) (statementgate.Request, error) {
 	summary := fmt.Sprintf("mongodb %s %s documents=%d multi=%t unbounded=%t operators=%s",
 		sanitizeIdent(name), target, shape.Documents, shape.Multi, shape.Unbounded,
 		strings.Join(shape.Operators, ","))
+	// Typed Safety Rules judge the collection as a table (read for
+	// read commands, write otherwise, matching the force-hold
+	// classification). Document values stay out of the rule engine:
+	// pii rules do not scan MongoDB payloads.
+	access := safetyrules.AccessRead
+	if analyzer.MongoWriteCommand(name) {
+		access = safetyrules.AccessWrite
+	}
+	var tables []safetyrules.TableRef
+	if shape.Collection != "" {
+		tables = []safetyrules.TableRef{{Name: target, Access: access}}
+	}
 	return statementgate.Request{
 		Protocol: "mongodb",
 		Summary:  summary,
 		Hash:     statementgate.HashBytes(msg),
 		Risk:     analyzer.AnalyzeMongo(shape),
 		Force:    force,
+		Tables:   tables,
+		Metadata: map[string]string{"command": name, "collection": shape.Collection},
 	}, nil
 }

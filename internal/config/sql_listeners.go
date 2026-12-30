@@ -3,6 +3,8 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+
+	"github.com/curlix-io/curlix/internal/safetyrules"
 )
 
 // marshalSQLListeners resolves agent.sqlListeners secret refs and
@@ -28,12 +30,14 @@ func marshalSQLListeners(cfg nestedConfig) (string, error) {
 		Anonymizers map[string]any `json:"anonymizers,omitempty"`
 	}
 	type gate struct {
-		HoldAt         int    `json:"holdAt,omitempty"`
-		BlockAt        int    `json:"blockAt,omitempty"`
-		ApproverToken  string `json:"approverToken,omitempty"`
-		ApproverListen string `json:"approverListen,omitempty"`
-		ApprovalTTL    string `json:"approvalTtl,omitempty"`
-		MaxPending     int    `json:"maxPending,omitempty"`
+		Mode           string             `json:"mode,omitempty"`
+		Rules          []safetyrules.Rule `json:"rules,omitempty"`
+		HoldAt         int                `json:"holdAt,omitempty"`
+		BlockAt        int                `json:"blockAt,omitempty"`
+		ApproverToken  string             `json:"approverToken,omitempty"`
+		ApproverListen string             `json:"approverListen,omitempty"`
+		ApprovalTTL    string             `json:"approvalTtl,omitempty"`
+		MaxPending     int                `json:"maxPending,omitempty"`
 	}
 	type listener struct {
 		Name                       string  `json:"name"`
@@ -76,7 +80,18 @@ func marshalSQLListeners(cfg nestedConfig) (string, error) {
 			return "", err
 		}
 		if l.StatementGate != nil {
-			g := &gate{ApproverListen: l.StatementGate.ApproverListen, ApprovalTTL: l.StatementGate.ApprovalTTL}
+			pol, err := rulePolicyYAML(l.StatementGate.Mode, l.StatementGate.Rules, src+".statementGate")
+			if err != nil {
+				return "", err
+			}
+			if pol.HasHoldFor(safetyrules.TypeTable, safetyrules.TypePII, safetyrules.TypeMetadata) &&
+				(l.StatementGate.ApproverToken == nil || l.StatementGate.ApproverListen == "") {
+				return "", fmt.Errorf("%s.statementGate.rules: a hold Safety Rule needs approverToken and approverListen so a human can decide", src)
+			}
+			g := &gate{ApproverListen: l.StatementGate.ApproverListen, ApprovalTTL: l.StatementGate.ApprovalTTL, Rules: pol.Rules}
+			if l.StatementGate.Mode != "" {
+				g.Mode = pol.Mode
+			}
 			if l.StatementGate.HoldAt != nil {
 				g.HoldAt = *l.StatementGate.HoldAt
 			}
