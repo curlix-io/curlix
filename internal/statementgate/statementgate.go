@@ -17,7 +17,12 @@
 // statement) persist in the embedded store and survive restart: a
 // recovered pending approval stays decidable until its original
 // expiry, but no execution resumes for it — the statement must be
-// resubmitted, so a restart can never release a held call.
+// resubmitted, so a restart can never release a held call. Typed
+// Safety Rules (policy.mode/rules: table, pii, metadata on this
+// path) tighten the threshold decision the same way: deny blocks,
+// hold waits for the approver, and observe mode only audits
+// would-deny/would-hold and forwards. Score thresholds keep
+// enforcing in observe mode.
 package statementgate
 
 import (
@@ -40,6 +45,7 @@ import (
 	"github.com/curlix-io/curlix/internal/fleet"
 	"github.com/curlix-io/curlix/internal/persiststore"
 	"github.com/curlix-io/curlix/internal/recording"
+	"github.com/curlix-io/curlix/internal/safetyrules"
 	"github.com/curlix-io/curlix/internal/wasmplugin"
 )
 
@@ -59,6 +65,14 @@ type Config struct {
 	// text) in the embedded store under this directory so pending
 	// approvals and decisions survive restart.
 	StoreDir string `json:"storeDir,omitempty"`
+	// Mode/Rules are the typed Safety Rule policy (policy.mode /
+	// policy.rules in the simple YAML, agent.statementGate.mode /
+	// .rules in the advanced form). Mode enforce (default) or
+	// observe; rules of type table, pii, and metadata apply on this
+	// path (http_* rules apply on the HTTP listener). A rule set
+	// alone, with no score thresholds, is a valid gate.
+	Mode  string             `json:"mode,omitempty"`
+	Rules []safetyrules.Rule `json:"rules,omitempty"`
 	// AllowForceOnly permits a gate with no score thresholds, where
 	// only caller-forced hold/block decisions apply (gRPC listener
 	// safety rules). Not settable from statementGate JSON/YAML.
@@ -83,30 +97,39 @@ type Config struct {
 }
 
 // Validate checks the config; problems are startup errors.
+// policy is the normalized typed Safety Rule policy.
+func (c Config) policy() safetyrules.Policy {
+	return safetyrules.Policy{Mode: c.Mode, Rules: c.Rules}.Normalized()
+}
+
 func (c Config) Validate() error {
 	if !(analyzer.Thresholds{HoldAt: c.HoldAt, BlockAt: c.BlockAt}).Validate() {
 		return errors.New("statementGate holdAt/blockAt must be 1..100 with holdAt below blockAt")
 	}
-	if c.RecordOnly && (!c.AllowForceOnly || c.HoldAt != 0 || c.BlockAt != 0) {
-		return errors.New("statementGate recordOnly requires allowForceOnly and no holdAt/blockAt")
+	if err := (safetyrules.Policy{Mode: c.Mode, Rules: c.Rules}).Validate(); err != nil {
+		return fmt.Errorf("statementGate %w", err)
 	}
-	if c.HoldAt == 0 && c.BlockAt == 0 && !c.AllowForceOnly {
-		return errors.New("statementGate needs holdAt and/or blockAt")
+	if c.RecordOnly && (!c.AllowForceOnly || c.HoldAt != 0 || c.BlockAt != 0 || len(c.Rules) > 0) {
+		return errors.New("statementGate recordOnly requires allowForceOnly and no holdAt/blockAt/rules")
+	}
+	if c.HoldAt == 0 && c.BlockAt == 0 && len(c.Rules) == 0 && !c.AllowForceOnly {
+		return errors.New("statementGate needs holdAt and/or blockAt and/or rules")
 	}
 	if c.Slack != nil {
 		if err := c.Slack.validate(); err != nil {
 			return err
 		}
 	}
-	if c.HoldAt > 0 || (c.AllowForceOnly && !c.ForceOnlyNoApprover) {
+	holdRule := c.policy().HasHoldFor(safetyrules.TypeTable, safetyrules.TypePII, safetyrules.TypeMetadata)
+	if c.HoldAt > 0 || holdRule || (c.AllowForceOnly && !c.ForceOnlyNoApprover) {
 		if len(c.ApproverToken) < 16 && c.Slack == nil {
-			return errors.New("statementGate approverToken must be at least 16 characters when holdAt is set (or configure slack)")
+			return errors.New("statementGate approverToken must be at least 16 characters when holdAt or a hold Safety Rule is set (or configure slack)")
 		}
 		if c.ApproverToken != "" && len(c.ApproverToken) < 16 {
 			return errors.New("statementGate approverToken must be at least 16 characters")
 		}
 		if strings.TrimSpace(c.ApproverListen) == "" {
-			return errors.New("statementGate approverListen is required when holdAt is set")
+			return errors.New("statementGate approverListen is required when holdAt or a hold Safety Rule is set")
 		}
 	}
 	if c.ApprovalTTL != "" {
@@ -203,6 +226,8 @@ func New(cfg Config, audit *slog.Logger, now func() time.Time) (*Gate, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	pol := cfg.policy()
+	cfg.Mode, cfg.Rules = pol.Mode, pol.Rules
 	if audit == nil {
 		audit = slog.Default()
 	}
@@ -286,6 +311,19 @@ type Request struct {
 	// MongoDB/gRPC callers leave it empty so plugins see only the
 	// value-free summary, never document or message contents.
 	PluginText string
+	// Tables, when set, is the table/collection access list typed
+	// Safety Rules judge (MongoDB passes its collection). Empty on
+	// a SQL protocol means the gate extracts tables from the
+	// statement text itself.
+	Tables []safetyrules.TableRef
+	// PIIText is scanned by pii Safety Rules. Empty on a SQL
+	// protocol means the statement text; value-free summaries
+	// (MongoDB, gRPC, SSH) leave it empty and are not scanned, so
+	// document/message contents never enter the rule engine.
+	PIIText string
+	// Metadata feeds metadata Safety Rules; the gate always adds
+	// protocol=<protocol>.
+	Metadata map[string]string
 }
 
 // HashBytes returns the truncated hex hash used in audit records.
@@ -332,7 +370,7 @@ func (g *Gate) RecordUnscorable(protocol string, raw []byte) error {
 	if !g.RecordOnly() {
 		return fmt.Errorf("%w: unscorable %s message refused by governing gate", ErrBlocked, protocol)
 	}
-	if err := g.log(protocol, HashBytes(raw), analyzer.Result{}, "allow_unscorable", "", ""); err != nil {
+	if err := g.log(protocol, HashBytes(raw), analyzer.Result{}, "allow_unscorable", "", "", nil); err != nil {
 		return fmt.Errorf("%w: recording unavailable: %v", ErrBlocked, err)
 	}
 	return nil
@@ -357,6 +395,7 @@ func (g *Gate) Check(ctx context.Context, protocol, statement string) error {
 	return g.CheckRequest(ctx, Request{
 		Protocol: protocol, Summary: statement,
 		Hash: HashBytes([]byte(statement)), Risk: analyzer.AnalyzeSQL(statement),
+		PIIText: statement,
 	})
 }
 
@@ -384,13 +423,59 @@ func (g *Gate) CheckRequest(ctx context.Context, req Request) error {
 		lower := strings.ToLower(text)
 		for _, w := range eff.DenyWords {
 			if strings.Contains(lower, w) {
-				g.log(protocol, hash, risk, "block", "", "")
+				g.log(protocol, hash, risk, "block", "", "", nil)
 				return fmt.Errorf("%w: blocked by fleet deny word", ErrBlocked)
 			}
 		}
 	}
+	// Typed Safety Rules (table/pii/metadata here; http_* rules do
+	// not apply to statements). Deny blocks before thresholds are
+	// consulted; hold tightens an allow to a hold below; observe
+	// audits would-deny/would-hold and forwards, with thresholds
+	// still enforcing exactly as before.
+	pol := g.cfg.policy()
+	var match *safetyrules.Match
+	if !pol.Empty() {
+		text := req.PluginText
+		if text == "" {
+			text = req.Summary
+		}
+		tables := req.Tables
+		piiText := req.PIIText
+		if isSQLProtocol(protocol) {
+			if tables == nil {
+				tables = safetyrules.SQLTables(text)
+			}
+			if piiText == "" {
+				piiText = text
+			}
+		}
+		metadata := map[string]string{"protocol": protocol}
+		for k, v := range req.Metadata {
+			metadata[strings.ToLower(k)] = v
+		}
+		m, merr := pol.MatchStatement(tables, piiText, metadata)
+		if merr != nil {
+			g.log(protocol, hash, risk, "block", "", "", nil)
+			return fmt.Errorf("%w: %v", ErrBlocked, merr)
+		}
+		match = m
+		if match != nil && pol.Observe() {
+			decision := "would_deny"
+			if match.Rule.Action == safetyrules.ActionHold {
+				decision = "would_hold"
+			}
+			if err := g.log(protocol, hash, risk, decision, "", "", match); err != nil {
+				return fmt.Errorf("%w: recording unavailable: %v", ErrBlocked, err)
+			}
+			match = nil // observed only; thresholds decide below
+		} else if match != nil && match.Rule.Action == safetyrules.ActionDeny {
+			g.log(protocol, hash, risk, "block", "", "", match)
+			return fmt.Errorf("%w: %s", ErrBlocked, match.Message())
+		}
+	}
 	if g.cfg.RecordOnly && !fleetApplied {
-		if err := g.log(protocol, hash, risk, "allow", "", ""); err != nil {
+		if err := g.log(protocol, hash, risk, "allow", "", "", nil); err != nil {
 			return fmt.Errorf("%w: recording unavailable: %v", ErrBlocked, err)
 		}
 		return nil
@@ -399,6 +484,9 @@ func (g *Gate) CheckRequest(ctx context.Context, req Request) error {
 	if req.Force == analyzer.ActionBlock {
 		action = analyzer.ActionBlock
 	} else if req.Force == analyzer.ActionHold && action == analyzer.ActionAllow {
+		action = analyzer.ActionHold
+	}
+	if match != nil && match.Rule.Action == safetyrules.ActionHold && action == analyzer.ActionAllow {
 		action = analyzer.ActionHold
 	}
 	pluginDecision := ""
@@ -431,12 +519,12 @@ func (g *Gate) CheckRequest(ctx context.Context, req Request) error {
 	}
 	switch action {
 	case analyzer.ActionAllow:
-		if err := g.log(protocol, hash, risk, "allow", "", pluginDecision); err != nil {
+		if err := g.log(protocol, hash, risk, "allow", "", pluginDecision, match); err != nil {
 			return fmt.Errorf("%w: recording unavailable: %v", ErrBlocked, err)
 		}
 		return nil
 	case analyzer.ActionBlock:
-		g.log(protocol, hash, risk, "block", "", pluginDecision)
+		g.log(protocol, hash, risk, "block", "", pluginDecision, match)
 		if pluginDecision == string(wasmplugin.Block) {
 			return fmt.Errorf("%w: blocked by safety rule plugin", ErrBlocked)
 		}
@@ -445,15 +533,15 @@ func (g *Gate) CheckRequest(ctx context.Context, req Request) error {
 	if g.cfg.ApproverToken == "" && g.cfg.Slack == nil {
 		// A hold with no approver configured could only expire;
 		// fail closed immediately instead of stalling the session.
-		g.log(protocol, hash, risk, "deny_hold_unavailable", "", pluginDecision)
+		g.log(protocol, hash, risk, "deny_hold_unavailable", "", pluginDecision, match)
 		return fmt.Errorf("%w: hold requires an approver token or slack", ErrBlocked)
 	}
 	p, err := g.hold(protocol, req.Summary, hash, risk)
 	if err != nil {
-		_ = g.log(protocol, hash, risk, "deny_hold_unavailable", "", pluginDecision)
+		_ = g.log(protocol, hash, risk, "deny_hold_unavailable", "", pluginDecision, match)
 		return fmt.Errorf("%w: %v", ErrBlocked, err)
 	}
-	_ = g.log(protocol, hash, risk, "hold", p.id, pluginDecision)
+	_ = g.log(protocol, hash, risk, "hold", p.id, pluginDecision, match)
 	if g.cfg.Slack != nil {
 		if err := g.postSlackApproval(ctx, p); err != nil {
 			g.decide(p.id, "rejected")
@@ -478,7 +566,7 @@ func (g *Gate) CheckRequest(ctx context.Context, req Request) error {
 	g.mu.Lock()
 	status := p.status
 	g.mu.Unlock()
-	recordErr := g.log(protocol, hash, risk, status, p.id, pluginDecision)
+	recordErr := g.log(protocol, hash, risk, status, p.id, pluginDecision, match)
 	if status == "approved" {
 		if recordErr != nil {
 			return fmt.Errorf("%w: recording unavailable: %v", ErrBlocked, recordErr)
@@ -488,13 +576,37 @@ func (g *Gate) CheckRequest(ctx context.Context, req Request) error {
 	return fmt.Errorf("%w: held request %s", ErrBlocked, status)
 }
 
-func (g *Gate) log(protocol, hash string, risk analyzer.Result, decision, id, pluginDecision string) error {
+// isSQLProtocol reports whether the gate may parse the summary as
+// SQL for table extraction and pii scanning. MongoDB/gRPC/SSH
+// summaries are value-free shapes, never SQL.
+func isSQLProtocol(protocol string) bool {
+	switch strings.ToLower(protocol) {
+	case "postgres", "mysql", "mssql", "clickhouse", "oracle",
+		"spanner", "snowflake", "sql":
+		return true
+	}
+	return false
+}
+
+// log writes one audit record. match, when set, is the typed Safety
+// Rule that fired (name/type/action/detail only, never payload or
+// the operator message); decision would_deny/would_hold marks an
+// observe-mode match that was forwarded anyway.
+func (g *Gate) log(protocol, hash string, risk analyzer.Result, decision, id, pluginDecision string, match *safetyrules.Match) error {
+	ruleName, ruleType, ruleAction, ruleDetail := "", "", "", ""
+	if match != nil {
+		ruleName, ruleType = match.Rule.Name, match.Rule.Type
+		ruleAction, ruleDetail = match.Rule.Action, match.Detail
+	}
 	g.audit.Info("statement gate audit",
 		"event", "statement_gate", "protocol", protocol,
 		"statement_hash", hash, "risk_score", risk.Score,
 		"risk_level", risk.Level, "risk_rules", risk.Rules(),
 		"decision", decision, "approval_id", id,
-		"plugin_decision", pluginDecision)
+		"plugin_decision", pluginDecision,
+		"policy_mode", g.cfg.Mode, "safety_rule", ruleName,
+		"safety_rule_type", ruleType, "safety_rule_action", ruleAction,
+		"safety_rule_detail", ruleDetail)
 	if g.recorder == nil {
 		return nil
 	}
@@ -507,7 +619,9 @@ func (g *Gate) log(protocol, hash string, risk analyzer.Result, decision, id, pl
 		Decision:  decision,
 		RiskScore: risk.Score,
 		Summary: "statement_hash=" + hash + " rules=" + strings.Join(risk.Rules(), ",") +
-			" approval_id=" + id + " plugin_decision=" + pluginDecision,
+			" approval_id=" + id + " plugin_decision=" + pluginDecision +
+			" policy_mode=" + g.cfg.Mode + " safety_rule=" + ruleName +
+			" safety_rule_action=" + ruleAction + " safety_rule_detail=" + ruleDetail,
 	})
 	return err
 }

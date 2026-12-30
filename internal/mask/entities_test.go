@@ -253,3 +253,36 @@ func TestIgnoredCustomFleetAndNERFailClosed(t *testing.T) {
 		t.Fatal("NER fail-closed must error, not pass text through")
 	}
 }
+
+// TestDetectEntitiesLabelsOnly: the pii Safety Rule scan reports
+// sorted, deduplicated entity labels, never values, and detector
+// failures are errors so callers fail closed.
+func TestDetectEntitiesLabelsOnly(t *testing.T) {
+	l := NewLocal(LocalConfig{Entities: []string{"EMAIL_ADDRESS", "US_SSN"}})
+	got, err := l.DetectEntities("mail ada@example.com or grace@example.com, ssn 123-45-6789")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got, ",") != "EMAIL_ADDRESS,US_SSN" {
+		t.Errorf("entities = %v, want [EMAIL_ADDRESS US_SSN]", got)
+	}
+	if got, err = l.DetectEntities("nothing sensitive here"); err != nil || len(got) != 0 {
+		t.Errorf("clean text = %v %v", got, err)
+	}
+	// NER detector failure with fail-closed configured.
+	l = NewLocal(LocalConfig{Entities: []string{"PERSON"}, NERDetector: errNERForTest{}, NERFailClosed: true})
+	if _, err := l.DetectEntities("Dr. Jane Smith"); err == nil {
+		t.Error("NER failure must error, not report clean")
+	}
+	// A recognizer that did not compile makes the scan incomplete.
+	l = NewLocal(LocalConfig{
+		Entities: []string{"EMAIL_ADDRESS"},
+		AdHocRecognizers: []any{map[string]any{
+			"supported_entity": "EMAIL_ADDRESS",
+			"patterns":         []any{map[string]any{"regex": `[unclosed`}},
+		}},
+	})
+	if _, err := l.DetectEntities("mail ada@example.com"); err == nil {
+		t.Error("uncompiled recognizer must error, not report clean")
+	}
+}

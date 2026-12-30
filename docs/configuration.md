@@ -273,6 +273,91 @@ The advanced schema spells the same block
 `agent.statementGate.slack` with camelCase fields. Do not set both
 `policy` and `agent.statementGate` — keep one.
 
+## Safety Rules (`policy.mode` / `policy.rules`)
+
+Typed Safety Rules sit next to the risk-score thresholds in the
+simple `policy:` section. Each rule has a `name`, a `type`, an
+optional operator `message` shown to the caller when it blocks, and
+an `action`: `deny` (default) or `hold` (wait for the approver).
+`policy.mode` is `enforce` (default) or `observe`. In observe mode a
+matching rule is audited as `would_deny` / `would_hold` (rule name,
+type, and detail in the audit record) and the request is forwarded,
+so a rule can be measured before it is enforced. Observe applies to
+rules only: `hold_at` / `block_at` thresholds, caller safety rules,
+and write actions keep enforcing exactly as before in both modes.
+Rules only tighten: a match can turn an allow into a hold or a deny,
+never loosen another decision. When several rules match, deny wins
+over hold. An invalid rule (unknown type/action/mode, a field that
+does not belong to the type, a bad pattern/status/entity, a
+duplicate name, or a hold rule with no approver) fails startup and
+`--validate` closed; nothing is silently ignored.
+
+```yaml
+policy:
+  mode: observe            # enforce (default) | observe
+  hold_at: 50              # existing thresholds, unchanged
+  block_at: 90
+  approver_token: {env: CURLIX_APPROVER_TOKEN}
+  approver_listen: 127.0.0.1:18091
+  rules:
+    # table: name pattern (glob * ?), access read|write (empty: both).
+    # Judged on database statements; a MongoDB collection is a table.
+    - {name: no-payments-write, type: table, table: "payments*", access: write,
+       action: deny, message: "payments tables are read-only here"}
+    - {name: hold-ledger-read, type: table, table: "ledger", access: read, action: hold}
+    # http_resource: path pattern (glob * crosses /), optional
+    # access (read = GET/HEAD/OPTIONS) and/or method.
+    - {name: no-admin-api, type: http_resource, resource: "/admin/*", action: deny}
+    - {name: hold-export, type: http_resource, resource: "/customers/*/export",
+       access: read, action: hold}
+    # http_status: upstream response status code(s). Deny withholds
+    # the response; hold stores the masked response for approval
+    # (the upstream call already ran) and releases it to the
+    # approver on approve, like a held write.
+    - {name: hold-server-errors, type: http_status, statuses: [500, 502, 503], action: hold}
+    # http_header: header name plus optional value glob (empty:
+    # present). phase request|response; empty checks both.
+    - {name: no-debug-header, type: http_header, header: X-Debug, action: deny}
+    - {name: hold-internal-response, type: http_header, header: X-Internal,
+       value: "true", phase: response, action: hold}
+    # pii: detector entities found in the request (SQL statement
+    # text; HTTP path/query/body/header values, credentials
+    # excluded). Audit carries the entity type only, never the value.
+    - {name: no-ssn-in-request, type: pii, entities: [US_SSN, CREDIT_CARD], action: deny}
+    # metadata: key/value glob. Keys: protocol, caller, listener,
+    # method, subject, command/collection (MongoDB), or an
+    # X-Curlix-Metadata-<key> request header (HTTP).
+    - {name: hold-prod-caller, type: metadata, key: environment, value: "prod*", action: hold}
+```
+
+Where each type is enforced:
+
+| Type | Database statement gate | HTTP listener |
+|---|---|---|
+| `table` | PostgreSQL/MySQL/SQL Server statements (lexical table extraction, read/write per table) and MongoDB collections; SQL listeners via `statementGate` | — |
+| `http_resource` | — | request, before upstream |
+| `http_status` | — | response, before caller |
+| `http_header` | — | request and/or response phase |
+| `pii` | SQL statement text | path/query/body/header values |
+| `metadata` | `protocol` (MongoDB also `command`, `collection`) | `caller`/`listener`/`method`/`subject`/`protocol` + `X-Curlix-Metadata-*` headers |
+
+Honest limits: table extraction is a conservative lexical scan, not
+a full SQL parser (literals/comments blanked, CTE names excluded,
+unknown verbs count as read+write); `pii` does not scan MongoDB
+documents, gRPC messages, SSH commands, or MCP tool calls, whose
+summaries stay value-free; rules do not apply to MCP, SSH,
+Kubernetes, gRPC, or RDP listeners in this release. A rule whose
+type does not apply to a listener simply does not fire there; keep
+direct network access to the resource closed so the governed
+listener is the only path.
+
+The advanced form carries the same entries:
+`agent.statementGate.mode` / `.rules` for database statements,
+`agent.sqlListeners[].statementGate.mode` / `.rules`, and
+`agent.httpListeners[].rulePolicy.mode` / `.rules` per HTTP
+listener. Rule entries keep the snake_case field names above in
+every form.
+
 ## Listeners per protocol (simple schema)
 
 One `listeners:` list, one Sidecar process, shared `mask:`/`policy:`.
@@ -406,6 +491,22 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `policy.slack.channel` | string | optional | — | — | channel id |
 | `policy.slack.approver_user_ids` | list of string | optional | — | — | allowed approver user ids |
 | `policy.slack.api_base_url` | string | optional | — | — | Slack API base override |
+| `policy.mode` | string | optional | enforce | — | enforce \| observe (rules audited would_deny/would_hold, forwarded) |
+| `policy.rules` | list | optional | — | — | typed Safety Rules; invalid rule fails startup closed |
+| `policy.rules[].name` | string | required* | — | — | unique rule name |
+| `policy.rules[].type` | string | required* | — | — | table \| http_resource \| http_status \| http_header \| pii \| metadata |
+| `policy.rules[].action` | string | optional | deny | — | deny \| hold (hold needs an approver) |
+| `policy.rules[].message` | string | optional | — | — | operator message shown when the rule blocks |
+| `policy.rules[].table` | string | required* | — | — | table type: name glob |
+| `policy.rules[].access` | string | optional | both | — | table/http_resource: read \| write |
+| `policy.rules[].resource` | string | required* | — | — | http_resource: path glob |
+| `policy.rules[].method` | string | optional | — | — | http_resource: HTTP method |
+| `policy.rules[].statuses` | list of int | required* | — | — | http_status: upstream status codes |
+| `policy.rules[].header` | string | required* | — | — | http_header: header name |
+| `policy.rules[].value` | string | optional | — | — | http_header/metadata: value glob |
+| `policy.rules[].phase` | string | optional | both | — | http_header: request \| response |
+| `policy.rules[].entities` | list of string | required* | — | — | pii: detector entities in the request |
+| `policy.rules[].key` | string | required* | — | — | metadata: key name |
 
 ### `listeners`
 

@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/curlix-io/curlix/internal/mask"
+	"github.com/curlix-io/curlix/internal/safetyrules"
 	"gopkg.in/yaml.v3"
 )
 
@@ -281,6 +282,57 @@ type llmYAML struct {
 	Timeout       string     `yaml:"timeout"`
 }
 
+// policyRuleYAML is one typed Safety Rule (policy.rules[] in the
+// simple schema; the same entry shape under
+// agent.statementGate.rules and agent.httpListeners[].rulePolicy.rules
+// in the advanced form). Exactly the fields for its type may be set;
+// validation is internal/safetyrules, shared with the gate and the
+// HTTP listener so YAML, JSON, and runtime agree.
+type policyRuleYAML struct {
+	Name     string   `yaml:"name"`
+	Type     string   `yaml:"type"` // table | http_resource | http_status | http_header | pii | metadata
+	Message  string   `yaml:"message"`
+	Action   string   `yaml:"action"` // deny (default) | hold
+	Table    string   `yaml:"table"`
+	Access   string   `yaml:"access"` // read | write (empty: both)
+	Resource string   `yaml:"resource"`
+	Method   string   `yaml:"method"`
+	Status   *int     `yaml:"status"`
+	Statuses []int    `yaml:"statuses"`
+	Header   string   `yaml:"header"`
+	Value    string   `yaml:"value"`
+	Phase    string   `yaml:"phase"` // request | response (http_header; empty: both)
+	Entities []string `yaml:"entities"`
+	Key      string   `yaml:"key"`
+}
+
+func (r policyRuleYAML) rule() safetyrules.Rule {
+	out := safetyrules.Rule{
+		Name: r.Name, Type: r.Type, Message: r.Message, Action: r.Action,
+		Table: r.Table, Access: r.Access, Resource: r.Resource,
+		Method: r.Method, Statuses: r.Statuses, Header: r.Header,
+		Value: r.Value, Phase: r.Phase, Entities: r.Entities, Key: r.Key,
+	}
+	if r.Status != nil {
+		out.Status = *r.Status
+	}
+	return out
+}
+
+// rulePolicyYAML validates mode+rules from YAML and returns the
+// normalized policy. Invalid rules fail config parsing (and
+// --validate) closed, before any listener starts.
+func rulePolicyYAML(mode string, rules []policyRuleYAML, source string) (safetyrules.Policy, error) {
+	pol := safetyrules.Policy{Mode: mode}
+	for _, r := range rules {
+		pol.Rules = append(pol.Rules, r.rule())
+	}
+	if err := pol.Validate(); err != nil {
+		return safetyrules.Policy{}, fmt.Errorf("%s: %w", source, err)
+	}
+	return pol.Normalized(), nil
+}
+
 type nestedConfig struct {
 	// Simple schema (canonical user-facing form): log_level, mask,
 	// policy, listeners. No apiVersion/kind/role/mode boilerplate:
@@ -301,13 +353,15 @@ type nestedConfig struct {
 		Rules []simpleMaskRule `yaml:"rules"`
 	} `yaml:"mask"`
 	Policy *struct {
-		HoldAt         *int       `yaml:"hold_at"`
-		BlockAt        *int       `yaml:"block_at"`
-		ApproverToken  *secretRef `yaml:"approver_token"`
-		ApproverListen string     `yaml:"approver_listen"`
-		ApprovalTTL    string     `yaml:"approval_ttl"`
-		MaxPending     *int       `yaml:"max_pending"`
-		Slack          *slackYAML `yaml:"slack"`
+		Mode           string           `yaml:"mode"` // enforce (default) | observe (rules only; thresholds still enforce)
+		Rules          []policyRuleYAML `yaml:"rules"`
+		HoldAt         *int             `yaml:"hold_at"`
+		BlockAt        *int             `yaml:"block_at"`
+		ApproverToken  *secretRef       `yaml:"approver_token"`
+		ApproverListen string           `yaml:"approver_listen"`
+		ApprovalTTL    string           `yaml:"approval_ttl"`
+		MaxPending     *int             `yaml:"max_pending"`
+		Slack          *slackYAML       `yaml:"slack"`
 	} `yaml:"policy"`
 	// Listeners is the unified simple form: every popular resource
 	// (databases, HTTP APIs, MCP, SSH, Kubernetes) as one list, all
@@ -409,6 +463,12 @@ type nestedConfig struct {
 				HoldAt  *int `yaml:"holdAt"`
 				BlockAt *int `yaml:"blockAt"`
 			} `yaml:"analyzer"`
+			// RulePolicy: typed Safety Rules for this listener
+			// (http_resource/http_status/http_header/pii/metadata).
+			RulePolicy *struct {
+				Mode  string           `yaml:"mode"`
+				Rules []policyRuleYAML `yaml:"rules"`
+			} `yaml:"rulePolicy"`
 			ApproverToken              *secretRef `yaml:"approverToken"`
 			ApproverOIDC               *oidcYAML  `yaml:"approverOidc"`
 			ApprovalTTL                string     `yaml:"approvalTtl"`
@@ -538,12 +598,14 @@ type nestedConfig struct {
 				Rules    []advancedMaskRule `yaml:"rules"`
 			} `yaml:"masking"`
 			StatementGate *struct {
-				HoldAt         *int       `yaml:"holdAt"`
-				BlockAt        *int       `yaml:"blockAt"`
-				ApproverToken  *secretRef `yaml:"approverToken"`
-				ApproverListen string     `yaml:"approverListen"`
-				ApprovalTTL    string     `yaml:"approvalTtl"`
-				MaxPending     *int       `yaml:"maxPending"`
+				Mode           string           `yaml:"mode"`
+				Rules          []policyRuleYAML `yaml:"rules"`
+				HoldAt         *int             `yaml:"holdAt"`
+				BlockAt        *int             `yaml:"blockAt"`
+				ApproverToken  *secretRef       `yaml:"approverToken"`
+				ApproverListen string           `yaml:"approverListen"`
+				ApprovalTTL    string           `yaml:"approvalTtl"`
+				MaxPending     *int             `yaml:"maxPending"`
 			} `yaml:"statementGate"`
 			MaxRequestBytes            *int64 `yaml:"maxRequestBytes"`
 			MaxResponseBytes           *int64 `yaml:"maxResponseBytes"`
@@ -614,14 +676,16 @@ type nestedConfig struct {
 		// StatementGate holds risky native DB statements for local
 		// approval (see docs/native-protocols.md).
 		StatementGate *struct {
-			HoldAt         *int           `yaml:"holdAt"`
-			BlockAt        *int           `yaml:"blockAt"`
-			ApproverToken  *secretRef     `yaml:"approverToken"`
-			ApproverListen string         `yaml:"approverListen"`
-			ApprovalTTL    string         `yaml:"approvalTtl"`
-			MaxPending     *int           `yaml:"maxPending"`
-			StoreDir       string         `yaml:"storeDir"`
-			Slack          *slackGateYAML `yaml:"slack"`
+			Mode           string           `yaml:"mode"` // enforce (default) | observe
+			Rules          []policyRuleYAML `yaml:"rules"`
+			HoldAt         *int             `yaml:"holdAt"`
+			BlockAt        *int             `yaml:"blockAt"`
+			ApproverToken  *secretRef       `yaml:"approverToken"`
+			ApproverListen string           `yaml:"approverListen"`
+			ApprovalTTL    string           `yaml:"approvalTtl"`
+			MaxPending     *int             `yaml:"maxPending"`
+			StoreDir       string           `yaml:"storeDir"`
+			Slack          *slackGateYAML   `yaml:"slack"`
 		} `yaml:"statementGate"`
 		// Recording captures governed calls to a local hash-chained
 		// session log (see docs/recording-and-grants.md).
@@ -1366,21 +1430,22 @@ func marshalHTTPListeners(cfg nestedConfig) (string, error) {
 		Anonymizers map[string]any `json:"anonymizers,omitempty"`
 	}
 	type listener struct {
-		Name                       string    `json:"name"`
-		Listen                     string    `json:"listen"`
-		Upstream                   string    `json:"upstream"`
-		UpstreamToken              string    `json:"upstreamToken,omitempty"`
-		Callers                    []caller  `json:"callers"`
-		Masking                    masking   `json:"masking,omitempty"`
-		Analyzer                   analyzer  `json:"analyzer,omitempty"`
-		ApproverToken              string    `json:"approverToken,omitempty"`
-		ApproverOIDC               *oidcJSON `json:"approverOidc,omitempty"`
-		ApprovalTTL                string    `json:"approvalTtl,omitempty"`
-		MaxPending                 int       `json:"maxPending,omitempty"`
-		MaxRequestBytes            int64     `json:"maxRequestBytes,omitempty"`
-		MaxResponseBytes           int64     `json:"maxResponseBytes,omitempty"`
-		UpstreamTimeout            string    `json:"upstreamTimeout,omitempty"`
-		UpstreamInsecureSkipVerify bool      `json:"upstreamInsecureSkipVerify,omitempty"`
+		Name                       string              `json:"name"`
+		Listen                     string              `json:"listen"`
+		Upstream                   string              `json:"upstream"`
+		UpstreamToken              string              `json:"upstreamToken,omitempty"`
+		Callers                    []caller            `json:"callers"`
+		Masking                    masking             `json:"masking,omitempty"`
+		Analyzer                   analyzer            `json:"analyzer,omitempty"`
+		RulePolicy                 *safetyrules.Policy `json:"rulePolicy,omitempty"`
+		ApproverToken              string              `json:"approverToken,omitempty"`
+		ApproverOIDC               *oidcJSON           `json:"approverOidc,omitempty"`
+		ApprovalTTL                string              `json:"approvalTtl,omitempty"`
+		MaxPending                 int                 `json:"maxPending,omitempty"`
+		MaxRequestBytes            int64               `json:"maxRequestBytes,omitempty"`
+		MaxResponseBytes           int64               `json:"maxResponseBytes,omitempty"`
+		UpstreamTimeout            string              `json:"upstreamTimeout,omitempty"`
+		UpstreamInsecureSkipVerify bool                `json:"upstreamInsecureSkipVerify,omitempty"`
 	}
 	out := make([]listener, 0, len(cfg.Agent.HTTPListeners))
 	for i, l := range cfg.Agent.HTTPListeners {
@@ -1409,6 +1474,18 @@ func marshalHTTPListeners(cfg nestedConfig) (string, error) {
 		}
 		if l.Analyzer.BlockAt != nil {
 			entry.Analyzer.BlockAt = *l.Analyzer.BlockAt
+		}
+		if l.RulePolicy != nil {
+			pol, err := rulePolicyYAML(l.RulePolicy.Mode, l.RulePolicy.Rules, src+".rulePolicy")
+			if err != nil {
+				return "", err
+			}
+			if pol.HasHoldFor(safetyrules.TypeHTTPResource, safetyrules.TypeHTTPStatus,
+				safetyrules.TypeHTTPHeader, safetyrules.TypePII, safetyrules.TypeMetadata) &&
+				approverToken == "" && l.ApproverOIDC == nil {
+				return "", fmt.Errorf("%s.rulePolicy.rules: a hold Safety Rule needs approverToken or approverOidc so a human can decide", src)
+			}
+			entry.RulePolicy = &pol
 		}
 		if l.MaxPending != nil {
 			entry.MaxPending = *l.MaxPending
@@ -1811,7 +1888,21 @@ func resolveSlackGate(botToken, signingSecret *secretRef, channel string, approv
 // statement-gate value agent.statementGate produces.
 func marshalPolicy(cfg nestedConfig) (string, error) {
 	g := cfg.Policy
+	pol, err := rulePolicyYAML(g.Mode, g.Rules, "policy")
+	if err != nil {
+		return "", err
+	}
+	if pol.HasHoldFor(safetyrules.TypeTable, safetyrules.TypePII, safetyrules.TypeMetadata) &&
+		((g.ApproverToken == nil && g.Slack == nil) || g.ApproverListen == "") {
+		return "", fmt.Errorf("policy.rules: a hold Safety Rule needs policy.approver_token (or policy.slack) and policy.approver_listen so a human can decide")
+	}
 	out := map[string]any{}
+	if g.Mode != "" {
+		out["mode"] = pol.Mode
+	}
+	if len(pol.Rules) > 0 {
+		out["rules"] = pol.Rules
+	}
 	if g.HoldAt != nil {
 		out["holdAt"] = *g.HoldAt
 	}
@@ -1850,7 +1941,21 @@ func marshalPolicy(cfg nestedConfig) (string, error) {
 // CURLIX_AGENT_STATEMENT_GATE (parsed by internal/statementgate).
 func marshalStatementGate(cfg nestedConfig) (string, error) {
 	g := cfg.Agent.StatementGate
+	pol, err := rulePolicyYAML(g.Mode, g.Rules, "agent.statementGate")
+	if err != nil {
+		return "", err
+	}
+	if pol.HasHoldFor(safetyrules.TypeTable, safetyrules.TypePII, safetyrules.TypeMetadata) &&
+		((g.ApproverToken == nil && g.Slack == nil) || g.ApproverListen == "") {
+		return "", fmt.Errorf("agent.statementGate.rules: a hold Safety Rule needs approverToken (or slack) and approverListen so a human can decide")
+	}
 	out := map[string]any{}
+	if g.Mode != "" {
+		out["mode"] = pol.Mode
+	}
+	if len(pol.Rules) > 0 {
+		out["rules"] = pol.Rules
+	}
 	if g.HoldAt != nil {
 		out["holdAt"] = *g.HoldAt
 	}

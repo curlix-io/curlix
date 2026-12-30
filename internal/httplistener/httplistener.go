@@ -54,6 +54,7 @@ import (
 	"github.com/curlix-io/curlix/internal/identity"
 	"github.com/curlix-io/curlix/internal/mask"
 	"github.com/curlix-io/curlix/internal/recording"
+	"github.com/curlix-io/curlix/internal/safetyrules"
 )
 
 // Write actions for a caller.
@@ -162,6 +163,15 @@ type Config struct {
 	Callers       []Caller `json:"callers"`
 	Masking       Masking  `json:"masking,omitempty"`
 	Analyzer      Analyzer `json:"analyzer,omitempty"`
+	// RulePolicy is the typed Safety Rule policy (policy.mode /
+	// policy.rules in the simple YAML, rulePolicy in the advanced
+	// form). http_resource, http_header, pii, and metadata rules
+	// judge the request before the upstream; http_status and
+	// response-phase http_header rules judge the upstream response
+	// before the caller. Observe mode audits would-deny/would-hold
+	// and forwards; caller safety rules and analyzer thresholds
+	// keep enforcing in both modes.
+	RulePolicy safetyrules.Policy `json:"rulePolicy,omitempty"`
 	// ApproverToken guards /_curlix/approvals/*. Empty disables the
 	// approval endpoints (held writes then only expire — fail closed).
 	ApproverToken string `json:"approverToken,omitempty"`
@@ -286,6 +296,14 @@ func (c *Config) Validate() error {
 	if err := mask.ValidateAnonymizers(c.Masking.Anonymizers); err != nil {
 		return err
 	}
+	if err := c.RulePolicy.Validate(); err != nil {
+		return err
+	}
+	if c.RulePolicy.HasHoldFor(safetyrules.TypeHTTPResource, safetyrules.TypeHTTPStatus,
+		safetyrules.TypeHTTPHeader, safetyrules.TypePII, safetyrules.TypeMetadata) &&
+		c.ApproverToken == "" && c.ApproverOIDC == nil {
+		return errors.New("a hold Safety Rule needs approverToken or approverOidc so a human can decide")
+	}
 	return nil
 }
 
@@ -333,6 +351,16 @@ type pending struct {
 	expiresAt time.Time
 	status    string // pending | approved | rejected | expired | executed | failed
 	risk      analyzer.Result
+	// kind request holds the call before the upstream; kind
+	// response holds an already-fetched (masked) upstream response
+	// matched by an http_status / response http_header hold rule.
+	// Approving a response hold releases the stored response to
+	// the approver, mirroring request-hold execution; the caller
+	// polls status. Stored bodies are dropped on decision/expiry.
+	kind        string
+	respStatus  int
+	respHeaders http.Header
+	respBody    []byte
 }
 
 // Server is one running listener. Construct with New, serve with Run or
@@ -381,6 +409,7 @@ func New(cfg Config, opts Options) (*Server, error) {
 			return nil, fmt.Errorf("caller %q requires an access grant but agent.accessGrants is not configured", caller.Name)
 		}
 	}
+	cfg.RulePolicy = cfg.RulePolicy.Normalized()
 	s := &Server{
 		cfg: cfg, audit: audit, client: client, verifiers: map[string]*identity.Verifier{},
 		pathMasker: mask.NewLocal(mask.LocalConfig{Anonymizers: cfg.Masking.Anonymizers}),
@@ -619,9 +648,53 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			decision, reason = decisionHold, "risk score at or above analyzer holdAt"
 		}
 	}
+	// Typed Safety Rules tighten the decision above: deny wins
+	// over a hold, hold turns an allow into a hold, observe audits
+	// would-deny/would-hold and forwards with the decision above
+	// unchanged (caller rules and thresholds still enforce).
+	var ruleMatch *safetyrules.Match
+	if !s.cfg.RulePolicy.Empty() {
+		m, merr := s.cfg.RulePolicy.MatchHTTPRequest(r.Method, r.URL.Path, r.URL.RawQuery, r.Header, body, s.httpMetadata(caller.Name, subject, r))
+		if merr != nil {
+			_ = s.record(r, caller.Name, subject, "deny_safety_rule_unavailable", http.StatusServiceUnavailable, risk, "safety rule scan unavailable")
+			s.auditEvent(start, caller.Name, r.Method, r.URL.Path, "deny_safety_rule_unavailable", http.StatusServiceUnavailable, riskExtra(risk))
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "safety_rule_unavailable", "detail": "a Safety Rule could not be evaluated; call refused"})
+			return
+		}
+		ruleMatch = m
+		if ruleMatch != nil && s.cfg.RulePolicy.Observe() {
+			would := "would_deny"
+			if ruleMatch.Rule.Action == safetyrules.ActionHold {
+				would = "would_hold"
+			}
+			extra := riskExtra(risk)
+			for k, v := range ruleExtra(ruleMatch) {
+				extra[k] = v
+			}
+			_ = s.record(r, caller.Name, subject, would, 0, risk, "safety_rule="+ruleMatch.Rule.Name+" "+ruleMatch.Detail)
+			s.auditEvent(start, caller.Name, r.Method, r.URL.Path, would, 0, extra)
+			ruleMatch = nil
+		} else if ruleMatch != nil && ruleMatch.Rule.Action == safetyrules.ActionDeny {
+			extra := riskExtra(risk)
+			for k, v := range ruleExtra(ruleMatch) {
+				extra[k] = v
+			}
+			extra["reason"] = ruleMatch.Message()
+			_ = s.record(r, caller.Name, subject, "block", http.StatusForbidden, risk, "safety_rule="+ruleMatch.Rule.Name+" "+ruleMatch.Detail)
+			s.auditEvent(start, caller.Name, r.Method, r.URL.Path, "block", http.StatusForbidden, extra)
+			writeRiskHeaders(w, risk)
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "blocked_by_safety_rules", "detail": ruleMatch.Message(), "safety_rule": ruleMatch.Rule.Name})
+			return
+		} else if ruleMatch != nil && decision == decisionAllow {
+			decision, reason = decisionHold, ruleMatch.Message()
+		}
+	}
 	switch decision {
 	case decisionBlock:
 		extra := riskExtra(risk)
+		for k, v := range ruleExtra(ruleMatch) {
+			extra[k] = v
+		}
 		extra["reason"] = reason
 		_ = s.record(r, caller.Name, subject, "block", http.StatusForbidden, risk, reason)
 		s.auditEvent(start, caller.Name, r.Method, r.URL.Path, "block", http.StatusForbidden, extra)
@@ -639,6 +712,9 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		extra := riskExtra(risk)
+		for k, v := range ruleExtra(ruleMatch) {
+			extra[k] = v
+		}
 		extra["approval_id"] = p.id
 		if reason != "" {
 			extra["reason"] = reason
@@ -661,6 +737,40 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.proxy(w, r, caller.Name, subject, r.Method, r.URL.Path, r.URL.RawQuery, r.Header, body, start, "", risk)
+}
+
+// httpMetadata feeds metadata Safety Rules: caller, listener,
+// method, subject, plus X-Curlix-Metadata-<key> request headers
+// (key lowercased, '-' becomes '_'). Values are judged by glob
+// pattern only and never audited.
+func (s *Server) httpMetadata(caller, subject string, r *http.Request) map[string]string {
+	md := map[string]string{
+		"caller": caller, "listener": s.cfg.Name,
+		"method": strings.ToLower(r.Method), "protocol": "http",
+	}
+	if subject != "" {
+		md["subject"] = subject
+	}
+	for k, vs := range r.Header {
+		if strings.HasPrefix(http.CanonicalHeaderKey(k), "X-Curlix-Metadata-") && len(vs) > 0 {
+			key := strings.ToLower(strings.TrimPrefix(http.CanonicalHeaderKey(k), "X-Curlix-Metadata-"))
+			md[strings.ReplaceAll(key, "-", "_")] = vs[0]
+		}
+	}
+	return md
+}
+
+// ruleExtra is the audit shape for a typed Safety Rule match: rule
+// name/type/action/detail only, never payload or the operator
+// message.
+func ruleExtra(m *safetyrules.Match) map[string]any {
+	if m == nil {
+		return nil
+	}
+	return map[string]any{
+		"safety_rule": m.Rule.Name, "safety_rule_type": m.Rule.Type,
+		"safety_rule_action": m.Rule.Action, "safety_rule_detail": m.Detail,
+	}
 }
 
 type decision int
@@ -881,7 +991,46 @@ func (s *Server) hold(caller, subject string, r *http.Request, body []byte, risk
 	p := &pending{
 		id: id, caller: caller, subject: subject, method: r.Method, path: r.URL.Path,
 		rawQuery: r.URL.RawQuery, headers: forwardHeaders(r.Header),
-		body: append([]byte(nil), body...), risk: risk,
+		body: append([]byte(nil), body...), risk: risk, kind: "request",
+		createdAt: now, expiresAt: now.Add(s.cfg.approvalTTL()), status: "pending",
+	}
+	s.pending[id] = p
+	return p, nil
+}
+
+// holdResponse stores a masked upstream response matched by an
+// http_status / response http_header hold rule. The upstream call
+// already ran; approval releases the stored response to the
+// approver and the caller polls status, exactly like a request
+// hold. Expiry/rejection drops the body and it is never released.
+func (s *Server) holdResponse(caller, subject string, r *http.Request, body []byte, risk analyzer.Result, status int, headers http.Header, respBody []byte) (*pending, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.expireLocked()
+	maxPending := s.cfg.MaxPending
+	if maxPending <= 0 {
+		maxPending = defaultMaxPending
+	}
+	active := 0
+	for _, p := range s.pending {
+		if p.status == "pending" {
+			active++
+		}
+	}
+	if active >= maxPending {
+		return nil, fmt.Errorf("too many pending approvals (%d)", maxPending)
+	}
+	id, err := newApprovalID()
+	if err != nil {
+		return nil, err
+	}
+	now := s.now()
+	p := &pending{
+		id: id, caller: caller, subject: subject, method: r.Method, path: r.URL.Path,
+		rawQuery: r.URL.RawQuery, headers: forwardHeaders(r.Header),
+		body: append([]byte(nil), body...), risk: risk, kind: "response",
+		respStatus: status, respHeaders: headers,
+		respBody:  append([]byte(nil), respBody...),
 		createdAt: now, expiresAt: now.Add(s.cfg.approvalTTL()), status: "pending",
 	}
 	s.pending[id] = p
@@ -906,6 +1055,7 @@ func (s *Server) expireLocked() {
 		if p.status == "pending" && now.After(p.expiresAt) {
 			p.status = "expired"
 			p.body = nil
+			p.respBody = nil
 		}
 	}
 }
@@ -952,7 +1102,7 @@ func (s *Server) serveApproval(w http.ResponseWriter, r *http.Request, start tim
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"approval_id": snapshot.id, "status": snapshot.status,
+			"approval_id": snapshot.id, "status": snapshot.status, "kind": snapshot.kind,
 			"caller": snapshot.caller, "method": snapshot.method,
 			"path": s.maskedPath(snapshot.path), "listener": s.cfg.Name,
 			"risk_score": snapshot.risk.Score, "risk_level": snapshot.risk.Level, "risk_rules": snapshot.risk.Rules(),
@@ -980,6 +1130,7 @@ func (s *Server) serveApproval(w http.ResponseWriter, r *http.Request, start tim
 		if action == "reject" {
 			p.status = "rejected"
 			p.body = nil
+			p.respBody = nil
 			s.mu.Unlock()
 			extra := riskExtra(snapshot.risk)
 			extra["approval_id"] = id
@@ -1000,6 +1151,24 @@ func (s *Server) serveApproval(w http.ResponseWriter, r *http.Request, start tim
 			return
 		}
 		s.auditEvent(start, snapshot.caller, snapshot.method, snapshot.path, "approve", http.StatusOK, extra)
+		if exec.kind == "response" {
+			// Release the held masked response to the approver
+			// exactly once; the original caller polls status.
+			for k, vs := range exec.respHeaders {
+				w.Header()[k] = append([]string(nil), vs...)
+			}
+			w.Header().Set("X-Curlix-Listener", s.cfg.Name)
+			w.Header().Set("X-Curlix-Approval-Id", id)
+			writeRiskHeaders(w, exec.risk)
+			w.WriteHeader(exec.respStatus)
+			if exec.method != http.MethodHead {
+				_, _ = w.Write(exec.respBody)
+			}
+			s.markExecuted(id, true)
+			extra["upstream_status"] = exec.respStatus
+			s.auditEvent(start, snapshot.caller, snapshot.method, snapshot.path, "allow", exec.respStatus, extra)
+			return
+		}
 		// Execute exactly once; the approver receives the masked upstream
 		// response. The original caller polls status (executed/failed).
 		s.proxy(w, r, exec.caller, exec.subject, exec.method, exec.path, exec.rawQuery, exec.headers, exec.body, start, id, exec.risk)
@@ -1028,6 +1197,7 @@ func (s *Server) markExecuted(id string, ok bool) {
 			p.status = "failed"
 		}
 		p.body = nil
+		p.respBody = nil
 	}
 }
 
@@ -1115,6 +1285,71 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, caller, subject, 
 			return
 		}
 		respBody, maskedCount = masked, count
+	}
+
+	// Typed Safety Rules on the response (http_status, response
+	// http_header), judged on the masked body/headers before the
+	// caller sees anything. Deny withholds the response; hold
+	// stores it for approval (the upstream call already ran, and
+	// the audit record says hold, not allow); observe audits
+	// would-deny/would-hold and releases it.
+	if respMatch := s.cfg.RulePolicy.MatchHTTPResponse(resp.StatusCode, resp.Header); respMatch != nil {
+		extra := approvalExtra(approvalID)
+		for k, v := range riskExtra(risk) {
+			extra[k] = v
+		}
+		for k, v := range ruleExtra(respMatch) {
+			extra[k] = v
+		}
+		extra["upstream_status"] = resp.StatusCode
+		switch {
+		case s.cfg.RulePolicy.Observe():
+			would := "would_deny"
+			if respMatch.Rule.Action == safetyrules.ActionHold {
+				would = "would_hold"
+			}
+			_ = s.record(r, caller, subject, would, resp.StatusCode, risk, "safety_rule="+respMatch.Rule.Name+" "+respMatch.Detail)
+			s.auditEvent(start, caller, method, path, would, resp.StatusCode, extra)
+		case respMatch.Rule.Action == safetyrules.ActionHold && approvalID == "":
+			stored := http.Header{}
+			for k, vs := range resp.Header {
+				if hopHeaders[http.CanonicalHeaderKey(k)] || strings.EqualFold(k, "Set-Cookie") {
+					continue
+				}
+				stored[k] = append([]string(nil), vs...)
+			}
+			p, herr := s.holdResponse(caller, subject, r, body, risk, resp.StatusCode, stored, respBody)
+			if herr != nil {
+				extra["reason"] = herr.Error()
+				_ = s.record(r, caller, subject, "deny_hold_unavailable", http.StatusServiceUnavailable, risk, herr.Error())
+				s.auditEvent(start, caller, method, path, "deny_hold_unavailable", http.StatusServiceUnavailable, extra)
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "approval_unavailable", "detail": herr.Error()})
+				return
+			}
+			extra["approval_id"] = p.id
+			_ = s.record(r, caller, subject, "hold", http.StatusAccepted, risk, "approval_id="+p.id+" safety_rule="+respMatch.Rule.Name+" "+respMatch.Detail)
+			s.auditEvent(start, caller, method, path, "hold", http.StatusAccepted, extra)
+			writeRiskHeaders(w, risk)
+			writeJSON(w, http.StatusAccepted, map[string]any{
+				"status": "pending_approval", "approval_id": p.id, "kind": "response",
+				"listener": s.cfg.Name, "caller": caller,
+				"method": method, "path": s.maskedPath(path),
+				"safety_rule": respMatch.Rule.Name, "detail": respMatch.Message(),
+				"risk_score": risk.Score, "risk_level": risk.Level, "risk_rules": risk.Rules(),
+				"expires_at": p.expiresAt.UTC().Format(time.RFC3339),
+			})
+			return
+		default:
+			// Deny, or a response hold inside an approved execution
+			// (already decided once; never re-hold): withhold.
+			s.markExecuted(approvalID, false)
+			extra["reason"] = respMatch.Message()
+			_ = s.record(r, caller, subject, "block", http.StatusForbidden, risk, "safety_rule="+respMatch.Rule.Name+" "+respMatch.Detail)
+			s.auditEvent(start, caller, method, path, "block", http.StatusForbidden, extra)
+			writeRiskHeaders(w, risk)
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "blocked_by_safety_rules", "detail": respMatch.Message(), "safety_rule": respMatch.Rule.Name})
+			return
+		}
 	}
 
 	for k, vs := range resp.Header {
