@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+
+	"github.com/curlix-io/curlix/internal/safetyrules"
 )
 
 // simpleListener is one entry of the unified simple listeners: list.
@@ -61,6 +63,7 @@ type simpleListener struct {
 
 // simpleShared is the mask:/policy: state every simple listener shares.
 type simpleShared struct {
+	rulePolicy     safetyrules.Policy
 	entities       []string
 	anonymizers    map[string]any
 	maskOff        bool
@@ -87,6 +90,9 @@ func sharedSimple(cfg nestedConfig) (simpleShared, error) {
 	}
 	sh.entities = append(sh.entities, compiled.entities...)
 	if cfg.Policy != nil {
+		// marshalPolicy already validated mode/rules before
+		// listeners translate; normalize for the HTTP entries.
+		sh.rulePolicy, _ = rulePolicyYAML(cfg.Policy.Mode, cfg.Policy.Rules, "policy")
 		sh.holdAt, sh.blockAt = cfg.Policy.HoldAt, cfg.Policy.BlockAt
 		sh.approverListen, sh.approvalTTL, sh.maxPending = cfg.Policy.ApproverListen, cfg.Policy.ApprovalTTL, cfg.Policy.MaxPending
 		if cfg.Policy.ApproverToken != nil {
@@ -294,6 +300,14 @@ func translateSimpleListeners(cfg nestedConfig, set func(key, value, source stri
 				entry["maxPending"] = *sh.maxPending
 			}
 			if protocol == "http" {
+				if len(sh.rulePolicy.Rules) > 0 || sh.rulePolicy.Mode == safetyrules.ModeObserve {
+					if sh.rulePolicy.HasHoldFor(safetyrules.TypeHTTPResource, safetyrules.TypeHTTPStatus,
+						safetyrules.TypeHTTPHeader, safetyrules.TypePII, safetyrules.TypeMetadata) &&
+						sh.approverToken == "" {
+						return fmt.Errorf("%s: a hold Safety Rule in policy.rules needs policy.approver_token so a human can decide", src)
+					}
+					entry["rulePolicy"] = sh.rulePolicy
+				}
 				rules := map[string]any{}
 				if l.ReadOnly != nil {
 					rules["readOnly"] = *l.ReadOnly

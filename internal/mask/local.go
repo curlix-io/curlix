@@ -439,6 +439,32 @@ func (l *Local) detectErr(text string) ([]detectedSpan, error) {
 	return out, nil
 }
 
+// DetectEntities reports every entity type found in text, sorted,
+// labels only (never the matched values). It backs pii Safety Rules
+// scanning a request before it reaches the upstream. A detector
+// failure is an error so the caller can fail closed.
+func (l *Local) DetectEntities(text string) ([]string, error) {
+	// Same fail-closed rule as MaskText: a recognizer that did
+	// not compile means the scan is incomplete, not clean.
+	if st := l.state.Load(); st != nil && st.compileErr {
+		return nil, ErrMaskerUnavailable
+	}
+	spans, err := l.detectErr(text)
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, sp := range spans {
+		if !seen[sp.EntityType] {
+			seen[sp.EntityType] = true
+			out = append(out, sp.EntityType)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 // Detect reports the first entity found, for path-label proposing.
 func (l *Local) Detect(_ context.Context, text string) (string, float64, bool) {
 	if len(text) < l.minLen {
