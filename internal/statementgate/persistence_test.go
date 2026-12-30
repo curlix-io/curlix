@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/curlix-io/curlix/internal/approver"
 )
 
 func TestApprovalsSurviveRestart(t *testing.T) {
@@ -80,7 +82,7 @@ func TestApprovalsSurviveRestart(t *testing.T) {
 	}
 	// A pending approval that expires while down recovers as expired.
 	g4, _ := New(cfg, nil, clock)
-	p, err := g4.hold("postgres", "UPDATE t SET x = 1", "hash", g4.pending[id].risk)
+	p, err := g4.hold("postgres", "UPDATE t SET x = 1", "hash", g4.pending[id].risk, approver.Decision{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,7 +1,8 @@
 // Package safetyrules is the typed Safety Rule policy shared by the
 // statement gate (database statements) and the HTTP listener: named
 // rules of type table, http_resource, http_status, http_header, pii,
-// or metadata, each with action deny or hold, under a policy mode of
+// metadata, mcp_tool, ssh_command, or kubernetes, each with action
+// deny or hold, under a policy mode of
 // enforce (default) or observe. Observe never blocks or holds: the
 // caller audits a would-deny / would-hold decision and forwards the
 // request, so an operator can measure a rule before enforcing it.
@@ -43,6 +44,9 @@ const (
 	TypeHTTPHeader   = "http_header"
 	TypePII          = "pii"
 	TypeMetadata     = "metadata"
+	TypeMCPTool      = "mcp_tool"
+	TypeSSHCommand   = "ssh_command"
+	TypeKubernetes   = "kubernetes"
 )
 
 // Rule actions.
@@ -60,11 +64,7 @@ const (
 // KnownEntities are the detector entity types a pii rule may name:
 // the pattern/checksum set plus the bundled in-process NER set.
 func KnownEntities() []string {
-	return []string{
-		"EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "US_SSN",
-		"IP_ADDRESS", "IBAN_CODE", "CRYPTO",
-		"PERSON", "LOCATION", "ORGANIZATION",
-	}
+	return mask.LocalEntities()
 }
 
 func knownEntity(e string) bool {
@@ -114,9 +114,27 @@ type Rule struct {
 	Entities []string `json:"entities,omitempty"`
 
 	// metadata: Key names a metadata entry (protocol, caller,
-	// listener, method, or an X-Curlix-Metadata-<key> request
-	// header); Value is a glob pattern, empty means "key present".
+	// listener, method, a listener label, or an
+	// X-Curlix-Metadata-<key> request header); Value is a glob
+	// pattern, empty means "key present".
 	Key string `json:"key,omitempty"`
+
+	// mcp_tool: Tool is a glob pattern for the MCP tool name
+	// (case-sensitive: tool names are identifiers).
+	Tool string `json:"tool,omitempty"`
+
+	// ssh_command: Command is a glob pattern matched against the
+	// whole command line (case-sensitive). The command text itself
+	// never lands in audit; only "ssh command matched".
+	Command string `json:"command,omitempty"`
+
+	// kubernetes: Verb (get|list|watch|create|update|patch|delete,
+	// glob), Resource (API resource plural glob, reuses the
+	// resource field), and Namespace (glob; empty matches any,
+	// including cluster-scoped). At least one must be set; every
+	// set field must match.
+	Verb      string `json:"verb,omitempty"`
+	Namespace string `json:"namespace,omitempty"`
 }
 
 // Policy is a mode plus its rules.
@@ -174,6 +192,10 @@ func (p Policy) Normalized() Policy {
 		r.Phase = strings.ToLower(strings.TrimSpace(r.Phase))
 		r.Header = http.CanonicalHeaderKey(strings.TrimSpace(r.Header))
 		r.Key = strings.ToLower(strings.TrimSpace(r.Key))
+		r.Tool = strings.TrimSpace(r.Tool)
+		r.Command = strings.TrimSpace(r.Command)
+		r.Verb = strings.ToLower(strings.TrimSpace(r.Verb))
+		r.Namespace = strings.ToLower(strings.TrimSpace(r.Namespace))
 		if r.Entities != nil {
 			// Copy: Normalized runs per request on some paths, and
 			// mutating the shared slice would race concurrent calls.
@@ -229,7 +251,9 @@ func (r Rule) validate() error {
 		"status": r.Status != 0, "statuses": len(r.Statuses) > 0,
 		"header": r.Header != "", "value": r.Value != "",
 		"phase": r.Phase != "", "entities": len(r.Entities) > 0,
-		"key": r.Key != "",
+		"key": r.Key != "", "tool": r.Tool != "",
+		"command": r.Command != "", "verb": r.Verb != "",
+		"namespace": r.Namespace != "",
 	}
 	allowed := map[string][]string{
 		TypeTable:        {"table", "access"},
@@ -238,10 +262,13 @@ func (r Rule) validate() error {
 		TypeHTTPHeader:   {"header", "value", "phase"},
 		TypePII:          {"entities"},
 		TypeMetadata:     {"key", "value"},
+		TypeMCPTool:      {"tool"},
+		TypeSSHCommand:   {"command"},
+		TypeKubernetes:   {"verb", "resource", "namespace"},
 	}
 	fields, ok := allowed[typ]
 	if !ok {
-		return fmt.Errorf("rule %q: type %q (want table, http_resource, http_status, http_header, pii, or metadata)", r.Name, r.Type)
+		return fmt.Errorf("rule %q: type %q (want table, http_resource, http_status, http_header, pii, metadata, mcp_tool, ssh_command, or kubernetes)", r.Name, r.Type)
 	}
 	for field, isSet := range set {
 		if !isSet {
@@ -314,6 +341,35 @@ func (r Rule) validate() error {
 			return fmt.Errorf("rule %q: metadata key is required", r.Name)
 		}
 		return checkPattern(r.Name, "value", r.Value)
+	case TypeMCPTool:
+		if strings.TrimSpace(r.Tool) == "" {
+			return fmt.Errorf("rule %q: tool name pattern is required", r.Name)
+		}
+		return checkPattern(r.Name, "tool", r.Tool)
+	case TypeSSHCommand:
+		if strings.TrimSpace(r.Command) == "" {
+			return fmt.Errorf("rule %q: command pattern is required", r.Name)
+		}
+		return checkPattern(r.Name, "command", r.Command)
+	case TypeKubernetes:
+		if strings.TrimSpace(r.Verb) == "" && strings.TrimSpace(r.Resource) == "" &&
+			strings.TrimSpace(r.Namespace) == "" {
+			return fmt.Errorf("rule %q: kubernetes rule needs at least one of verb, resource, or namespace", r.Name)
+		}
+		for _, f := range []struct{ name, pattern string }{
+			{"verb", r.Verb}, {"resource", r.Resource}, {"namespace", r.Namespace},
+		} {
+			if err := checkPattern(r.Name, f.name, f.pattern); err != nil {
+				return err
+			}
+		}
+		if v := strings.ToLower(strings.TrimSpace(r.Verb)); v != "" && !strings.ContainsAny(v, "*?") {
+			switch v {
+			case "get", "list", "watch", "create", "update", "patch", "delete":
+			default:
+				return fmt.Errorf("rule %q: verb %q (want get, list, watch, create, update, patch, or delete, or a glob)", r.Name, r.Verb)
+			}
+		}
 	}
 	return nil
 }
@@ -485,7 +541,8 @@ func (r Rule) matchPII(text string) (*Match, error) {
 // errors: one shared policy feeds both listeners.
 func checkMatchable(r Rule) error {
 	switch r.Type {
-	case TypeTable, TypeHTTPResource, TypeHTTPStatus, TypeHTTPHeader, TypePII, TypeMetadata:
+	case TypeTable, TypeHTTPResource, TypeHTTPStatus, TypeHTTPHeader, TypePII, TypeMetadata,
+		TypeMCPTool, TypeSSHCommand, TypeKubernetes:
 	default:
 		return fmt.Errorf("safety rule %q: unknown type %q", r.Name, r.Type)
 	}
@@ -495,13 +552,67 @@ func checkMatchable(r Rule) error {
 	return nil
 }
 
-// MatchStatement evaluates table, pii, and metadata rules against
-// one database statement. tables is the extracted table access list
-// (see SQLTables); piiText is the statement text scanned for
-// entities (empty skips the scan, e.g. value-free MongoDB summaries
-// where only the collection is known); metadata carries protocol
-// and any caller-supplied entries.
-func (p Policy) MatchStatement(tables []TableRef, piiText string, metadata map[string]string) (*Match, error) {
+// Context is everything one governed call exposes to typed Safety
+// Rules. Only the fields for the call's protocol are set: a rule
+// type whose context is absent (an mcp_tool rule on a SQL statement)
+// is skipped, never matched, so one shared policy can feed every
+// listener. Metadata carries protocol/caller/listener plus listener
+// labels (see listeneropts) and any caller-supplied entries.
+type Context struct {
+	Tables    []TableRef
+	PIIText   string
+	Metadata  map[string]string
+	Tool      string // MCP tool name (tools/call only)
+	Command   string // SSH command line; judged, never audited
+	Verb      string // Kubernetes verb (get|list|watch|create|update|patch|delete)
+	Resource  string // Kubernetes API resource plural
+	Namespace string // Kubernetes namespace ("" = cluster-scoped)
+	// Kubernetes marks Verb/Resource/Namespace as a real Kubernetes
+	// call, so a kubernetes rule never fires on another protocol
+	// that happens to leave those fields empty.
+	Kubernetes bool
+}
+
+func (r Rule) matchTool(tool string) *Match {
+	if tool == "" || !globMatch(r.Tool, tool, false) {
+		return nil
+	}
+	return &Match{Rule: r, Detail: "mcp tool matched"}
+}
+
+func (r Rule) matchCommand(command string) *Match {
+	if command == "" || !globMatch(r.Command, command, false) {
+		return nil
+	}
+	// Detail never carries the command text.
+	return &Match{Rule: r, Detail: "ssh command matched"}
+}
+
+func (r Rule) matchKubernetes(c Context) *Match {
+	if !c.Kubernetes {
+		return nil
+	}
+	if r.Verb != "" && !globMatch(r.Verb, strings.ToLower(c.Verb), true) {
+		return nil
+	}
+	if r.Resource != "" && !globMatch(r.Resource, c.Resource, true) {
+		return nil
+	}
+	if r.Namespace != "" && !globMatch(r.Namespace, c.Namespace, true) {
+		return nil
+	}
+	// Verb/resource/namespace are API coordinates, not payload.
+	detail := "kubernetes " + strings.ToLower(c.Verb) + " " + c.Resource
+	if c.Namespace != "" {
+		detail += " in namespace " + c.Namespace
+	}
+	return &Match{Rule: r, Detail: detail}
+}
+
+// MatchContext evaluates every rule type the context supports:
+// table, pii, metadata, mcp_tool, ssh_command, and kubernetes.
+// http_* rules judge through MatchHTTPRequest/MatchHTTPResponse.
+func (p Policy) MatchContext(c Context) (*Match, error) {
 	p = p.Normalized()
 	var matches []*Match
 	for _, r := range p.Rules {
@@ -510,18 +621,80 @@ func (p Policy) MatchStatement(tables []TableRef, piiText string, metadata map[s
 		}
 		switch r.Type {
 		case TypeTable:
-			matches = append(matches, r.matchTable(tables))
+			matches = append(matches, r.matchTable(c.Tables))
 		case TypeMetadata:
-			matches = append(matches, r.matchMetadata(metadata))
+			matches = append(matches, r.matchMetadata(c.Metadata))
 		case TypePII:
-			m, err := r.matchPII(piiText)
+			m, err := r.matchPII(c.PIIText)
 			if err != nil {
 				return nil, err
 			}
 			matches = append(matches, m)
+		case TypeMCPTool:
+			matches = append(matches, r.matchTool(c.Tool))
+		case TypeSSHCommand:
+			matches = append(matches, r.matchCommand(c.Command))
+		case TypeKubernetes:
+			matches = append(matches, r.matchKubernetes(c))
 		}
 	}
 	return pick(matches), nil
+}
+
+// MatchStatement evaluates table, pii, and metadata rules against
+// one database statement. tables is the extracted table access list
+// (see SQLTables); piiText is the statement text scanned for
+// entities (empty skips the scan, e.g. value-free MongoDB summaries
+// where only the collection is known); metadata carries protocol
+// and any caller-supplied entries.
+func (p Policy) MatchStatement(tables []TableRef, piiText string, metadata map[string]string) (*Match, error) {
+	return p.MatchContext(Context{Tables: tables, PIIText: piiText, Metadata: metadata})
+}
+
+// MergeTighten folds a per-listener policy override into the global
+// policy. Overrides only tighten: rules are additive, an override
+// may turn observe into enforce but never enforce into observe, and
+// a rule name already used globally is rejected (redefining a global
+// rule per listener could silently weaken it, e.g. deny -> hold).
+// The merged policy is normalized and validated.
+func MergeTighten(global, override Policy) (Policy, error) {
+	if err := global.Validate(); err != nil {
+		return Policy{}, fmt.Errorf("global policy: %w", err)
+	}
+	if err := override.Validate(); err != nil {
+		return Policy{}, fmt.Errorf("policy override: %w", err)
+	}
+	g, o := global.Normalized(), override.Normalized()
+	// The global floor is its rules under its mode. An observe
+	// override loosens only when global rules actually enforce; with
+	// no global rules (or a global observe), observe stays observe.
+	if len(g.Rules) > 0 && g.Mode == ModeEnforce && o.Mode == ModeObserve && len(o.Rules) > 0 {
+		return Policy{}, fmt.Errorf("policy override mode observe would loosen the global enforce mode; overrides only tighten")
+	}
+	seen := map[string]bool{}
+	for _, r := range g.Rules {
+		seen[r.Name] = true
+	}
+	for _, r := range o.Rules {
+		if seen[r.Name] {
+			return Policy{}, fmt.Errorf("policy override rule %q redefines a global rule; rename it (overrides add rules, they never replace global ones)", r.Name)
+		}
+		seen[r.Name] = true
+	}
+	mode := g.Mode
+	if o.Mode == ModeEnforce && len(o.Rules) > 0 {
+		mode = ModeEnforce
+	}
+	if len(g.Rules) == 0 {
+		// No global floor: the override mode decides (observe
+		// override on an empty global stays observe).
+		mode = o.Mode
+		if len(o.Rules) == 0 {
+			mode = g.Mode
+		}
+	}
+	out := Policy{Mode: mode, Rules: append(append([]Rule{}, g.Rules...), o.Rules...)}
+	return out, nil
 }
 
 // sensitiveHeaders are never scanned for pii entities: credentials

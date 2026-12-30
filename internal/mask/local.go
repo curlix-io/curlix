@@ -180,24 +180,32 @@ type localDetector struct {
 	entity string
 	re     *regexp.Regexp
 	valid  func(string) bool
+	// group, when > 0, is the capture group carrying the value
+	// (context-cued recognizers match cue + value but mask and
+	// validate only the value).
+	group int
 }
 
-var localDetectors = []localDetector{
-	{"EMAIL_ADDRESS", localEmail, nil},
-	{"CREDIT_CARD", localCard, validCard},
-	{"US_SSN", localSSN, validSSN},
-	{"IBAN_CODE", localIBAN, validIBAN},
-	{"CRYPTO", localCrypto, nil},
+var baseLocalDetectors = []localDetector{
+	{entity: "EMAIL_ADDRESS", re: localEmail},
+	{entity: "CREDIT_CARD", re: localCard, valid: validCard},
+	{entity: "US_SSN", re: localSSN, valid: validSSN},
+	{entity: "IBAN_CODE", re: localIBAN, valid: validIBAN},
+	{entity: "CRYPTO", re: localCrypto},
 	// MAC before IP_ADDRESS: a colon MAC also matches the IPv6 shape;
 	// stable span ordering keeps the MAC label for the same span.
-	{"MAC_ADDRESS", localMAC, validMAC},
-	{"IP_ADDRESS", localIPv4, func(s string) bool { return net.ParseIP(s) != nil }},
-	{"IP_ADDRESS", localIPv6, func(s string) bool { ip := net.ParseIP(s); return ip != nil && strings.Contains(s, ":") }},
-	{"PHONE_NUMBER", localPhone, nil},
-	{"URL", localURL, validURL},
-	{"US_ITIN", localITIN, validITIN},
-	{"DATE_TIME", localDate, validDateTime},
+	{entity: "MAC_ADDRESS", re: localMAC, valid: validMAC},
+	{entity: "IP_ADDRESS", re: localIPv4, valid: func(s string) bool { return net.ParseIP(s) != nil }},
+	{entity: "IP_ADDRESS", re: localIPv6, valid: func(s string) bool { ip := net.ParseIP(s); return ip != nil && strings.Contains(s, ":") }},
+	{entity: "PHONE_NUMBER", re: localPhone},
+	{entity: "URL", re: localURL, valid: validURL},
+	{entity: "US_ITIN", re: localITIN, valid: validITIN},
+	{entity: "DATE_TIME", re: localDate, valid: validDateTime},
 }
+
+// localDetectors: wide (opt-in, checksum/context) recognizers
+// first so a specific type wins its span over a generic one.
+var localDetectors = append(append([]localDetector{}, wideDetectors...), baseLocalDetectors...)
 
 func validCard(s string) bool {
 	digits := strings.NewReplacer(" ", "", "-", "").Replace(s)
@@ -354,15 +362,20 @@ func (l *Local) detectErr(text string) ([]detectedSpan, error) {
 		if !entityEnabled(st, d.entity) {
 			continue
 		}
-		for _, loc := range d.re.FindAllStringIndex(text, -1) {
-			v := text[loc[0]:loc[1]]
+		for _, loc := range d.re.FindAllStringSubmatchIndex(text, -1) {
+			start, end := loc[0], loc[1]
+			if d.group > 0 {
+				// Context-cued patterns always capture the value.
+				start, end = loc[2*d.group], loc[2*d.group+1]
+			}
+			v := text[start:end]
 			if d.valid != nil && !d.valid(v) {
 				continue
 			}
 			if l.allowed(v) {
 				continue
 			}
-			spans = append(spans, detectedSpan{EntityType: d.entity, Start: loc[0], End: loc[1], Score: 0.9})
+			spans = append(spans, detectedSpan{EntityType: d.entity, Start: start, End: end, Score: 0.9})
 		}
 	}
 	for _, cr := range st.custom {

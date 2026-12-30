@@ -56,22 +56,59 @@ type Decision struct {
 	Resource string
 	// Subresource is the segment after {resource}/{name} (e.g. "log"), when present.
 	Subresource string
+	// Verb is the Kubernetes verb the method maps to
+	// (get|list|watch|create|update|patch|delete).
+	Verb string
+	// Namespace is the parsed namespace ("" = cluster-scoped).
+	Namespace string
 }
 
 // Classify decides whether to allow, and how to classify (read-only vs write), one incoming
 // Kubernetes API request. path is the request URL path (e.g. "/api/v1/namespaces/default/pods").
 func Classify(method, path string) Decision {
-	resource, name, subresource := parseResourceNameSubresource(path)
+	return ClassifyQuery(method, path, "")
+}
+
+// ClassifyQuery is Classify plus the raw query, so watch=true maps
+// to the watch verb instead of get/list.
+func ClassifyQuery(method, path, rawQuery string) Decision {
+	resource, name, subresource, namespace := parseResourceNameSubresourceNS(path)
+	verb := verbFor(method, name, rawQuery)
 	if interactiveSubresources[subresource] {
-		return Decision{Blocked: true, Reason: "interactive subresource not brokered: " + subresource, Resource: resource, Subresource: subresource}
+		return Decision{Blocked: true, Reason: "interactive subresource not brokered: " + subresource, Resource: resource, Subresource: subresource, Verb: verb, Namespace: namespace}
 	}
 	readOnly := !writeMethods[strings.ToUpper(method)]
 
 	if strings.EqualFold(method, http.MethodDelete) && name == "" && blockedDeleteTargets[resource] {
-		return Decision{Blocked: true, Reason: "cluster-wide delete not allowed: " + resource, Resource: resource}
+		return Decision{Blocked: true, Reason: "cluster-wide delete not allowed: " + resource, Resource: resource, Verb: verb, Namespace: namespace}
 	}
 
-	return Decision{ReadOnly: readOnly, Resource: resource, Subresource: subresource}
+	return Decision{ReadOnly: readOnly, Resource: resource, Subresource: subresource, Verb: verb, Namespace: namespace}
+}
+
+// verbFor maps an HTTP method to the Kubernetes verb. A GET on a
+// collection is list, on a named object get; watch=true is watch.
+func verbFor(method, name, rawQuery string) string {
+	switch strings.ToUpper(method) {
+	case http.MethodGet, http.MethodHead:
+		if strings.Contains(rawQuery, "watch=true") {
+			return "watch"
+		}
+		if name == "" {
+			return "list"
+		}
+		return "get"
+	case http.MethodPost:
+		return "create"
+	case http.MethodPut:
+		return "update"
+	case http.MethodPatch:
+		return "patch"
+	case http.MethodDelete:
+		return "delete"
+	default:
+		return strings.ToLower(method)
+	}
 }
 
 // IsUpgradeRequest reports whether h asks to upgrade the HTTP connection (SPDY/WebSocket) — the
@@ -126,6 +163,11 @@ func parseResourceAndName(path string) (resource, name string) {
 // ".../services/{name}/proxy/http" -> "proxy": proxy carries an arbitrary
 // trailing path, so it is not the final segment).
 func parseResourceNameSubresource(path string) (resource, name, subresource string) {
+	resource, name, subresource, _ = parseResourceNameSubresourceNS(path)
+	return resource, name, subresource
+}
+
+func parseResourceNameSubresourceNS(path string) (resource, name, subresource, namespace string) {
 	segs := strings.Split(strings.Trim(path, "/"), "/")
 	var rest []string
 	switch {
@@ -134,10 +176,15 @@ func parseResourceNameSubresource(path string) (resource, name, subresource stri
 	case len(segs) >= 3 && segs[0] == "apis":
 		rest = segs[3:] // skip "apis", group, version
 	default:
-		return "", "", ""
+		return "", "", "", ""
 	}
 	if len(rest) >= 2 && rest[0] == "namespaces" {
+		namespace = rest[1]
 		rest = rest[2:] // skip "namespaces", {ns}
+		// /api/v1/namespaces/{ns} itself: resource is namespaces.
+		if len(rest) == 0 {
+			return "namespaces", namespace, "", namespace
+		}
 	}
 	if len(rest) >= 1 {
 		resource = rest[0]
@@ -148,5 +195,5 @@ func parseResourceNameSubresource(path string) (resource, name, subresource stri
 	if len(rest) >= 3 {
 		subresource = rest[2]
 	}
-	return resource, name, subresource
+	return resource, name, subresource, namespace
 }

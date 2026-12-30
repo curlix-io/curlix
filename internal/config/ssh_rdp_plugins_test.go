@@ -14,12 +14,14 @@ agent:
   plugins:
     - name: safety-rule
       path: /etc/curlix/safetyRule.wasm
+      sha256: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
       hooks: [safety-rule, mask]
       timeout: 1s
       memoryPages: 512
       maxOutputBytes: 131072
     - name: advisory
       path: /etc/curlix/advisory.wasm
+      sha256: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
       enforced: false
   sshListeners:
     - name: bastion
@@ -122,7 +124,7 @@ func TestDoctorSSHRDPPlugins(t *testing.T) {
 	for _, item := range []struct{ label, key, ok string }{
 		{"ssh listeners", "CURLIX_AGENT_SSH_LISTENERS", `[{"name":"bastion","listen":"127.0.0.1:12222"}]`},
 		{"rdp listeners", "CURLIX_AGENT_RDP_LISTENERS", `[{"name":"desktop","listen":"127.0.0.1:13389"}]`},
-		{"wasm plugins", "CURLIX_AGENT_PLUGINS", `[{"name":"guard","path":"/etc/curlix/guard.wasm"}]`},
+		{"plugins", "CURLIX_AGENT_PLUGINS", `[{"name":"guard","module":"/etc/curlix/guard.wasm","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]`},
 	} {
 		t.Setenv(item.key, "not json")
 		covCheck(t, Doctor(RoleAgent), item.label, "error")

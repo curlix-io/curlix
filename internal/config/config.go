@@ -101,8 +101,9 @@ type NativeProxy struct {
 	// MaskNER* is mask.ner / masking.ner: Enabled nil = unset
 	// (embedded detector iff PERSON/LOCATION/ORGANIZATION enabled),
 	// true = bundled NER on (adding those entities unless ignored),
-	// false = NER off. ModelsDir set + enabled requires a real model
-	// directory and a registered model backend, else masking fails
+	// false = NER off. ModelsDir set + enabled requires a model
+	// directory with a registered model backend or a valid
+	// gazetteer.json, else masking fails
 	// closed. Threads 0 = unset; explicit YAML threads must be >= 1.
 	MaskNEREnabled   *bool
 	MaskNERModelsDir string
@@ -353,6 +354,10 @@ type NativeProxy struct {
 	AnalyzerJSON   string
 	AnalyzerAPIKey string
 
+	// ApproversJSON is the resolved approvers: routing block
+	// (CURLIX_AGENT_APPROVERS); empty disables approver routing.
+	ApproversJSON string
+
 	// RecordingJSON is the session-recording config JSON
 	// (CURLIX_AGENT_RECORDING / agent.recording); empty disables.
 	RecordingJSON string
@@ -495,6 +500,7 @@ func LoadNativeProxy() NativeProxy {
 		StatementGateJSON:     env("CURLIX_AGENT_STATEMENT_GATE", ""),
 		AnalyzerJSON:          env("CURLIX_AGENT_ANALYZER", ""),
 		AnalyzerAPIKey:        env("CURLIX_AGENT_ANALYZER_API_KEY", ""),
+		ApproversJSON:         env("CURLIX_AGENT_APPROVERS", ""),
 		RecordingJSON:         env("CURLIX_AGENT_RECORDING", ""),
 		SessionReplayEnabled:  truthy(env("CURLIX_AGENT_SESSION_REPLAY_ENABLED", "")),
 		SessionReplayMaxBytes: atoiDefault(env("CURLIX_AGENT_SESSION_REPLAY_MAX_BYTES", ""), 5<<20),

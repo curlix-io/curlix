@@ -25,6 +25,8 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/curlix-io/curlix/internal/analyzer"
+	"github.com/curlix-io/curlix/internal/approver"
 	"github.com/curlix-io/curlix/internal/config"
 	"github.com/curlix-io/curlix/internal/listeneropts"
 	"github.com/curlix-io/curlix/internal/mask"
@@ -131,6 +133,12 @@ type Deps struct {
 	// statementGate config still gates: block works, hold fails
 	// closed without an approver.
 	Plugins *wasmplugin.Set
+	// Gate is the shared statement gate (tunnel mode).
+	Gate *statementgate.Gate
+	// K8sGate is Gate prepared once for Kubernetes streams
+	// (per-listener override/labels applied, approver served
+	// once), so every stream shares one pending queue.
+	K8sGate *statementgate.Gate
 }
 
 func (d Deps) withDefaults(cfg config.NativeProxy) Deps {
@@ -447,6 +455,26 @@ var newStatementGate = statementgate.New
 func buildStatementGate(ctx context.Context, cfg config.NativeProxy, logger *slog.Logger, plugins *wasmplugin.Set) (*statementgate.Gate, error) {
 	parsed, err := statementgate.ParseConfig(cfg.StatementGateJSON)
 	if err != nil {
+		// An approver-only block (no thresholds or global rules)
+		// is the base for per-listener policy_override gates and
+		// for http/mcp/ssh holds; it is not a database gate by
+		// itself, so it must not fail listener startup.
+		base, baseErr := globalGateConfig(cfg)
+		if baseErr != nil || base.HoldAt > 0 || base.BlockAt > 0 || len(base.Rules) > 0 ||
+			(len(base.ApproverToken) < 16 && base.Slack == nil) {
+			return nil, err
+		}
+		parsed = nil
+	}
+	// Analyzer (analyzer:) and approver routing (approvers:) are
+	// startup-validated here: a configured block that cannot run
+	// fails startup instead of silently not scoring/routing.
+	model, err := analyzer.ParseRuntimeConfig(cfg.AnalyzerJSON, cfg.AnalyzerAPIKey)
+	if err != nil {
+		return nil, err
+	}
+	routing, err := approver.ParseConfig(cfg.ApproversJSON)
+	if err != nil {
 		return nil, err
 	}
 	recordingCfg, err := recording.ParseConfig(cfg.RecordingJSON)
@@ -459,6 +487,11 @@ func buildStatementGate(ctx context.Context, cfg config.NativeProxy, logger *slo
 			return nil, fleetErr
 		}
 		switch {
+		case model != nil:
+			// The analyzer alone must still enforce (warn/hold/
+			// block); a hold with no approver fails closed in
+			// CheckRequest.
+			parsed = &statementgate.Config{AllowForceOnly: true, ForceOnlyNoApprover: true}
 		case fleetSettings != nil:
 			// Fleet central config tightens thresholds/deny words
 			// live through the gate overlay; the gate must exist
@@ -479,6 +512,14 @@ func buildStatementGate(ctx context.Context, cfg config.NativeProxy, logger *slo
 	}
 	if plugins.HasSafetyRule() {
 		gate.SetPlugins(plugins)
+	}
+	if model != nil {
+		gate.SetModel(model)
+		logger.Info("model risk analyzer ENABLED: triggered statements are scored at the configured customer-side endpoint (labels only)")
+	}
+	if routing != nil {
+		gate.SetApproverRouting(routing)
+		logger.Info("approver routing ENABLED: held statements route to approver groups by risk and resource")
 	}
 	if recordingCfg != nil {
 		store, err := recording.NewStore(*recordingCfg, nil)
@@ -608,8 +649,8 @@ func RunListener(ctx context.Context, cfg config.NativeProxy, logger *slog.Logge
 	for i := range specs {
 		spec := &specs[i]
 		knownOpts[spec.name] = true
-		if spec.opts.IdentityHeader != "" || spec.opts.CallerTokenHeader != "" || len(spec.opts.PassthroughUsers) > 0 {
-			return fmt.Errorf("listener %q: identity_header/caller_token header/passthrough_users apply to http/mcp listeners only", spec.name)
+		if err := rejectHTTPOnlyOpts(spec.name, spec.opts); err != nil {
+			return err
 		}
 		tlsCfg, err := spec.opts.ValidateAndTLS(spec.listen)
 		if err != nil {
@@ -673,7 +714,14 @@ func RunListener(ctx context.Context, cfg config.NativeProxy, logger *slog.Logge
 			// was loaded once during validation above.
 			specTLS = spec.tlsConfig
 		}
-		engine, err := engineFactoryWithGate(specTLS, cfg.OrgID, pgCatalog, collectorOrNil(trafficSampler), cfg.MaskStrict(), gate)(spec.dbType)
+		specGate, built, err := listenerGate(ctx, gate, cfg, spec.opts, logger)
+		if err != nil {
+			return fmt.Errorf("listener %q: %w", spec.name, err)
+		}
+		if built {
+			serveBuiltApprover(ctx, specGate, logger)
+		}
+		engine, err := engineFactoryWithGate(specTLS, cfg.OrgID, pgCatalog, collectorOrNil(trafficSampler), cfg.MaskStrict(), specGate)(spec.dbType)
 		if err != nil {
 			return err
 		}
@@ -879,11 +927,19 @@ func RunTunnel(ctx context.Context, cfg config.NativeProxy, deps Deps, logger *s
 		if err != nil {
 			return err
 		}
+		deps.Gate = gate
 		deps.Engine = engineFactoryWithGate(clientTLS, cfg.OrgID, pgCatalog, collectorOrNil(trafficSampler), cfg.MaskStrict(), gate)
 		if clientTLS != nil {
 			logger.Info("[tunnel] client TLS termination ENABLED for Postgres targets.")
 		}
 		logPostgresCatalogMode(cfg, pgCatalog, logger)
+	}
+	if deps.K8sGate == nil {
+		k8sGate, _, err := prepareK8sGate(ctx, cfg, deps.Gate, deps.Plugins, logger)
+		if err != nil {
+			return err
+		}
+		deps.K8sGate = k8sGate
 	}
 	if deps.UpstreamTLS == nil {
 		upTLS, err := buildUpstreamTLSPolicy(cfg)
@@ -1182,7 +1238,7 @@ func serveStream(ctx context.Context, st *tunnel.Stream, sess *tunnel.Session, c
 	}
 	logger.Debug(fmt.Sprintf("stream open: target %q db_type %q addr %q", meta.Target, meta.DBType, meta.Addr))
 	if meta.DBType == "kubernetes" {
-		serveK8sStream(ctx, st, sess, meta, cfg, logger)
+		serveK8sStreamGate(ctx, st, sess, meta, cfg, deps.K8sGate, logger)
 		return
 	}
 	engine, err := deps.Engine(meta.DBType)

@@ -14,9 +14,11 @@
 //
 // A model backend (for example an ONNX runtime supplied by the
 // operator's build) plugs in through RegisterModelFactory without
-// changing callers: masking code depends only on Detector. When a
-// model backend is requested but none is registered, construction
-// fails closed instead of silently degrading to no detection.
+// changing callers: masking code depends only on Detector. The
+// stock build registers none; a configured models_dir then loads
+// a deterministic operator gazetteer (gazetteer.json, see
+// gazetteer.go) or fails closed — never silently degrades to no
+// detection, and never claims learned-model detection it lacks.
 package ner
 
 import (
@@ -166,9 +168,12 @@ func lookupFactory(name string) ModelFactory {
 }
 
 // New builds the configured detector. ModeOff returns (nil, nil).
-// ModeModel requires ModelPath and a registered factory ("onnx"
-// first, then "model"); without one it fails closed with
-// ErrUnavailable rather than pretending model detection is on.
+// ModeModel requires a model path: a registered factory ("onnx"
+// first, then "model") builds from it; with no factory registered
+// (the stock build), a models directory carrying gazetteer.json
+// loads the deterministic gazetteer detector (see gazetteer.go).
+// Anything else fails closed with ErrUnavailable rather than
+// pretending model detection is on.
 func New(cfg Config) (Detector, error) {
 	if cfg.Threads < 0 {
 		return nil, fmt.Errorf("%w: ner threads must be >= 1, got %d", ErrUnavailable, cfg.Threads)
@@ -196,7 +201,13 @@ func New(cfg Config) (Detector, error) {
 			f = lookupFactory("model")
 		}
 		if f == nil {
-			return nil, fmt.Errorf("%w: no model backend registered in this build", ErrUnavailable)
+			// Stock build: deterministic gazetteer fallback,
+			// honestly labelled; missing/corrupt file fails closed.
+			dir := cfg.ModelPath
+			if filepath.Base(dir) == GazetteerFile {
+				dir = filepath.Dir(dir)
+			}
+			return GazetteerLoader{}.Load(dir, cfg.Threads)
 		}
 		d, err := f(cfg.ModelPath)
 		if err != nil {

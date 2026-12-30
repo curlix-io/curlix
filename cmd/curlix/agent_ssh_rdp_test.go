@@ -16,7 +16,7 @@ import (
 
 const validSSHListeners = `[{"name":"bastion","listen":"127.0.0.1:12222","upstream":"host.internal:22","upstreamUser":"svc","upstreamPassword":"upstream-secret","upstreamHostKey":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl","callers":[{"name":"alice","password":"alice-secret"}]}]`
 const validRDPListeners = `[{"name":"desktop","listen":"127.0.0.1:13389","upstream":"desktop.internal:3389","requireNla":true}]`
-const validPlugins = `[{"name":"guard","path":"/etc/curlix/guard.wasm","hooks":["safety-rule","mask"],"enforced":true}]`
+const validPlugins = `[{"name":"guard","module":"/etc/curlix/guard.wasm","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hooks":["safety-rule","mask"],"enforced":true}]`
 
 func TestRunAgentSSHRDPPlugins(t *testing.T) {
 	env := setupCmdTest(t)

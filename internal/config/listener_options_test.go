@@ -312,7 +312,7 @@ func TestAdvancedDownstreamTLSResolve(t *testing.T) {
 	if _, err := bad.resolve("src"); err == nil {
 		t.Error("advanced resolve accepted a missing cert secret")
 	}
-	if _, err := resolveAdvancedOpts(bad, "127.0.0.1:8080", "src", true); err == nil {
+	if _, err := resolveAdvancedOpts(bad, "127.0.0.1:8080", "src", "http"); err == nil {
 		t.Error("resolveAdvancedOpts accepted a missing cert secret")
 	}
 }

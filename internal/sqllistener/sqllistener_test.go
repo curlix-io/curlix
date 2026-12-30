@@ -548,3 +548,25 @@ func TestRecorderOnlyRecordsAndForwards(t *testing.T) {
 		t.Fatalf("recorded events: %v %+v", err, events)
 	}
 }
+
+func TestUpstreamCAPEMValidation(t *testing.T) {
+	cfg := chConfig()
+	cfg.Upstream = "https://ch.internal:8443"
+	cfg.UpstreamCAPEM = "not pem"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("bad upstreamCaPem accepted")
+	}
+	cfg.UpstreamCAPEM = ""
+	cfg.UpstreamInsecureSkipVerify = true
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(cfg, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr, ok := s.client.Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig == nil || !tr.TLSClientConfig.InsecureSkipVerify {
+		t.Fatalf("transport=%+v", tr)
+	}
+}

@@ -238,9 +238,33 @@ spec:
                    directly (see secret.yaml's CURLIX_AGENT_TOKEN comment), which is already set from
                    connection.agentKey above. */ -}}
             {{- end }}
+            {{- if .Values.masking.telemetry.endpoint }}
+            - name: CURLIX_AGENT_TELEMETRY_OTLP_ENDPOINT
+              value: {{ .Values.masking.telemetry.endpoint | quote }}
+            {{- if .Values.masking.telemetry.serviceName }}
+            - name: CURLIX_AGENT_TELEMETRY_SERVICE_NAME
+              value: {{ .Values.masking.telemetry.serviceName | quote }}
+            {{- end }}
+            {{- if .Values.masking.telemetry.sampleRatio }}
+            - name: CURLIX_AGENT_TELEMETRY_SAMPLE_RATIO
+              value: {{ .Values.masking.telemetry.sampleRatio | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.masking.configReload.enabled }}
+            - name: CURLIX_AGENT_CONFIG_RELOAD_ENABLED
+              value: {{ .Values.masking.configReload.enabled | quote }}
+            {{- end }}
+            {{- if .Values.masking.configReload.pollSeconds }}
+            - name: CURLIX_AGENT_CONFIG_RELOAD_POLL_SECONDS
+              value: {{ .Values.masking.configReload.pollSeconds | quote }}
+            {{- end }}
             {{- if .Values.masking.riskAnalyzer.json }}
             - name: CURLIX_AGENT_ANALYZER
               value: {{ .Values.masking.riskAnalyzer.json | quote }}
+            {{- end }}
+            {{- if .Values.masking.approvers.json }}
+            - name: CURLIX_AGENT_APPROVERS
+              value: {{ .Values.masking.approvers.json | quote }}
             {{- end }}
             - name: CURLIX_AGENT_SESSION_REPLAY_ENABLED
               value: {{ .Values.sessionReplayEnabled | quote }}

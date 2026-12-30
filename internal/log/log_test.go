@@ -57,3 +57,19 @@ func TestNewDebugLevelEmitsDebug(t *testing.T) {
 		t.Fatalf("got %s", buf.String())
 	}
 }
+
+func TestNewDynamicLevelChange(t *testing.T) {
+	var buf bytes.Buffer
+	var level slog.LevelVar
+	level.Set(slog.LevelWarn)
+	l := NewDynamic(&buf, "c", &level)
+	l.Info("hidden")
+	if buf.Len() != 0 {
+		t.Fatalf("below-level line emitted: %s", buf.String())
+	}
+	level.Set(slog.LevelInfo)
+	l.Info("shown")
+	if !strings.Contains(buf.String(), "component=c") || !strings.Contains(buf.String(), "msg=shown") {
+		t.Fatalf("unexpected log line: %s", buf.String())
+	}
+}

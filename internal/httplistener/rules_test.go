@@ -285,6 +285,7 @@ func TestTypedRulesScanUnavailableFailsClosed(t *testing.T) {
 		{Name: "no-ssn", Type: safetyrules.TypePII, Entities: []string{"US_SSN"}},
 	}}, nil)
 	srv.cfg.RulePolicy.Rules[0].Entities = []string{"DNA"}
+	srv.policy.Rules[0].Entities = []string{"DNA"}
 	code, body, _ := do(t, http.MethodGet, ts.URL+"/ok", readerToken, "")
 	if code != http.StatusServiceUnavailable || body["error"] != "safety_rule_unavailable" {
 		t.Fatalf("scan unavailable must fail closed = %d %+v", code, body)

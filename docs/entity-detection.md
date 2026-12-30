@@ -65,6 +65,26 @@ instead of silently running without model detection. The stock
 binary ships the embedded backend only; it does not bundle a
 model runtime or weights.
 
+The stock binary ships no neural model runtime or weights. With
+`ner.enabled: true` and `models_dir` set, it loads a deterministic
+operator gazetteer instead — `gazetteer.json` in that directory:
+
+```json
+{"person": ["Ada Lovelace"], "location": ["Springfield"],
+ "organization": ["Acme Corp"]}
+```
+
+Entries match case-insensitively on word boundaries, in addition
+to the embedded engine. This is gazetteer detection, not a
+learned model: it catches exactly the phrases listed (plus the
+embedded heuristics). A missing, corrupt, oversized (>4 MiB), or
+empty `gazetteer.json`, or a directory with only unknown model
+files, fails closed. `threads` is validated (>= 1) and bounds a
+registered model backend; gazetteer matching runs sequentially.
+For model-grade recall, run a detector service and point
+`masking.analyzeUrl`/`anonymizeUrl` at it (labels only return),
+or register a model backend in your build.
+
 Detector errors are fail-closed when configured
 (`LocalConfig.NERFailClosed`): masking returns
 `ErrMaskerUnavailable` and the value is not forwarded unmasked.
@@ -86,9 +106,10 @@ The embedded backend itself does not error.
 
 ## Entity types, ignored types, and NER config
 
-19 entity types are known to configuration. An unknown name in
+48 entity types are known to configuration. An unknown name in
 `entities` or `ignored`, or a type in both lists, is a startup
-error — never silently dropped.
+error — never silently dropped. The default set is unchanged
+(7 types); every wider type is opt-in via `entities`.
 
 | Entity | Local recognizer | Default |
 | --- | --- | --- |
@@ -97,14 +118,46 @@ error — never silently dropped.
 | `MAC_ADDRESS` | colon/hyphen MAC, one separator kind | opt-in |
 | `US_ITIN` | `9XX` area, IRS middle-group ranges (70–88, 90–92, 94–99) | opt-in |
 | `DATE_TIME` | ISO date/datetime, `MM/DD/YYYY`, `January 5, 2026`, `5 January 2026`; must be a real calendar date. Bare years/times are not masked | opt-in |
+| `US_PASSPORT` | context cue (`passport …`) + 9 digits or letter + 8 digits; a bare number is not masked | opt-in |
+| `US_DRIVER_LICENSE` | context cue (`driver license …` / `DL:`) + digit-bearing 6–16 char token (state formats vary) | opt-in |
+| `DATE_OF_BIRTH` | context cue (`dob`, `date of birth`, `born`) + real date, year 1900–current | opt-in |
+| `UK_NHS_NUMBER` | 10 digits (3-3-4 or plain), mod-11 checksum | opt-in |
+| `ES_NIF` | DNI 8 digits + control letter, or NIE `X/Y/Z` + 7 digits + letter | opt-in |
+| `IN_AADHAAR` | 12 digits (4-4-4 or plain), Verhoeff checksum | opt-in |
+| `IN_PAN` | 5 letters + 4 digits + letter, holder-type 4th character | opt-in |
+| `AU_TFN` | 8/9 digits, weighted mod-11 checksum | opt-in |
+| `CA_SIN` | 9 digits (3-3-3 or plain), Luhn checksum | opt-in |
+| `DE_TAX_ID` | 11 digits, ISO 7064 MOD 11,10 check digit | opt-in |
+| `FR_INSEE` | 13-char NIR (incl. Corsica `2A`/`2B`) + 2-digit mod-97 key | opt-in |
+| `BR_CPF` | 11 digits, both check digits | opt-in |
+| `BR_CNPJ` | 14 digits, both check digits | opt-in |
+| `MX_CURP` | 18 chars, birth date + state code + check digit | opt-in |
+| `JP_MYNUMBER` | 12 digits, check digit | opt-in |
+| `KR_RRN` | `YYMMDD-…` 13 digits, birth date + checksum (post-2020 randomized numbers may not carry the legacy checksum and are not matched) | opt-in |
+| `SG_NRIC` | `S/T/F/G` series + 7 digits + check letter (`M` series not matched) | opt-in |
+| `ZA_ID_NUMBER` | 13 digits, birth date + citizenship digit + Luhn | opt-in |
+| `PL_PESEL` | 11 digits, century-encoded birth date + checksum | opt-in |
+| `IT_FISCAL_CODE` | 16 chars, month/day structure + check character | opt-in |
+| `NL_BSN` | 9 digits, 11-test | opt-in |
+| `SE_PERSONNUMMER` | `YYMMDD-XXXX` / `YYYYMMDD-XXXX` (incl. coordination numbers), Luhn | opt-in |
+| `VIN` | 17 chars, North-American position-9 check digit (VINs issued without it are not matched) | opt-in |
+| `SWIFT_BIC` | 8/11 chars, ISO country code in positions 5–6 | opt-in |
+| `GPS_COORDINATES` | `lat, lon` decimal pair, ≥4 decimal places, in range, not `0, 0` | opt-in |
+| `BITCOIN_ADDRESS` | base58check (P2PKH/P2SH) or bech32/bech32m (`bc1q…`/`bc1p…`) checksum | opt-in |
+| `ETHEREUM_ADDRESS` | `0x` + 40 hex; mixed case must satisfy EIP-55 casing | opt-in |
+| `AWS_ACCESS_KEY_ID` | `AKIA`/`ASIA`/`ABIA`/`ACCA` + 16 chars | opt-in |
+| `API_KEY` | context cue (`api_key = …`, `access_token: …`) + 16+ char value, or `sk-…` prefixed token | opt-in |
+| `JWT_TOKEN` | three base64url parts; header must decode to JSON with an `alg` | opt-in |
+| `PRIVATE_KEY` | `-----BEGIN … PRIVATE KEY-----` block (whole block when the `END` line is present) | opt-in |
 | `PERSON`, `LOCATION`, `ORGANIZATION` | bundled NER (above) | opt-in |
-| `US_PASSPORT`, `US_DRIVER_LICENSE`, `US_BANK_NUMBER`, `MEDICAL_LICENSE`, `NRP` | none — remote analyze service only | opt-in |
+| `US_BANK_NUMBER`, `MEDICAL_LICENSE`, `NRP` | none — remote analyze service only | opt-in |
 
-That is 11 pattern + 3 NER + 5 remote-only = 19. Listing a
-remote-only type without `masking.analyzeUrl`/`anonymizeUrl` masks
-nothing for that type. Custom recognizer types are enabled by
-defining the recognizer (`masking.recognizersFile`), not by listing
-them in `entities`.
+That is 42 pattern + 3 NER + 3 remote-only = 48. A value whose
+checksum fails is not masked as that type. Listing a remote-only
+type without `masking.analyzeUrl`/`anonymizeUrl` masks nothing
+for that type. Custom recognizer types are enabled by defining
+the recognizer (`masking.recognizersFile`), not by listing them
+in `entities`.
 
 `ignored` subtracts types from `entities` (or from the default set
 when `entities` is empty), on both the local and remote paths; a

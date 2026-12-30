@@ -907,3 +907,19 @@ func TestConfigValidateAnonymizers(t *testing.T) {
 		t.Fatalf("valid anonymizer: %v", err)
 	}
 }
+
+func TestUpstreamCAPEMValidation(t *testing.T) {
+	cfg := baseConfig("https://mcp.internal")
+	cfg.UpstreamCAPEM = "not pem"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("bad upstreamCaPem accepted")
+	}
+	cfg.UpstreamCAPEM = ""
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	tr, ok := defaultClient(cfg).Transport.(*http.Transport)
+	if !ok || tr.TLSClientConfig != nil {
+		t.Fatalf("transport=%+v", tr)
+	}
+}

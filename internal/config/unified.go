@@ -79,6 +79,7 @@ var (
 	yamlValues   = map[string]sourcedValue{}
 	yamlRole     string
 	yamlPath     string
+	yamlHash     string
 	yamlWarnings []string
 	resolvedSrc  = map[string]string{}
 )
@@ -106,7 +107,7 @@ func ResetResolutionForTest() {
 	defer resolveMu.Unlock()
 	cliOverrides = map[string]sourcedValue{}
 	yamlValues = map[string]sourcedValue{}
-	yamlRole, yamlPath = "", ""
+	yamlRole, yamlPath, yamlHash = "", "", ""
 	yamlWarnings = nil
 	resolvedSrc = map[string]string{}
 }
@@ -290,21 +291,25 @@ type llmYAML struct {
 // validation is internal/safetyrules, shared with the gate and the
 // HTTP listener so YAML, JSON, and runtime agree.
 type policyRuleYAML struct {
-	Name     string   `yaml:"name"`
-	Type     string   `yaml:"type"` // table | http_resource | http_status | http_header | pii | metadata
-	Message  string   `yaml:"message"`
-	Action   string   `yaml:"action"` // deny (default) | hold
-	Table    string   `yaml:"table"`
-	Access   string   `yaml:"access"` // read | write (empty: both)
-	Resource string   `yaml:"resource"`
-	Method   string   `yaml:"method"`
-	Status   *int     `yaml:"status"`
-	Statuses []int    `yaml:"statuses"`
-	Header   string   `yaml:"header"`
-	Value    string   `yaml:"value"`
-	Phase    string   `yaml:"phase"` // request | response (http_header; empty: both)
-	Entities []string `yaml:"entities"`
-	Key      string   `yaml:"key"`
+	Name      string   `yaml:"name"`
+	Type      string   `yaml:"type"` // table | http_resource | http_status | http_header | pii | metadata
+	Message   string   `yaml:"message"`
+	Action    string   `yaml:"action"` // deny (default) | hold
+	Table     string   `yaml:"table"`
+	Access    string   `yaml:"access"` // read | write (empty: both)
+	Resource  string   `yaml:"resource"`
+	Method    string   `yaml:"method"`
+	Status    *int     `yaml:"status"`
+	Statuses  []int    `yaml:"statuses"`
+	Header    string   `yaml:"header"`
+	Value     string   `yaml:"value"`
+	Phase     string   `yaml:"phase"` // request | response (http_header; empty: both)
+	Entities  []string `yaml:"entities"`
+	Key       string   `yaml:"key"`
+	Tool      string   `yaml:"tool"`      // mcp_tool pattern
+	Command   string   `yaml:"command"`   // ssh_command pattern
+	Verb      string   `yaml:"verb"`      // kubernetes verb
+	Namespace string   `yaml:"namespace"` // kubernetes namespace pattern
 }
 
 func (r policyRuleYAML) rule() safetyrules.Rule {
@@ -313,6 +318,7 @@ func (r policyRuleYAML) rule() safetyrules.Rule {
 		Table: r.Table, Access: r.Access, Resource: r.Resource,
 		Method: r.Method, Statuses: r.Statuses, Header: r.Header,
 		Value: r.Value, Phase: r.Phase, Entities: r.Entities, Key: r.Key,
+		Tool: r.Tool, Command: r.Command, Verb: r.Verb, Namespace: r.Namespace,
 	}
 	if r.Status != nil {
 		out.Status = *r.Status
@@ -368,12 +374,19 @@ type nestedConfig struct {
 	// (databases, HTTP APIs, MCP, SSH, Kubernetes) as one list, all
 	// bound by one Sidecar process. See simple_listeners.go.
 	Listeners []simpleListener `yaml:"listeners"`
-	Analyzer  *analyzerYAML    `yaml:"analyzer"`
+	// Plugins are safety rule / mask / judge hooks (wasm, http,
+	// grpc); merged with agent.plugins. See docs/ssh-rdp-wasm.md.
+	Plugins   []pluginYAML   `yaml:"plugins"`
+	Analyzer  *analyzerYAML  `yaml:"analyzer"`
+	Approvers *approversYAML `yaml:"approvers"`
 	// Admin/Audit are the simple-schema local admin surface and
 	// audit sink knobs (see admin_audit.go). Absent = off / stdout.
-	Admin             *adminYAML `yaml:"admin"`
-	Audit             *auditYAML `yaml:"audit"`
-	ControlPlaneFleet *fleetYAML `yaml:"control_plane"`
+	Admin             *adminYAML     `yaml:"admin"`
+	Audit             *auditYAML     `yaml:"audit"`
+	Trust             *trustYAML     `yaml:"trust"`
+	Telemetry         *telemetryYAML `yaml:"telemetry"`
+	Reload            *reloadYAML    `yaml:"reload"`
+	ControlPlaneFleet *fleetYAML     `yaml:"control_plane"`
 	Identity          struct {
 		OrgID       string     `yaml:"orgId"`
 		AgentID     string     `yaml:"agentId"`
@@ -503,6 +516,10 @@ type nestedConfig struct {
 				Action string `yaml:"action"` // allow | block | hold
 			} `yaml:"tools"`
 			DefaultAction string `yaml:"defaultAction"` // block (default) | hold | allow
+			RulePolicy    *struct {
+				Mode  string           `yaml:"mode"`
+				Rules []policyRuleYAML `yaml:"rules"`
+			} `yaml:"rulePolicy"`
 			// Analyzer: risk-score thresholds (1..100) tightening
 			// tool policy; holdAt holds an allowed call for
 			// exact-call approval, blockAt blocks it.
@@ -640,7 +657,11 @@ type nestedConfig struct {
 			} `yaml:"callers"`
 			BlockedPatterns []string `yaml:"blockedPatterns"`
 			HoldPatterns    []string `yaml:"holdPatterns"`
-			Analyzer        struct {
+			RulePolicy      *struct {
+				Mode  string           `yaml:"mode"`
+				Rules []policyRuleYAML `yaml:"rules"`
+			} `yaml:"rulePolicy"`
+			Analyzer struct {
 				HoldAt  *int `yaml:"holdAt"`
 				BlockAt *int `yaml:"blockAt"`
 			} `yaml:"analyzer"`
@@ -670,17 +691,10 @@ type nestedConfig struct {
 			MaxSessionDuration string   `yaml:"maxSessionDuration"`
 			MaxSessions        *int     `yaml:"maxSessions"`
 		} `yaml:"rdpListeners"`
-		// Plugins are WASM safety rule/masking hooks loaded by the
-		// agent (see docs/ssh-rdp-wasm.md).
-		Plugins []struct {
-			Name           string   `yaml:"name"`
-			Path           string   `yaml:"path"`
-			Hooks          []string `yaml:"hooks"`
-			Enforced       *bool    `yaml:"enforced"`
-			Timeout        string   `yaml:"timeout"`
-			MemoryPages    *uint32  `yaml:"memoryPages"`
-			MaxOutputBytes *int     `yaml:"maxOutputBytes"`
-		} `yaml:"plugins"`
+		// Plugins are safety rule/masking/judge hooks loaded by the
+		// agent (see docs/ssh-rdp-wasm.md); merged with top-level
+		// plugins:.
+		Plugins []pluginYAML `yaml:"plugins"`
 		// StatementGate holds risky native DB statements for local
 		// approval (see docs/native-protocols.md).
 		StatementGate *struct {
@@ -771,9 +785,13 @@ type nestedConfig struct {
 	Env map[string]string `yaml:"env"`
 }
 
+// yamlUnmarshal is a test seam: normalized config is machine-
+// marshaled, so re-parsing it cannot fail in practice.
+var yamlUnmarshal = yaml.Unmarshal
+
 var nestedTopKeys = map[string]bool{
-	"log_level": true, "mask": true, "policy": true, "listeners": true, "analyzer": true, "control_plane": true,
-	"admin": true, "audit": true,
+	"log_level": true, "mask": true, "policy": true, "listeners": true, "plugins": true, "analyzer": true, "approvers": true, "control_plane": true,
+	"admin": true, "audit": true, "trust": true, "telemetry": true, "reload": true,
 	"identity": true, "controlPlane": true, "gateway": true, "agent": true,
 	"targets": true, "tls": true, "masking": true, "observability": true,
 	"env": true,
@@ -787,7 +805,7 @@ func LoadConfigFile(path string) error {
 	if err != nil {
 		return fmt.Errorf("read config file: %w", err)
 	}
-	values, role, warnings, err := ParseConfigYAML(raw)
+	values, role, warnings, err := ParseConfigFile(raw, path)
 	if err != nil {
 		return fmt.Errorf("config file %s: %w", path, err)
 	}
@@ -805,6 +823,7 @@ func LoadConfigFile(path string) error {
 	yamlValues = values
 	yamlRole = role
 	yamlPath = path
+	yamlHash = configFileHash(raw)
 	yamlWarnings = warnings
 	return nil
 }
@@ -812,8 +831,23 @@ func LoadConfigFile(path string) error {
 // ParseConfigYAML parses curlix.yaml (simple schema) into env-key values
 // with sources. Exported for tests and --validate.
 func ParseConfigYAML(raw []byte) (map[string]sourcedValue, string, []string, error) {
+	return ParseConfigFile(raw, "")
+}
+
+// ParseConfigFile parses a config file in YAML or JSON (same schema;
+// JSON when path ends in .json or the content is a JSON object).
+// x- extension keys are allowed and ignored at any schema mapping in
+// both formats; every other unknown field is rejected.
+func ParseConfigFile(raw []byte, path string) (map[string]sourcedValue, string, []string, error) {
+	normalized, err := normalizeConfigRaw(raw, path)
+	if err != nil {
+		return nil, "", nil, err
+	}
+	if len(normalized) == 0 {
+		return map[string]sourcedValue{}, "", nil, nil
+	}
 	var top map[string]yaml.Node
-	if err := yaml.Unmarshal(raw, &top); err != nil {
+	if err := yamlUnmarshal(normalized, &top); err != nil {
 		return nil, "", nil, err
 	}
 	if len(top) == 0 {
@@ -821,14 +855,14 @@ func ParseConfigYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 	}
 	for k := range top {
 		if !nestedTopKeys[k] {
-			return nil, "", nil, fmt.Errorf("unknown top-level field %q (fields: log_level, mask, policy, listeners, analyzer, control_plane, admin, audit, identity, controlPlane, gateway, agent, targets, tls, masking, observability, env)", k)
+			return nil, "", nil, fmt.Errorf("unknown top-level field %q (fields: log_level, mask, policy, listeners, plugins, analyzer, approvers, control_plane, admin, audit, trust, telemetry, reload, identity, controlPlane, gateway, agent, targets, tls, masking, observability, env; x- extension keys are allowed and ignored)", k)
 		}
 	}
-	return parseNestedYAML(raw)
+	return parseNestedYAML(normalized)
 }
 
 func isSecretKey(key string) bool {
-	for _, frag := range []string{"_KEY", "_TOKEN", "_PASSWORD", "_SECRET", "_API_KEY", "ENROLLMENT_TOKENS", "_DSN", "_HTTP_LISTENERS", "_MCP_LISTENERS", "_GRPC_LISTENERS", "_SQL_LISTENERS", "_SSH_LISTENERS", "_RDP_LISTENERS", "_PLUGINS", "_STATEMENT_GATE", "_ACCESS_GRANTS", "_FLEET", "_MASK_ANONYMIZERS", "_ADMIN_AUDIT", "_LISTENER_OPTIONS"} {
+	for _, frag := range []string{"_KEY", "_TOKEN", "_PASSWORD", "_SECRET", "_API_KEY", "ENROLLMENT_TOKENS", "_DSN", "_HTTP_LISTENERS", "_MCP_LISTENERS", "_GRPC_LISTENERS", "_SQL_LISTENERS", "_SSH_LISTENERS", "_RDP_LISTENERS", "_PLUGINS", "_STATEMENT_GATE", "_ACCESS_GRANTS", "_FLEET", "_MASK_ANONYMIZERS", "_ADMIN_AUDIT", "_LISTENER_OPTIONS", "_TELEMETRY_OTLP_HEADERS", "_TRUST_CA_PEM"} {
 		if strings.Contains(key, frag) {
 			return true
 		}
@@ -872,7 +906,7 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 	case hasListener || cfg.Mask != nil || cfg.Policy != nil || cfg.Admin != nil || cfg.Audit != nil || cfg.ControlPlaneFleet != nil ||
 		len(cfg.Targets) > 0 || cfg.Masking.Mode != "" ||
 		len(cfg.Masking.Entities) > 0 || len(cfg.Masking.Rules) > 0 || len(cfg.Masking.Ignored) > 0 ||
-		cfg.Masking.NER != nil || cfg.Masking.LLM != nil || cfg.Analyzer != nil:
+		cfg.Masking.NER != nil || cfg.Masking.LLM != nil || cfg.Analyzer != nil || cfg.Trust != nil || cfg.Telemetry != nil || cfg.Reload != nil:
 		role = RoleSidecar
 	}
 	values := map[string]sourcedValue{}
@@ -1060,6 +1094,9 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 	if err := translateAnalyzer(cfg, set, setSecret); err != nil {
 		return nil, "", nil, err
 	}
+	if err := translateApprovers(cfg, set); err != nil {
+		return nil, "", nil, err
+	}
 	if len(cfg.Gateway.Clients) > 0 {
 		clients := make([]map[string]string, 0, len(cfg.Gateway.Clients))
 		for _, c := range cfg.Gateway.Clients {
@@ -1086,7 +1123,7 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 				name = dbType
 			}
 			if t.listenerOptsYAMLAdvanced.anySet() {
-				opts, err := resolveAdvancedOpts(t.listenerOptsYAMLAdvanced, t.Listen, fmt.Sprintf("targets[%d]", i), false)
+				opts, err := resolveAdvancedOpts(t.listenerOptsYAMLAdvanced, t.Listen, fmt.Sprintf("targets[%d]", i), "native")
 				if err != nil {
 					return nil, "", nil, err
 				}
@@ -1249,8 +1286,12 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 	if len(cfg.Agent.RDPListeners) > 0 {
 		_ = set("CURLIX_AGENT_RDP_LISTENERS", marshalRDPListeners(cfg), "agent.rdpListeners") // first writer
 	}
-	if len(cfg.Agent.Plugins) > 0 {
-		_ = set("CURLIX_AGENT_PLUGINS", marshalPlugins(cfg), "agent.plugins") // first writer
+	if len(cfg.Plugins)+len(cfg.Agent.Plugins) > 0 {
+		encoded, err := marshalPlugins(cfg)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		_ = set("CURLIX_AGENT_PLUGINS", encoded, "plugins") // first writer
 	}
 	if cfg.Agent.Auth != nil {
 		auth, err := marshalAuth(cfg)
@@ -1263,6 +1304,9 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 	// both entities and ignored, ner.threads < 1, or ner settings
 	// without ner.enabled are startup errors, never silently dropped.
 	if err := validateMaskYAML(cfg, set); err != nil {
+		return nil, "", nil, err
+	}
+	if err := translateTrustTelemetryReload(cfg, values, set); err != nil {
 		return nil, "", nil, err
 	}
 	// env: escape hatch (env-name map inside nested schema).
@@ -1500,7 +1544,7 @@ func marshalHTTPListeners(cfg nestedConfig) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		opts, err := resolveAdvancedOpts(l.listenerOptsYAMLAdvanced, l.Listen, src, true)
+		opts, err := resolveAdvancedOpts(l.listenerOptsYAMLAdvanced, l.Listen, src, "http")
 		if err != nil {
 			return "", err
 		}
@@ -1752,22 +1796,23 @@ func marshalMCPListeners(cfg nestedConfig) (string, error) {
 		Name   string `json:"name"`
 		Listen string `json:"listen"`
 		listeneropts.Options
-		Upstream                   string   `json:"upstream"`
-		UpstreamToken              string   `json:"upstreamToken,omitempty"`
-		Callers                    []caller `json:"callers"`
-		Tools                      []tool   `json:"tools,omitempty"`
-		DefaultAction              string   `json:"defaultAction,omitempty"`
-		Analyzer                   analyzer `json:"analyzer,omitempty"`
-		Masking                    masking  `json:"masking,omitempty"`
-		ApproverToken              string   `json:"approverToken,omitempty"`
-		Slack                      *slack   `json:"slack,omitempty"`
-		Teams                      *teams   `json:"teams,omitempty"`
-		ApprovalTTL                string   `json:"approvalTtl,omitempty"`
-		MaxPending                 int      `json:"maxPending,omitempty"`
-		MaxRequestBytes            int64    `json:"maxRequestBytes,omitempty"`
-		MaxResponseBytes           int64    `json:"maxResponseBytes,omitempty"`
-		UpstreamTimeout            string   `json:"upstreamTimeout,omitempty"`
-		UpstreamInsecureSkipVerify bool     `json:"upstreamInsecureSkipVerify,omitempty"`
+		Upstream                   string              `json:"upstream"`
+		UpstreamToken              string              `json:"upstreamToken,omitempty"`
+		Callers                    []caller            `json:"callers"`
+		Tools                      []tool              `json:"tools,omitempty"`
+		DefaultAction              string              `json:"defaultAction,omitempty"`
+		RulePolicy                 *safetyrules.Policy `json:"rulePolicy,omitempty"`
+		Analyzer                   analyzer            `json:"analyzer,omitempty"`
+		Masking                    masking             `json:"masking,omitempty"`
+		ApproverToken              string              `json:"approverToken,omitempty"`
+		Slack                      *slack              `json:"slack,omitempty"`
+		Teams                      *teams              `json:"teams,omitempty"`
+		ApprovalTTL                string              `json:"approvalTtl,omitempty"`
+		MaxPending                 int                 `json:"maxPending,omitempty"`
+		MaxRequestBytes            int64               `json:"maxRequestBytes,omitempty"`
+		MaxResponseBytes           int64               `json:"maxResponseBytes,omitempty"`
+		UpstreamTimeout            string              `json:"upstreamTimeout,omitempty"`
+		UpstreamInsecureSkipVerify bool                `json:"upstreamInsecureSkipVerify,omitempty"`
 	}
 	out := make([]listener, 0, len(cfg.Agent.MCPListeners))
 	for i, l := range cfg.Agent.MCPListeners {
@@ -1784,7 +1829,7 @@ func marshalMCPListeners(cfg nestedConfig) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		opts, err := resolveAdvancedOpts(l.listenerOptsYAMLAdvanced, l.Listen, src, true)
+		opts, err := resolveAdvancedOpts(l.listenerOptsYAMLAdvanced, l.Listen, src, "mcp")
 		if err != nil {
 			return "", err
 		}
@@ -1826,6 +1871,13 @@ func marshalMCPListeners(cfg nestedConfig) (string, error) {
 		}
 		for _, t := range l.Tools {
 			entry.Tools = append(entry.Tools, tool{Name: t.Name, Action: t.Action})
+		}
+		if l.RulePolicy != nil {
+			pol, err := rulePolicyYAML(l.RulePolicy.Mode, l.RulePolicy.Rules, src+".rulePolicy")
+			if err != nil {
+				return "", err
+			}
+			entry.RulePolicy = &pol
 		}
 		if l.Slack != nil {
 			botToken, err := resolve(l.Slack.BotToken, src+".slack.botToken")
@@ -1941,7 +1993,8 @@ func marshalPolicy(cfg nestedConfig) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if pol.HasHoldFor(safetyrules.TypeTable, safetyrules.TypePII, safetyrules.TypeMetadata) &&
+	if pol.HasHoldFor(safetyrules.TypeTable, safetyrules.TypePII, safetyrules.TypeMetadata,
+		safetyrules.TypeMCPTool, safetyrules.TypeSSHCommand, safetyrules.TypeKubernetes) &&
 		((g.ApproverToken == nil && g.Slack == nil) || g.ApproverListen == "") {
 		return "", fmt.Errorf("policy.rules: a hold Safety Rule needs policy.approver_token (or policy.slack) and policy.approver_listen so a human can decide")
 	}
@@ -1994,7 +2047,8 @@ func marshalStatementGate(cfg nestedConfig) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if pol.HasHoldFor(safetyrules.TypeTable, safetyrules.TypePII, safetyrules.TypeMetadata) &&
+	if pol.HasHoldFor(safetyrules.TypeTable, safetyrules.TypePII, safetyrules.TypeMetadata,
+		safetyrules.TypeMCPTool, safetyrules.TypeSSHCommand, safetyrules.TypeKubernetes) &&
 		((g.ApproverToken == nil && g.Slack == nil) || g.ApproverListen == "") {
 		return "", fmt.Errorf("agent.statementGate.rules: a hold Safety Rule needs approverToken (or slack) and approverListen so a human can decide")
 	}
@@ -2370,7 +2424,7 @@ func Doctor(role string) []Check {
 			{"grpc listeners", "CURLIX_AGENT_GRPC_LISTENERS", "agent.grpcListeners"},
 			{"ssh listeners", "CURLIX_AGENT_SSH_LISTENERS", "agent.sshListeners"},
 			{"rdp listeners", "CURLIX_AGENT_RDP_LISTENERS", "agent.rdpListeners"},
-			{"wasm plugins", "CURLIX_AGENT_PLUGINS", "agent.plugins"},
+			{"plugins", "CURLIX_AGENT_PLUGINS", "plugins"},
 		} {
 			raw := LookupEnv(item.key)
 			if raw == "" {
@@ -2380,6 +2434,8 @@ func Doctor(role string) []Check {
 				Name   string `json:"name"`
 				Listen string `json:"listen"`
 				Path   string `json:"path"`
+				Module string `json:"module"`
+				URL    string `json:"url"`
 			}
 			if err := json.Unmarshal([]byte(raw), &listeners); err != nil {
 				add(item.label, "error", item.yaml+" does not parse: "+err.Error())
@@ -2390,6 +2446,12 @@ func Doctor(role string) []Check {
 				where := l.Listen
 				if where == "" {
 					where = l.Path
+				}
+				if where == "" {
+					where = l.Module
+				}
+				if where == "" {
+					where = l.URL
 				}
 				names = append(names, l.Name+" on "+where)
 			}

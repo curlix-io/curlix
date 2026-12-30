@@ -161,11 +161,17 @@ func runGateway(args []string) int {
 		printConfigError(err)
 		return 2
 	}
+	if err := validateLiveConfig(); err != nil {
+		fmt.Fprintf(stderr, "curlix gateway: %v\n", err)
+		return 2
+	}
 	if *validate {
 		return printChecks(config.RoleGateway)
 	}
 	cfg := config.LoadGateway()
-	logger := skylog.New(stderr, "curlix", skylog.ParseLevel(cfg.LogLevel))
+	levelVar := &slog.LevelVar{}
+	levelVar.Set(skylog.ParseLevel(cfg.LogLevel))
+	logger := skylog.NewDynamic(stderr, "curlix", levelVar)
 
 	gw := gateway.New(logger)
 	gw.SetRequireOrgID(cfg.RequireOrgID)
@@ -204,6 +210,9 @@ func runGateway(args []string) int {
 
 	ctx, stop := notifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if err := startLiveConfigFn(ctx, config.RoleGateway, logger, logger, levelVar); err != nil {
+		return gatewayFail(logger, err.Error())
+	}
 
 	// Agent/query dispatch listeners (bearer, mTLS, enroll) + optional
 	// SNI mux run in this same process, enabled only when their
