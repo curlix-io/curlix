@@ -167,6 +167,7 @@ func unionNormalized(a, b []string, norm func(string) string) []string {
 type appliedState struct {
 	effective Effective
 	version   string
+	central   *CentralConfig
 }
 
 var applied atomic.Pointer[appliedState]
@@ -339,7 +340,7 @@ func (c *Client) applyConfig(cfg *CentralConfig) {
 		c.logger().Warn("fleet: ignoring invalid central config, keeping last good", "error", err)
 		return
 	}
-	SetApplied(MergeTightenOnly(c.Floor, *cfg), cfg.Version)
+	SetAppliedCentral(MergeTightenOnly(c.Floor, *cfg), *cfg)
 	c.appliedVer = cfg.Version
 	c.logger().Info("fleet: applied central config", "config_version", cfg.Version)
 }

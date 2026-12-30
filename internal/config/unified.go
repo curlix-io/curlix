@@ -1287,6 +1287,9 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 				"secret value for %s is stored inline under env: in the YAML config; prefer an {env:}/{file:} reference", k))
 		}
 	}
+	if w := onePlaceWarning(cfg); w != "" {
+		warnings = append(warnings, w)
+	}
 	return values, role, warnings, nil
 }
 

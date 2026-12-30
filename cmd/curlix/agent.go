@@ -221,9 +221,14 @@ func runAgentMode(args []string, sidecar bool) int {
 	mode := fs.String("mode", "", "listener | tunnel (overrides env/YAML)")
 	maskMode := fs.String("mask-mode", "", "strict | best-effort | off (overrides env/YAML)")
 	validate := fs.Bool("validate", false, "validate configuration and exit")
+	printEffective := fs.Bool("print-effective-config", false, "print local YAML vs central vs merged config (secrets redacted) and exit; Sidecar only")
+	centralConfig := fs.String("central-config", "", "central config JSON file to preview with --print-effective-config")
 	logLevel := fs.String("log-level", "", "debug | info | warn | error (overrides env/YAML)")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if *printEffective {
+		return runPrintEffectiveConfig(sidecar, *configPath, *centralConfig)
 	}
 	if help {
 		if sidecar {
