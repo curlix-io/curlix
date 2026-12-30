@@ -59,6 +59,11 @@ type Identity struct {
 	Email   string
 	Groups  []string
 	Issuer  string
+	// EmailVerified / HostedDomain carry the email_verified and hd
+	// claims (Google ID tokens set both). Absent claims leave them
+	// false/empty; consumers that require them fail closed.
+	EmailVerified bool
+	HostedDomain  string
 }
 
 // HasAnyGroup reports whether the identity is in any of groups.
@@ -159,6 +164,11 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Identity, error) {
 	}
 	id := Identity{Subject: sub, Issuer: iss, Groups: stringList(claims[claim])}
 	id.Email, _ = claims["email"].(string)
+	id.EmailVerified, _ = claims["email_verified"].(bool)
+	if s, ok := claims["email_verified"].(string); ok && s == "true" {
+		id.EmailVerified = true
+	}
+	id.HostedDomain, _ = claims["hd"].(string)
 	if !id.HasAnyGroup(v.cfg.Groups) {
 		return Identity{}, errors.New("identity: subject is not in a required group")
 	}

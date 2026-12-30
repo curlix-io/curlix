@@ -5,9 +5,15 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/curlix-io/curlix/internal/identity"
 	"github.com/curlix-io/curlix/internal/listeneropts"
+	"github.com/curlix-io/curlix/internal/safetyrules"
 	"gopkg.in/yaml.v3"
 )
+
+// safetyrulesPolicy aliases safetyrules.Policy for the override
+// resolver signature.
+type safetyrulesPolicy = safetyrules.Policy
 
 // ListenerOptionsEnvKey carries per-listener options for the native
 // database and Kubernetes listeners as JSON keyed by listener name
@@ -104,21 +110,43 @@ func (c *callerTokenRef) resolve(source string) (string, error) {
 // of the per-listener knobs, shared by agent.httpListeners,
 // agent.mcpListeners, and agent.sshListeners.
 type listenerOptsYAMLAdvanced struct {
-	MaxConns          *int                       `yaml:"maxConns"`
-	IdleTimeout       string                     `yaml:"idleTimeout"`
-	Network           string                     `yaml:"network"`
-	DownstreamTLS     *downstreamTLSYAMLAdvanced `yaml:"downstreamTls"`
-	IdentityHeader    string                     `yaml:"identityHeader"`
-	CallerTokenHeader string                     `yaml:"callerTokenHeader"`
-	PassthroughUsers  []string                   `yaml:"passthroughUsers"`
+	MaxConns          *int                        `yaml:"maxConns"`
+	IdleTimeout       string                      `yaml:"idleTimeout"`
+	Network           string                      `yaml:"network"`
+	DownstreamTLS     *downstreamTLSYAMLAdvanced  `yaml:"downstreamTls"`
+	IdentityHeader    string                      `yaml:"identityHeader"`
+	CallerTokenHeader string                      `yaml:"callerTokenHeader"`
+	PassthroughUsers  []string                    `yaml:"passthroughUsers"`
+	Labels            map[string]string           `yaml:"labels"`
+	CredentialPool    *credentialPoolYAML         `yaml:"credentialPool"`
+	GoogleIdentity    *googleIdentityYAMLAdvanced `yaml:"googleIdentity"`
+	PolicyOverride    *policyOverrideYAML         `yaml:"policyOverride"`
+	MaskOverride      *maskOverrideYAML           `yaml:"maskOverride"`
 }
 
 func (a listenerOptsYAMLAdvanced) resolve(source string) (listeneropts.Options, error) {
 	opts := listeneropts.Options{
 		MaxConns: a.MaxConns, IdleTimeout: a.IdleTimeout, Network: a.Network,
 		IdentityHeader: a.IdentityHeader, CallerTokenHeader: a.CallerTokenHeader,
-		PassthroughUsers: a.PassthroughUsers,
+		PassthroughUsers: a.PassthroughUsers, Labels: a.Labels,
+		MaskOverride: a.MaskOverride.resolve(),
 	}
+	pool, err := a.CredentialPool.resolve(source + ".credentialPool")
+	if err != nil {
+		return opts, err
+	}
+	opts.CredentialPool = pool
+	if a.GoogleIdentity != nil {
+		opts.GoogleIdentity = &identity.GoogleConfig{
+			Audience: a.GoogleIdentity.Audience, AllowedDomains: a.GoogleIdentity.AllowedDomains,
+			Caller: a.GoogleIdentity.Caller, JWKSURL: a.GoogleIdentity.JWKSURL,
+		}
+	}
+	pol, err := a.PolicyOverride.resolve(source + ".policyOverride")
+	if err != nil {
+		return opts, err
+	}
+	opts.PolicyOverride = pol
 	if a.DownstreamTLS != nil {
 		tls, err := resolveDownstreamTLS(a.DownstreamTLS.Cert, a.DownstreamTLS.Key,
 			a.DownstreamTLS.CertFile, a.DownstreamTLS.KeyFile, source+".downstreamTls")
@@ -164,15 +192,26 @@ func parseListenerOptions(raw string) (map[string]listeneropts.Options, error) {
 }
 
 // resolveAdvancedOpts resolves and validates advanced-schema listener
-// knobs. Identity knobs are HTTP-shaped only; downstream TLS does not
-// apply to SSH (already encrypted).
-func resolveAdvancedOpts(a listenerOptsYAMLAdvanced, listen, src string, httpShaped bool) (listeneropts.Options, error) {
+// knobs for one listener kind ("http", "mcp", "ssh", or "native"
+// for database/Kubernetes targets). Identity/google/mask knobs are
+// HTTP-shaped only; credential pools are http/mcp/ssh only.
+func resolveAdvancedOpts(a listenerOptsYAMLAdvanced, listen, src, kind string) (listeneropts.Options, error) {
 	opts, err := a.resolve(src)
 	if err != nil {
 		return opts, err
 	}
+	httpShaped := kind == "http" || kind == "mcp"
 	if !httpShaped && (opts.IdentityHeader != "" || opts.CallerTokenHeader != "" || len(opts.PassthroughUsers) > 0) {
 		return opts, fmt.Errorf("%s: identityHeader/callerTokenHeader/passthroughUsers apply to http/mcp listeners only", src)
+	}
+	if !httpShaped && opts.GoogleIdentity != nil {
+		return opts, fmt.Errorf("%s: googleIdentity applies to http/mcp listeners only", src)
+	}
+	if !httpShaped && opts.MaskOverride != nil {
+		return opts, fmt.Errorf("%s: maskOverride applies to http/mcp listeners only", src)
+	}
+	if kind == "native" && opts.CredentialPool != nil {
+		return opts, fmt.Errorf("%s: credentialPool applies to http/mcp/ssh listeners only (database/Kubernetes upstream identity is per-session, never pooled)", src)
 	}
 	if err := opts.Validate(listen); err != nil {
 		return opts, fmt.Errorf("%s: %w", src, err)
@@ -183,5 +222,92 @@ func resolveAdvancedOpts(a listenerOptsYAMLAdvanced, listen, src string, httpSha
 func (a listenerOptsYAMLAdvanced) anySet() bool {
 	return a.MaxConns != nil || a.IdleTimeout != "" || a.Network != "" ||
 		a.DownstreamTLS != nil || a.IdentityHeader != "" ||
-		a.CallerTokenHeader != "" || len(a.PassthroughUsers) > 0
+		a.CallerTokenHeader != "" || len(a.PassthroughUsers) > 0 ||
+		len(a.Labels) > 0 || a.CredentialPool != nil || a.GoogleIdentity != nil ||
+		a.PolicyOverride != nil || a.MaskOverride != nil
+}
+
+// --- Per-listener extensions: labels, credential pools, Google
+// identity, policy/mask overrides. Simple schema is snake_case,
+// advanced camelCase; both resolve to listeneropts.Options.
+// Secrets are secret references only, never inline values.
+
+type poolCredentialYAML struct {
+	Name     string     `yaml:"name"`
+	Token    *secretRef `yaml:"token"`
+	Username string     `yaml:"username"`
+	Password *secretRef `yaml:"password"`
+}
+
+type credentialPoolYAML struct {
+	Strategy    string               `yaml:"strategy"`
+	Cooldown    string               `yaml:"cooldown"`
+	Credentials []poolCredentialYAML `yaml:"credentials"`
+}
+
+func (p *credentialPoolYAML) resolve(source string) (*listeneropts.PoolConfig, error) {
+	if p == nil {
+		return nil, nil
+	}
+	out := &listeneropts.PoolConfig{Strategy: p.Strategy, Cooldown: p.Cooldown}
+	for i, c := range p.Credentials {
+		token, err := resolveRef(c.Token, fmt.Sprintf("%s.credentials[%d].token", source, i))
+		if err != nil {
+			return nil, err
+		}
+		password, err := resolveRef(c.Password, fmt.Sprintf("%s.credentials[%d].password", source, i))
+		if err != nil {
+			return nil, err
+		}
+		out.Credentials = append(out.Credentials, listeneropts.PoolCredential{
+			Name: c.Name, Token: token, Username: c.Username, Password: password,
+		})
+	}
+	if err := out.Validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w", source, err)
+	}
+	return out, nil
+}
+
+type googleIdentityYAML struct {
+	Audience       string   `yaml:"audience"`
+	AllowedDomains []string `yaml:"allowed_domains"`
+	Caller         string   `yaml:"caller"`
+	JWKSURL        string   `yaml:"jwks_url"`
+}
+
+type googleIdentityYAMLAdvanced struct {
+	Audience       string   `yaml:"audience"`
+	AllowedDomains []string `yaml:"allowedDomains"`
+	Caller         string   `yaml:"caller"`
+	JWKSURL        string   `yaml:"jwksUrl"`
+}
+
+type policyOverrideYAML struct {
+	Mode  string           `yaml:"mode"`
+	Rules []policyRuleYAML `yaml:"rules"`
+}
+
+func (p *policyOverrideYAML) resolve(source string) (*safetyrulesPolicy, error) {
+	if p == nil {
+		return nil, nil
+	}
+	pol, err := rulePolicyYAML(p.Mode, p.Rules, source)
+	if err != nil {
+		return nil, err
+	}
+	return &pol, nil
+}
+
+type maskOverrideYAML struct {
+	Enabled  *bool    `yaml:"enabled"`
+	Entities []string `yaml:"entities"`
+	Fields   []string `yaml:"fields"`
+}
+
+func (m *maskOverrideYAML) resolve() *listeneropts.MaskOverride {
+	if m == nil {
+		return nil
+	}
+	return &listeneropts.MaskOverride{Enabled: m.Enabled, Entities: m.Entities, Fields: m.Fields}
 }

@@ -14,12 +14,12 @@ import (
 )
 
 func TestKnownEntityCounts(t *testing.T) {
-	if len(PatternEntities) != 11 || len(NEREntities) != 3 || len(RemoteOnlyEntities) != 5 {
-		t.Fatalf("pattern=%d ner=%d remoteOnly=%d, want 11/3/5",
+	if len(PatternEntities) != 42 || len(NEREntities) != 3 || len(RemoteOnlyEntities) != 3 {
+		t.Fatalf("pattern=%d ner=%d remoteOnly=%d, want 42/3/3",
 			len(PatternEntities), len(NEREntities), len(RemoteOnlyEntities))
 	}
-	if got := len(KnownEntities()); got != 19 {
-		t.Fatalf("KnownEntities = %d, want 19", got)
+	if got := len(KnownEntities()); got != 48 {
+		t.Fatalf("KnownEntities = %d, want 48", got)
 	}
 	if len(defaultEntities) != 7 {
 		t.Fatalf("defaultEntities = %d, want 7 (wider types are opt-in)", len(defaultEntities))

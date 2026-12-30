@@ -23,8 +23,12 @@ func maskPluginSet(t *testing.T, enforced bool, hooks []string) *wasmplugin.Set 
 	if b, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build fixture: %v\n%s", err, b)
 	}
+	sum, err := wasmplugin.FileSHA256(out)
+	if err != nil {
+		t.Fatal(err)
+	}
 	set, err := wasmplugin.LoadSet(context.Background(), []wasmplugin.Config{{
-		Name: "fixture", Path: out, Hooks: hooks, Enforced: &enforced, Timeout: "5s",
+		Name: "fixture", Path: out, SHA256: sum, Hooks: hooks, Enforced: &enforced, Timeout: "5s",
 	}})
 	if err != nil {
 		t.Fatal(err)

@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/curlix-io/curlix/internal/identity"
 	"github.com/curlix-io/curlix/internal/listeneropts"
 	"github.com/curlix-io/curlix/internal/safetyrules"
 )
@@ -70,6 +71,16 @@ type simpleListener struct {
 	DownstreamTLS    *downstreamTLSYAML `yaml:"downstream_tls"`
 	IdentityHeader   string             `yaml:"identity_header"`
 	PassthroughUsers []string           `yaml:"passthrough_users"`
+	// Labels is the listener context map (audit + metadata rules).
+	Labels map[string]string `yaml:"labels"`
+	// CredentialPool rotates upstream credentials (http/mcp/ssh).
+	CredentialPool *credentialPoolYAML `yaml:"credential_pool"`
+	// GoogleIdentity enables Google ID-token caller auth (http/mcp).
+	GoogleIdentity *googleIdentityYAML `yaml:"google_identity"`
+	// PolicyOverride adds tighten-only Safety Rules for this listener.
+	PolicyOverride *policyOverrideYAML `yaml:"policy_override"`
+	// MaskOverride adds tighten-only masking (http/mcp).
+	MaskOverride *maskOverrideYAML `yaml:"mask_override"`
 }
 
 // simpleShared is the mask:/policy: state every simple listener shares.
@@ -131,13 +142,15 @@ func (l simpleListener) fieldSet() map[string]bool {
 		"client_tls_self_signed": l.ClientTLSSelfSigned != nil,
 		"client_tls_cert_file":   l.ClientTLSCertFile != "", "client_tls_key_file": l.ClientTLSKeyFile != "",
 		"identity_header": l.IdentityHeader != "", "passthrough_users": len(l.PassthroughUsers) > 0,
+		"credential_pool": l.CredentialPool != nil, "google_identity": l.GoogleIdentity != nil,
+		"mask_override": l.MaskOverride != nil,
 	}
 }
 
 var simpleAllowedFields = map[string][]string{
-	"http":       {"caller_name", "caller_token", "upstream_token", "read_only", "write_action", "allowed_paths", "blocked_paths", "deny_words", "identity_header", "passthrough_users"},
-	"mcp":        {"caller_name", "caller_token", "upstream_token", "allow_tools", "hold_tools", "block_tools", "identity_header", "passthrough_users"},
-	"ssh":        {"caller_name", "upstream_user", "upstream_password", "upstream_key_file", "upstream_host_key", "host_key_file", "caller_password", "authorized_keys", "blocked_patterns", "hold_patterns", "approver_listen"},
+	"http":       {"caller_name", "caller_token", "upstream_token", "read_only", "write_action", "allowed_paths", "blocked_paths", "deny_words", "identity_header", "passthrough_users", "credential_pool", "google_identity", "mask_override"},
+	"mcp":        {"caller_name", "caller_token", "upstream_token", "allow_tools", "hold_tools", "block_tools", "identity_header", "passthrough_users", "credential_pool", "google_identity", "mask_override"},
+	"ssh":        {"caller_name", "upstream_user", "upstream_password", "upstream_key_file", "upstream_host_key", "host_key_file", "caller_password", "authorized_keys", "blocked_patterns", "hold_patterns", "approver_listen", "credential_pool"},
 	"kubernetes": {"credential_exchange_url", "client_tls_self_signed", "client_tls_cert_file", "client_tls_key_file"},
 }
 
@@ -196,7 +209,32 @@ func (l simpleListener) listenerOptions(src, protocol string) (listeneropts.Opti
 	opts := listeneropts.Options{
 		MaxConns: l.MaxConns, IdleTimeout: l.IdleTimeout, Network: l.Network,
 		IdentityHeader: l.IdentityHeader, PassthroughUsers: l.PassthroughUsers,
+		Labels: l.Labels, MaskOverride: l.MaskOverride.resolve(),
 	}
+	pool, err := l.CredentialPool.resolve(src + ".credential_pool")
+	if err != nil {
+		return opts, err
+	}
+	opts.CredentialPool = pool
+	if l.GoogleIdentity != nil {
+		opts.GoogleIdentity = &identity.GoogleConfig{
+			Audience: l.GoogleIdentity.Audience, AllowedDomains: l.GoogleIdentity.AllowedDomains,
+			Caller: l.GoogleIdentity.Caller, JWKSURL: l.GoogleIdentity.JWKSURL,
+		}
+		// The simple schema has one caller entry; Google subjects
+		// map to it unless google_identity.caller names it.
+		if opts.GoogleIdentity.Caller == "" {
+			opts.GoogleIdentity.Caller = l.CallerName
+			if opts.GoogleIdentity.Caller == "" {
+				opts.GoogleIdentity.Caller = "caller"
+			}
+		}
+	}
+	pol, err := l.PolicyOverride.resolve(src + ".policy_override")
+	if err != nil {
+		return opts, err
+	}
+	opts.PolicyOverride = pol
 	if l.CallerToken != nil {
 		opts.CallerTokenHeader = l.CallerToken.Header
 	}
@@ -226,7 +264,9 @@ func (l simpleListener) listenerOptions(src, protocol string) (listeneropts.Opti
 func optsSet(o listeneropts.Options) bool {
 	return o.MaxConns != nil || o.IdleTimeout != "" || o.Network != "" ||
 		o.DownstreamTLS != nil || o.IdentityHeader != "" ||
-		o.CallerTokenHeader != "" || len(o.PassthroughUsers) > 0
+		o.CallerTokenHeader != "" || len(o.PassthroughUsers) > 0 ||
+		len(o.Labels) > 0 || o.CredentialPool != nil || o.GoogleIdentity != nil ||
+		o.PolicyOverride != nil || o.MaskOverride != nil
 }
 
 // mergeOpts flattens opts into a listener JSON entry (maxConns,
@@ -319,6 +359,21 @@ func translateSimpleListeners(cfg nestedConfig, set func(key, value, source stri
 		if err != nil {
 			return err
 		}
+		// Tighten-only overrides, checked against the global
+		// policy/mask at config time (and again at runtime merge).
+		effectivePolicy := sh.rulePolicy
+		if opts.PolicyOverride != nil {
+			merged, err := safetyrules.MergeTighten(sh.rulePolicy, *opts.PolicyOverride)
+			if err != nil {
+				return fmt.Errorf("%s.policy_override: %w", src, err)
+			}
+			effectivePolicy = merged
+		}
+		if opts.MaskOverride != nil {
+			if err := listeneropts.CheckMaskTighten(sh.entities, opts.MaskOverride.Entities); err != nil {
+				return fmt.Errorf("%s: %w", src, err)
+			}
+		}
 		callerName := l.CallerName
 		if callerName == "" {
 			callerName = "caller"
@@ -342,15 +397,22 @@ func translateSimpleListeners(cfg nestedConfig, set func(key, value, source stri
 				}
 			}
 		case "http", "mcp":
-			if l.CallerToken == nil {
-				return fmt.Errorf("%s: protocol %s needs caller_token ({env: NAME} or {file: /path}); no anonymous access", src, protocol)
+			if l.CallerToken == nil && l.GoogleIdentity == nil {
+				return fmt.Errorf("%s: protocol %s needs caller_token ({env: NAME} or {file: /path}) or google_identity; no anonymous access", src, protocol)
+			}
+			if l.CredentialPool != nil && l.UpstreamToken != nil {
+				return fmt.Errorf("%s: set only one of upstream_token or credential_pool", src)
 			}
 			if u, err := url.Parse(l.Upstream); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 				return fmt.Errorf("%s: upstream %q must be an http(s) URL without embedded credentials", src, l.Upstream)
 			}
-			callerToken, err := l.CallerToken.resolve(src + ".caller_token")
-			if err != nil {
-				return err
+			callerToken := ""
+			if l.CallerToken != nil {
+				var err error
+				callerToken, err = l.CallerToken.resolve(src + ".caller_token")
+				if err != nil {
+					return err
+				}
 			}
 			upstreamToken, err := resolveRef(l.UpstreamToken, src+".upstream_token")
 			if err != nil {
@@ -376,12 +438,15 @@ func translateSimpleListeners(cfg nestedConfig, set func(key, value, source stri
 			}
 			if protocol == "http" {
 				if len(sh.rulePolicy.Rules) > 0 || sh.rulePolicy.Mode == safetyrules.ModeObserve {
-					if sh.rulePolicy.HasHoldFor(safetyrules.TypeHTTPResource, safetyrules.TypeHTTPStatus,
+					if effectivePolicy.HasHoldFor(safetyrules.TypeHTTPResource, safetyrules.TypeHTTPStatus,
 						safetyrules.TypeHTTPHeader, safetyrules.TypePII, safetyrules.TypeMetadata) &&
 						sh.approverToken == "" {
-						return fmt.Errorf("%s: a hold Safety Rule in policy.rules needs policy.approver_token so a human can decide", src)
+						return fmt.Errorf("%s: a hold Safety Rule in policy.rules/policy_override needs policy.approver_token so a human can decide", src)
 					}
 					entry["rulePolicy"] = sh.rulePolicy
+				} else if effectivePolicy.HasHoldFor(safetyrules.TypeHTTPResource, safetyrules.TypeHTTPStatus,
+					safetyrules.TypeHTTPHeader, safetyrules.TypePII, safetyrules.TypeMetadata) && sh.approverToken == "" {
+					return fmt.Errorf("%s: a hold Safety Rule in policy_override needs policy.approver_token so a human can decide", src)
 				}
 				rules := map[string]any{}
 				if l.ReadOnly != nil {
@@ -411,16 +476,26 @@ func translateSimpleListeners(cfg nestedConfig, set func(key, value, source stri
 						tools = append(tools, map[string]any{"name": tool, "action": group.action})
 					}
 				}
+				if len(sh.rulePolicy.Rules) > 0 || sh.rulePolicy.Mode == safetyrules.ModeObserve {
+					entry["rulePolicy"] = sh.rulePolicy
+				}
+				if effectivePolicy.HasHoldFor(safetyrules.TypeMCPTool, safetyrules.TypeMetadata, safetyrules.TypePII) &&
+					sh.approverToken == "" {
+					return fmt.Errorf("%s: a hold Safety Rule in policy.rules/policy_override needs policy.approver_token so a human can decide", src)
+				}
 				entry["tools"] = tools
 				entry["defaultAction"] = "block"
 				mcpList = append(mcpList, entry)
 			}
 		case "ssh":
-			if l.UpstreamUser == "" {
-				return fmt.Errorf("%s: protocol ssh needs upstream_user", src)
+			if l.CredentialPool != nil && (l.UpstreamUser != "" || l.UpstreamPassword != nil) {
+				return fmt.Errorf("%s: set only one of upstream_user/upstream_password or credential_pool", src)
 			}
-			if l.UpstreamPassword == nil && l.UpstreamKeyFile == "" {
-				return fmt.Errorf("%s: protocol ssh needs upstream_password ({env:}/{file:}) or upstream_key_file", src)
+			if l.CredentialPool == nil && l.UpstreamUser == "" {
+				return fmt.Errorf("%s: protocol ssh needs upstream_user (or credential_pool)", src)
+			}
+			if l.CredentialPool == nil && l.UpstreamPassword == nil && l.UpstreamKeyFile == "" {
+				return fmt.Errorf("%s: protocol ssh needs upstream_password ({env:}/{file:}), upstream_key_file, or credential_pool", src)
 			}
 			if l.UpstreamHostKey == "" {
 				return fmt.Errorf("%s: protocol ssh needs upstream_host_key (pinned OpenSSH host key line); no unverified upstream", src)
@@ -428,7 +503,8 @@ func translateSimpleListeners(cfg nestedConfig, set func(key, value, source stri
 			if l.CallerPassword == nil && len(l.AuthorizedKeys) == 0 {
 				return fmt.Errorf("%s: protocol ssh needs caller_password ({env:}/{file:}) or authorized_keys; no anonymous access", src)
 			}
-			needsGate := len(l.HoldPatterns) > 0 || sh.holdAt != nil
+			needsGate := len(l.HoldPatterns) > 0 || sh.holdAt != nil ||
+				effectivePolicy.HasHoldFor(safetyrules.TypeSSHCommand, safetyrules.TypeMetadata, safetyrules.TypePII)
 			if needsGate && (sh.approverToken == "" || l.ApproverListen == "") {
 				return fmt.Errorf("%s: held SSH commands need policy.approver_token and this listener's approver_listen (its own port, e.g. 127.0.0.1:18092)", src)
 			}
@@ -467,6 +543,9 @@ func translateSimpleListeners(cfg nestedConfig, set func(key, value, source stri
 			}
 			if l.HostKeyFile != "" {
 				entry["hostKeyFile"] = l.HostKeyFile
+			}
+			if len(sh.rulePolicy.Rules) > 0 || sh.rulePolicy.Mode == safetyrules.ModeObserve {
+				entry["rulePolicy"] = sh.rulePolicy
 			}
 			if len(l.BlockedPatterns) > 0 {
 				entry["blockedPatterns"] = l.BlockedPatterns

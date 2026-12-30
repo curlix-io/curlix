@@ -47,6 +47,7 @@ import (
 	"github.com/curlix-io/curlix/internal/analyzer"
 	"github.com/curlix-io/curlix/internal/listeneropts"
 	"github.com/curlix-io/curlix/internal/recording"
+	"github.com/curlix-io/curlix/internal/safetyrules"
 	"github.com/curlix-io/curlix/internal/statementgate"
 	"github.com/curlix-io/curlix/internal/wasmplugin"
 )
@@ -84,6 +85,10 @@ type Config struct {
 	// SafetyRules: regex lists matched against each command.
 	BlockedPatterns []string `json:"blockedPatterns,omitempty"`
 	HoldPatterns    []string `json:"holdPatterns,omitempty"`
+	// RulePolicy is the global typed Safety Rule policy;
+	// ssh_command and metadata rules judge every command, merged
+	// with this listener's tighten-only policyOverride.
+	RulePolicy safetyrules.Policy `json:"rulePolicy,omitempty"`
 	// Analyzer thresholds (1..100); zero disables.
 	HoldAt  int `json:"holdAt,omitempty"`
 	BlockAt int `json:"blockAt,omitempty"`
@@ -125,7 +130,14 @@ func (c Config) maxSessions() int {
 }
 
 func (c Config) needsGate() bool {
-	return len(c.HoldPatterns) > 0 || c.HoldAt > 0
+	return len(c.HoldPatterns) > 0 || c.HoldAt > 0 || !c.EffectivePolicy().Empty()
+}
+
+// EffectivePolicy is the global rule policy merged with this
+// listener's tighten-only override.
+func (c Config) EffectivePolicy() safetyrules.Policy {
+	effective, _ := c.Options.EffectivePolicy(c.RulePolicy) // validated
+	return effective
 }
 
 // Validate checks one listener config; problems are startup errors.
@@ -142,16 +154,32 @@ func (c Config) Validate() error {
 	if c.IdentityHeader != "" || c.CallerTokenHeader != "" || len(c.PassthroughUsers) > 0 {
 		return fmt.Errorf("ssh listener %q identityHeader/callerTokenHeader/passthroughUsers apply to http/mcp listeners only", c.Name)
 	}
+	if c.GoogleIdentity != nil || c.MaskOverride != nil {
+		return fmt.Errorf("ssh listener %q google_identity/mask_override apply to http/mcp listeners only", c.Name)
+	}
+	if _, err := c.Options.EffectivePolicy(c.RulePolicy); err != nil {
+		return fmt.Errorf("ssh listener %q: %w", c.Name, err)
+	}
+	if c.CredentialPool != nil {
+		if c.UpstreamUser != "" || c.UpstreamPassword != "" {
+			return fmt.Errorf("ssh listener %q: set only one of upstreamUser/upstreamPassword or credentialPool", c.Name)
+		}
+		for _, cred := range c.CredentialPool.Credentials {
+			if cred.Username == "" || cred.Password == "" {
+				return fmt.Errorf("ssh listener %q credential_pool credential %q needs username and password", c.Name, cred.Name)
+			}
+		}
+	}
 	if err := c.Options.Validate(c.Listen); err != nil {
 		return fmt.Errorf("ssh listener %q: %w", c.Name, err)
 	}
 	if strings.TrimSpace(c.Upstream) == "" {
 		return fmt.Errorf("ssh listener %q upstream is required", c.Name)
 	}
-	if strings.TrimSpace(c.UpstreamUser) == "" {
+	if c.CredentialPool == nil && strings.TrimSpace(c.UpstreamUser) == "" {
 		return fmt.Errorf("ssh listener %q upstreamUser is required", c.Name)
 	}
-	if c.UpstreamPassword == "" && c.UpstreamKeyFile == "" {
+	if c.CredentialPool == nil && c.UpstreamPassword == "" && c.UpstreamKeyFile == "" {
 		return fmt.Errorf("ssh listener %q needs upstreamPassword or upstreamKeyFile", c.Name)
 	}
 	if c.UpstreamHostKey == "" && !c.UpstreamInsecureSkipVerify {
@@ -187,10 +215,16 @@ func (c Config) Validate() error {
 		return fmt.Errorf("ssh listener %q holdAt/blockAt must be 1..100 with holdAt below blockAt", c.Name)
 	}
 	if c.needsGate() {
+		pol := c.EffectivePolicy()
 		gateCfg := statementgate.Config{
 			HoldAt: c.HoldAt, BlockAt: c.BlockAt, ApproverToken: c.ApproverToken,
 			ApproverListen: c.ApproverListen, ApprovalTTL: c.ApprovalTTL,
 			MaxPending: c.MaxPending, AllowForceOnly: true,
+			Mode: pol.Mode, Rules: pol.Rules,
+			// Deny/observe-only rules need no approver; Validate
+			// still rejects hold rules/thresholds without one.
+			ForceOnlyNoApprover: c.ApproverToken == "" && c.HoldAt == 0 && len(c.HoldPatterns) == 0 &&
+				!pol.HasHoldFor(safetyrules.TypeSSHCommand, safetyrules.TypeMetadata, safetyrules.TypePII),
 		}
 		if err := gateCfg.Validate(); err != nil {
 			return fmt.Errorf("ssh listener %q: %w", c.Name, err)
@@ -246,6 +280,8 @@ type Server struct {
 
 	serverCfg   *ssh.ServerConfig
 	clientCfg   *ssh.ClientConfig
+	pool        *listeneropts.Pool
+	keySigner   ssh.Signer
 	dialTimeout time.Duration
 	blocked     []*regexp.Regexp
 	held        []*regexp.Regexp
@@ -314,12 +350,19 @@ func New(cfg Config, opts Options) (*Server, error) {
 		return nil, err
 	}
 	s.clientCfg = clientCfg
+	if cfg.CredentialPool != nil {
+		// Validate() above already accepted the pool config.
+		s.pool, _ = listeneropts.NewPool(*cfg.CredentialPool, nil)
+	}
 	if cfg.needsGate() || opts.Plugins != nil {
+		pol := cfg.EffectivePolicy()
 		gate, err := statementgate.New(statementgate.Config{
 			HoldAt: cfg.HoldAt, BlockAt: cfg.BlockAt,
 			ApproverToken: cfg.ApproverToken, ApproverListen: cfg.ApproverListen,
 			ApprovalTTL: cfg.ApprovalTTL, MaxPending: cfg.MaxPending,
-			AllowForceOnly: true,
+			AllowForceOnly: true, Mode: pol.Mode, Rules: pol.Rules,
+			ForceOnlyNoApprover: cfg.ApproverToken == "" && cfg.HoldAt == 0 && len(cfg.HoldPatterns) == 0 &&
+				!pol.HasHoldFor(safetyrules.TypeSSHCommand, safetyrules.TypeMetadata, safetyrules.TypePII),
 		}, audit, nil)
 		// When only plugins are configured and no approver exists,
 		// gate construction fails and s.gate stays nil: a plugin
@@ -327,6 +370,9 @@ func New(cfg Config, opts Options) (*Server, error) {
 		// hold patterns/thresholds are configured, Validate has
 		// already enforced the approver, so construction succeeds.
 		if err == nil {
+			if len(cfg.Labels) > 0 {
+				gate, _ = gate.WithListener(nil, cfg.Labels, statementgate.Config{})
+			}
 			s.gate = gate
 		}
 	}
@@ -372,6 +418,7 @@ func (s *Server) upstreamClientConfig() (*ssh.ClientConfig, error) {
 		if err != nil {
 			return nil, fmt.Errorf("ssh listener %q upstream key: %w", s.cfg.Name, err)
 		}
+		s.keySigner = signer
 		methods = append(methods, ssh.PublicKeys(signer))
 	}
 	var hostKeyCallback ssh.HostKeyCallback
@@ -544,14 +591,40 @@ func (s *Server) handleConn(ctx context.Context, nConn net.Conn) {
 	s.audit.Info("ssh session start", "event", "ssh_proxy", "listener", s.cfg.Name,
 		"caller", caller, "remote", sconn.RemoteAddr().String(), "decision", "allow")
 
-	upstream, err := s.dialUpstream(s.cfg.Upstream, s.clientCfg)
+	clientCfg := s.clientCfg
+	poolCred := ""
+	if s.pool != nil {
+		cred, err := s.pool.Next()
+		if err != nil {
+			s.audit.Error("ssh credential pool unavailable", "event", "ssh_proxy",
+				"listener", s.cfg.Name, "caller", caller, "decision", "deny_credential_pool")
+			s.record(sessionID, caller, "session", "deny_credential_pool", 0, "credential pool unavailable")
+			sconn.Close()
+			return
+		}
+		poolCred = cred.Name
+		clone := *s.clientCfg
+		clone.User = cred.Username
+		clone.Auth = []ssh.AuthMethod{ssh.Password(cred.Password)}
+		if s.keySigner != nil {
+			clone.Auth = append(clone.Auth, ssh.PublicKeys(s.keySigner))
+		}
+		clientCfg = &clone
+	}
+	upstream, err := s.dialUpstream(s.cfg.Upstream, clientCfg)
 	if err != nil {
+		if poolCred != "" {
+			s.pool.MarkFailure(poolCred)
+		}
 		s.audit.Error("ssh upstream dial failed", "event", "ssh_proxy",
 			"listener", s.cfg.Name, "caller", caller, "decision", "deny_upstream",
 			"error", err.Error())
 		s.record(sessionID, caller, "session", "deny_upstream", 0, "upstream dial failed")
 		sconn.Close()
 		return
+	}
+	if poolCred != "" {
+		s.pool.MarkSuccess(poolCred)
 	}
 	defer upstream.Close()
 	go ssh.DiscardRequests(reqs)
@@ -652,49 +725,62 @@ func (s *Server) decide(ctx context.Context, caller, command string) (analyzer.A
 }
 
 // authorize runs the full policy for one command: nil means it may
-// execute (allowed, or held then approved).
+// execute (allowed, or held then approved). Typed Safety Rules
+// (ssh_command/metadata, global + tighten-only override) judge in
+// the gate alongside patterns/thresholds/plugins: deny blocks,
+// hold waits for the approver, observe audits would-deny/would-hold
+// and forwards.
 func (s *Server) authorize(ctx context.Context, sessionID, caller, command string) error {
 	action, risk, reason := s.decide(ctx, caller, command)
 	hash := statementgate.HashBytes([]byte(command))
-	switch action {
-	case analyzer.ActionBlock:
+	if action == analyzer.ActionBlock {
 		s.auditDecision(caller, hash, risk, "block", reason)
 		s.record(sessionID, caller, "exec", "block", risk.Score, "command blocked sha256:"+hash)
 		return fmt.Errorf("command blocked by policy")
-	case analyzer.ActionHold:
-		if s.gate == nil {
-			s.auditDecision(caller, hash, risk, "deny_hold_unavailable", reason)
-			s.record(sessionID, caller, "exec", "deny_hold_unavailable", risk.Score, "hold unavailable sha256:"+hash)
-			return fmt.Errorf("command held but no approver is configured")
+	}
+	if s.gate != nil {
+		if action == analyzer.ActionHold {
+			s.auditDecision(caller, hash, risk, "hold", reason)
 		}
-		s.auditDecision(caller, hash, risk, "hold", reason)
 		err := s.gate.CheckRequest(ctx, statementgate.Request{
 			Protocol: "ssh", Summary: "ssh exec sha256:" + hash,
-			Hash: hash, Risk: risk, Force: analyzer.ActionHold,
+			Hash: hash, Risk: risk, Force: action,
+			RuleContext: safetyrules.Context{Command: command},
+			Labels:      s.cfg.Labels,
+			Metadata:    map[string]string{"caller": caller, "listener": s.cfg.Name},
 		})
 		if err != nil {
-			s.record(sessionID, caller, "exec", "block", risk.Score, "held command not approved sha256:"+hash)
+			s.auditDecision(caller, hash, risk, "block", reason)
+			s.record(sessionID, caller, "exec", "block", risk.Score, "command not approved sha256:"+hash)
 			return err
 		}
-		s.auditDecision(caller, hash, risk, "approved", reason)
-		if err := s.record(sessionID, caller, "exec", "approved", risk.Score, "held command approved sha256:"+hash); err != nil {
-			return fmt.Errorf("recording unavailable: %w", err)
+		decision := "allow"
+		if action == analyzer.ActionHold {
+			decision = "approved"
 		}
-		return nil
-	default:
-		s.auditDecision(caller, hash, risk, "allow", reason)
-		if err := s.record(sessionID, caller, "exec", "allow", risk.Score, "command allowed sha256:"+hash); err != nil {
+		s.auditDecision(caller, hash, risk, decision, reason)
+		if err := s.record(sessionID, caller, "exec", decision, risk.Score, "command "+decision+" sha256:"+hash); err != nil {
 			return fmt.Errorf("recording unavailable: %w", err)
 		}
 		return nil
 	}
+	if action == analyzer.ActionHold {
+		s.auditDecision(caller, hash, risk, "deny_hold_unavailable", reason)
+		s.record(sessionID, caller, "exec", "deny_hold_unavailable", risk.Score, "hold unavailable sha256:"+hash)
+		return fmt.Errorf("command held but no approver is configured")
+	}
+	s.auditDecision(caller, hash, risk, "allow", reason)
+	if err := s.record(sessionID, caller, "exec", "allow", risk.Score, "command allowed sha256:"+hash); err != nil {
+		return fmt.Errorf("recording unavailable: %w", err)
+	}
+	return nil
 }
 
 func (s *Server) auditDecision(caller, hash string, risk analyzer.Result, decision, reason string) {
 	s.audit.Info("ssh command decision", "event", "ssh_proxy",
 		"listener", s.cfg.Name, "caller", caller, "command_hash", hash,
 		"risk_score", risk.Score, "risk_rules", risk.Rules(),
-		"decision", decision, "reason", reason)
+		"decision", decision, "reason", reason, "labels", s.cfg.Labels)
 }
 
 // record writes one recording event; nil recorder is a no-op. The

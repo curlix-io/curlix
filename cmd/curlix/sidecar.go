@@ -38,6 +38,16 @@ env vars, or CLI flags (--listen, --upstream, --db-type, --mask-mode,
   agent.httpListeners / agent.mcpListeners / agent.sshListeners;
   see docs/sidecar.md.
 
+Config file may be JSON (curlix.json, same schema); x- extension
+keys are allowed and ignored, every other unknown field is
+rejected. The file is hot-reloaded on change (validate-then-swap,
+last-good kept on error): log_level and telemetry.sample_ratio
+apply live, everything else needs a restart and is reported as an
+audit event. Optional trust: {ca_file, ca_dir} adds upstream TLS
+roots; optional telemetry: {endpoint, headers secret refs,
+sample_ratio} enables an OTLP exporter (off by default, labels
+only, never statement text). See docs/configuration.md.
+
 Optional fleet: a control_plane: block (url, enrollment_token as an
 {env:}/{file:} reference, optional name/heartbeat_seconds/config_pull)
 enrolls outbound, heartbeats, and pulls tighten-only central config;

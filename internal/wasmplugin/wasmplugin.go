@@ -1,5 +1,7 @@
-// Package wasmplugin runs operator-supplied WebAssembly plugins as
-// safety rule and masking hooks inside the agent.
+// Package wasmplugin runs operator-supplied plugins as safety rule,
+// masking, and judge hooks inside the agent: sandboxed WebAssembly
+// modules, plus HTTP/gRPC judge endpoints (remote.go) that only ever
+// receive redacted statement metadata.
 //
 // A plugin is a WASI (snapshot preview 1) module: the host writes one
 // JSON Input to its stdin and reads one JSON Output from its stdout,
@@ -18,6 +20,8 @@ package wasmplugin
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,6 +41,16 @@ type Kind string
 const (
 	KindSafetyRule Kind = "safety-rule"
 	KindMask       Kind = "mask"
+	// KindJudge is a safety evaluation by an external judge; it
+	// runs in the same path as KindSafetyRule and can only tighten.
+	KindJudge Kind = "judge"
+)
+
+// Plugin protocols.
+const (
+	ProtocolWASM = "wasm"
+	ProtocolHTTP = "http"
+	ProtocolGRPC = "grpc"
 )
 
 // Decision is a safety rule verdict.
@@ -48,25 +62,49 @@ const (
 	Block Decision = "block"
 )
 
-// Config is one agent.plugins[] entry (JSON in
+// Config is one plugins[] / agent.plugins[] entry (JSON in
 // CURLIX_AGENT_PLUGINS).
 type Config struct {
 	Name string `json:"name"`
-	// Path is the .wasm file on the agent host.
-	Path string `json:"path"`
+	// Protocol is wasm (default), http, or grpc. HTTP/gRPC plugins
+	// are judge endpoints: they receive redacted metadata only and
+	// cannot serve the mask hook (masking needs the raw value,
+	// which never leaves the agent host).
+	Protocol string `json:"protocol,omitempty"`
+	// Path / Module is the .wasm file on the agent host (wasm only;
+	// module is the canonical name, path the legacy spelling).
+	Path   string `json:"path,omitempty"`
+	Module string `json:"module,omitempty"`
+	// URL is the judge endpoint (http/grpc only): https://… or
+	// grpcs://host:port; plaintext http/grpc only on loopback.
+	// This exact endpoint is the egress allowlist.
+	URL string `json:"url,omitempty"`
+	// SHA256 is the expected hex digest of the wasm file. Required
+	// for file-loaded wasm plugins; verified before compilation.
+	SHA256 string `json:"sha256,omitempty"`
 	// Hooks lists the hook kinds this plugin serves:
-	// "safety-rule" and/or "mask". Empty means safety rule only.
+	// "safety_rule"/"safety-rule", "mask", and/or "judge". Empty
+	// means safety rule only.
 	Hooks []string `json:"hooks,omitempty"`
 	// Enforced makes plugin failure fail closed (block). Default
 	// true when omitted from YAML; JSON carries the resolved value.
 	Enforced *bool `json:"enforced,omitempty"`
+	// OnError maps a plugin error/timeout to deny (block) or hold
+	// (approval). When set it wins over Enforced; empty keeps the
+	// Enforced behavior (enforced=deny, advisory=allow+log).
+	OnError string `json:"onError,omitempty"`
+	// Token is an optional bearer token for http/grpc judges,
+	// resolved from a YAML secret ref; the env value carrying it is
+	// treated as secret and redacted from config print.
+	Token string `json:"token,omitempty"`
 	// Timeout bounds one invocation (Go duration, default 250ms,
 	// max 10s).
 	Timeout string `json:"timeout,omitempty"`
 	// MemoryPages caps plugin memory in 64KiB pages (default 256 =
-	// 16MiB, max 4096 = 256MiB).
+	// 16MiB, max 4096 = 256MiB). Wasm only.
 	MemoryPages uint32 `json:"memoryPages,omitempty"`
-	// MaxOutputBytes caps stdout (default 64KiB, max 1MiB).
+	// MaxOutputBytes caps stdout / judge response (default 64KiB,
+	// max 1MiB).
 	MaxOutputBytes int `json:"maxOutputBytes,omitempty"`
 }
 
@@ -85,17 +123,111 @@ func (c Config) EnforcedOrDefault() bool {
 	return c.Enforced == nil || *c.Enforced
 }
 
-// Serves reports whether the plugin is configured for a hook kind.
-func (c Config) Serves(kind Kind) bool {
-	if len(c.Hooks) == 0 {
-		return kind == KindSafetyRule
+// ProtocolOrDefault resolves the protocol (default wasm).
+func (c Config) ProtocolOrDefault() string {
+	if p := strings.ToLower(strings.TrimSpace(c.Protocol)); p != "" {
+		return p
 	}
+	return ProtocolWASM
+}
+
+// ModulePath resolves module/path.
+func (c Config) ModulePath() string {
+	if strings.TrimSpace(c.Module) != "" {
+		return c.Module
+	}
+	return c.Path
+}
+
+func normalizeHook(h string) (Kind, bool) {
+	switch strings.ToLower(strings.TrimSpace(h)) {
+	case "safety-rule", "safety_rule":
+		return KindSafetyRule, true
+	case "mask":
+		return KindMask, true
+	case "judge":
+		return KindJudge, true
+	}
+	return "", false
+}
+
+func (c Config) servesExplicit(kind Kind) bool {
 	for _, h := range c.Hooks {
-		if Kind(h) == kind {
+		if k, ok := normalizeHook(h); ok && k == kind {
 			return true
 		}
 	}
 	return false
+}
+
+// Serves reports whether the plugin is configured for a hook kind.
+// A judge plugin serves the safety rule path (same evaluation,
+// redacted input for remote judges).
+func (c Config) Serves(kind Kind) bool {
+	if len(c.Hooks) == 0 {
+		return kind == KindSafetyRule
+	}
+	if c.servesExplicit(kind) {
+		return true
+	}
+	return kind == KindSafetyRule && c.servesExplicit(KindJudge)
+}
+
+// OnErrorDecision resolves on_error: deny=block, hold=hold.
+func (c Config) OnErrorDecision() (Decision, bool) {
+	switch strings.ToLower(strings.TrimSpace(c.OnError)) {
+	case "deny":
+		return Block, true
+	case "hold":
+		return Hold, true
+	}
+	return "", false
+}
+
+// FailClosed reports whether a plugin failure must not allow:
+// on_error set, or enforced (the default).
+func (c Config) FailClosed() bool {
+	_, hasOnError := c.OnErrorDecision()
+	return hasOnError || c.EnforcedOrDefault()
+}
+
+// evalKind is the kind stamped on the plugin input.
+func (c Config) evalKind() Kind {
+	if c.servesExplicit(KindJudge) && !c.servesExplicit(KindSafetyRule) {
+		return KindJudge
+	}
+	return KindSafetyRule
+}
+
+// SHA256Hex is the hex SHA-256 of b (operator helper for config).
+func SHA256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// FileSHA256 is the hex SHA-256 of a file (operator helper).
+func FileSHA256(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return SHA256Hex(raw), nil
+}
+
+func (c Config) expectedSHA256() (string, bool) {
+	v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(c.SHA256), "sha256:")))
+	return v, v != ""
+}
+
+func (c Config) verifySHA256(wasm []byte) error {
+	want, ok := c.expectedSHA256()
+	if !ok {
+		return nil
+	}
+	if got := SHA256Hex(wasm); got != want {
+		return fmt.Errorf("plugin %q sha256 mismatch: file hashes to %s, config pins %s; refusing to load", c.Name, got, want)
+	}
+	return nil
 }
 
 func (c Config) timeout() (time.Duration, error) {
@@ -131,12 +263,49 @@ func (c Config) Validate() error {
 	if strings.TrimSpace(c.Name) == "" {
 		return errors.New("plugin name is required")
 	}
-	if strings.TrimSpace(c.Path) == "" {
-		return fmt.Errorf("plugin %q path is required", c.Name)
+	proto := c.ProtocolOrDefault()
+	if proto != ProtocolWASM && proto != ProtocolHTTP && proto != ProtocolGRPC {
+		return fmt.Errorf("plugin %q protocol %q must be wasm, http, or grpc", c.Name, c.Protocol)
 	}
 	for _, h := range c.Hooks {
-		if Kind(h) != KindSafetyRule && Kind(h) != KindMask {
-			return fmt.Errorf("plugin %q hook %q must be safety rule or mask", c.Name, h)
+		if _, ok := normalizeHook(h); !ok {
+			return fmt.Errorf("plugin %q hook %q must be safety_rule, mask, or judge", c.Name, h)
+		}
+	}
+	if oe := strings.ToLower(strings.TrimSpace(c.OnError)); oe != "" && oe != "deny" && oe != "hold" {
+		return fmt.Errorf("plugin %q on_error %q must be deny or hold", c.Name, c.OnError)
+	}
+	if want, ok := c.expectedSHA256(); ok {
+		if len(want) != 64 {
+			return fmt.Errorf("plugin %q sha256 must be 64 hex characters", c.Name)
+		}
+		if _, err := hex.DecodeString(want); err != nil {
+			return fmt.Errorf("plugin %q sha256 must be hex: %w", c.Name, err)
+		}
+	}
+	switch proto {
+	case ProtocolWASM:
+		if strings.TrimSpace(c.ModulePath()) == "" {
+			return fmt.Errorf("plugin %q module is required for protocol wasm", c.Name)
+		}
+		if c.Module != "" && c.Path != "" && c.Module != c.Path {
+			return fmt.Errorf("plugin %q module and path disagree; keep one", c.Name)
+		}
+		if strings.TrimSpace(c.URL) != "" || c.Token != "" {
+			return fmt.Errorf("plugin %q url/token apply to http/grpc judges, not wasm", c.Name)
+		}
+	default: // http, grpc judge
+		if strings.TrimSpace(c.URL) == "" {
+			return fmt.Errorf("plugin %q url is required for protocol %s", c.Name, proto)
+		}
+		if c.ModulePath() != "" || c.SHA256 != "" || c.MemoryPages != 0 {
+			return fmt.Errorf("plugin %q module/sha256/memoryPages apply to wasm, not %s", c.Name, proto)
+		}
+		if c.servesExplicit(KindMask) {
+			return fmt.Errorf("plugin %q: %s judges cannot serve mask (raw values never leave the agent host)", c.Name, proto)
+		}
+		if err := validateJudgeURL(proto, c.URL); err != nil {
+			return fmt.Errorf("plugin %q: %w", c.Name, err)
 		}
 	}
 	if _, err := c.timeout(); err != nil {
@@ -166,6 +335,11 @@ func ParseConfigs(raw string) ([]Config, error) {
 	for _, c := range cfgs {
 		if err := c.Validate(); err != nil {
 			return nil, err
+		}
+		if c.ProtocolOrDefault() == ProtocolWASM {
+			if _, ok := c.expectedSHA256(); !ok {
+				return nil, fmt.Errorf("plugin %q sha256 is required for wasm file %q (pin the module digest; see docs/ssh-rdp-wasm.md)", c.Name, c.ModulePath())
+			}
 		}
 		if seen[c.Name] {
 			return nil, fmt.Errorf("plugin name %q is duplicated", c.Name)
@@ -223,23 +397,38 @@ var (
 	}
 )
 
-// Load reads and compiles one plugin. Compilation happens once at
-// startup so a malformed module is a startup error, not a runtime
-// surprise on the first governed call.
+// Load reads and compiles one wasm plugin from disk. The pinned
+// sha256 is required and verified before compilation, so a swapped
+// or corrupted module is a startup error, never a silent policy
+// change. Compilation happens once at startup so a malformed module
+// is a startup error, not a runtime surprise on the first governed
+// call.
 func Load(ctx context.Context, cfg Config) (*Plugin, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	info, err := osStat(cfg.Path)
+	if cfg.ProtocolOrDefault() != ProtocolWASM {
+		return nil, fmt.Errorf("plugin %q protocol %s loads via LoadSet, not Load", cfg.Name, cfg.ProtocolOrDefault())
+	}
+	if _, ok := cfg.expectedSHA256(); !ok {
+		return nil, fmt.Errorf("plugin %q sha256 is required for wasm file %q (pin the module digest; see docs/ssh-rdp-wasm.md)", cfg.Name, cfg.ModulePath())
+	}
+	info, err := osStat(cfg.ModulePath())
 	if err != nil {
 		return nil, fmt.Errorf("plugin %q: %w", cfg.Name, err)
 	}
 	if info.Size() > maxPluginFileSize {
 		return nil, fmt.Errorf("plugin %q file exceeds %d bytes", cfg.Name, maxPluginFileSize)
 	}
-	wasm, err := osReadFile(cfg.Path)
+	wasm, err := osReadFile(cfg.ModulePath())
 	if err != nil {
 		return nil, fmt.Errorf("plugin %q: %w", cfg.Name, err)
+	}
+	if len(wasm) > maxPluginFileSize {
+		return nil, fmt.Errorf("plugin %q file exceeds %d bytes", cfg.Name, maxPluginFileSize)
+	}
+	if err := cfg.verifySHA256(wasm); err != nil {
+		return nil, err
 	}
 	return Compile(ctx, cfg, wasm)
 }
@@ -247,6 +436,9 @@ func Load(ctx context.Context, cfg Config) (*Plugin, error) {
 // Compile builds a Plugin from module bytes (used by Load and tests).
 func Compile(ctx context.Context, cfg Config, wasm []byte) (*Plugin, error) {
 	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
+	if err := cfg.verifySHA256(wasm); err != nil {
 		return nil, err
 	}
 	timeout, _ := cfg.timeout() // validated above
@@ -335,7 +527,7 @@ parse:
 // Evaluate runs the safety rule hook. Any plugin failure is an error;
 // use Decide to map errors to the fail-closed verdict.
 func (p *Plugin) Evaluate(ctx context.Context, in Input) (Output, error) {
-	in.Kind = KindSafetyRule
+	in.Kind = p.cfg.evalKind()
 	out, err := p.run(ctx, in)
 	if err != nil {
 		return Output{}, err
@@ -358,47 +550,83 @@ func (p *Plugin) Mask(ctx context.Context, in Input) (string, error) {
 	return out.Text, nil
 }
 
-// Decide maps an Evaluate result to the effective decision. An
-// enforced plugin that errors blocks (fail closed); an advisory
-// plugin that errors allows and reports the error for audit.
+// Decide maps an Evaluate result to the effective decision. A
+// plugin that errors follows on_error (deny/hold) when set, else
+// enforced blocks and advisory allows; the error is always
+// reported for audit. An error never silently allows a fail-closed
+// plugin.
 func Decide(p *Plugin, out Output, err error) (Decision, error) {
+	return decide(p.cfg, out, err)
+}
+
+func decide(cfg Config, out Output, err error) (Decision, error) {
 	if err == nil {
 		return out.Decision, nil
 	}
-	if p.Enforced() {
+	if d, ok := cfg.OnErrorDecision(); ok {
+		return d, err
+	}
+	if cfg.EnforcedOrDefault() {
 		return Block, err
 	}
 	return Allow, err
 }
 
-// ErrEnforcedPlugin marks a failure of an enforced plugin, as
+// ErrEnforcedPlugin marks a failure of a fail-closed plugin, as
 // opposed to an advisory failure the caller may log and continue
-// past. MaskAll wraps enforced failures with it so mask-path
+// past. MaskAll wraps fail-closed failures with it so mask-path
 // callers can fail closed on exactly those.
 var ErrEnforcedPlugin = errors.New("enforced plugin failed")
 
-// Set is the loaded plugin collection for one agent.
-type Set struct {
-	plugins []*Plugin
+// runner is one loaded plugin of any protocol.
+type runner interface {
+	Name() string
+	Enforced() bool
+	Serves(Kind) bool
+	Evaluate(context.Context, Input) (Output, error)
+	Mask(context.Context, Input) (string, error)
+	Close(context.Context) error
+	config() Config
 }
 
-// LoadSet compiles every configured plugin; the first failure is a
-// startup error (a configured-but-broken enforced plugin must never
-// silently drop out of the policy path).
+func (p *Plugin) config() Config { return p.cfg }
+
+// Set is the loaded plugin collection for one agent.
+type Set struct {
+	plugins []runner
+}
+
+// LoadSet loads every configured plugin; the first failure is a
+// startup error (a configured-but-broken plugin must never
+// silently drop out of the policy path). Wasm modules are
+// hash-verified and compiled; http/grpc judges are constructed
+// with their endpoint as the only egress allowlist (connection
+// failures at call time follow on_error).
 func LoadSet(ctx context.Context, cfgs []Config) (*Set, error) {
 	s := &Set{}
 	for _, cfg := range cfgs {
-		p, err := Load(ctx, cfg)
+		var (
+			r   runner
+			err error
+		)
+		switch cfg.ProtocolOrDefault() {
+		case ProtocolHTTP:
+			r, err = newHTTPJudge(cfg)
+		case ProtocolGRPC:
+			r, err = newGRPCJudge(cfg)
+		default:
+			r, err = Load(ctx, cfg)
+		}
 		if err != nil {
 			s.Close(ctx)
 			return nil, err
 		}
-		s.plugins = append(s.plugins, p)
+		s.plugins = append(s.plugins, r)
 	}
 	return s, nil
 }
 
-// Close releases every plugin runtime.
+// Close releases every plugin runtime/connection.
 func (s *Set) Close(ctx context.Context) {
 	if s == nil {
 		return
@@ -409,13 +637,17 @@ func (s *Set) Close(ctx context.Context) {
 }
 
 // HasSafetyRule reports whether any loaded plugin serves the
-// safety rule hook. Callers use it to decide whether a governed path
-// needs a gate at all: a configured safety rule plugin must never be
-// silently skipped because no other policy was configured.
+// safety rule hook (judge plugins included). Callers use it to
+// decide whether a governed path needs a gate at all: a configured
+// safety rule plugin must never be silently skipped because no
+// other policy was configured.
 func (s *Set) HasSafetyRule() bool { return s.has(KindSafetyRule) }
 
 // HasMask reports whether any loaded plugin serves the mask hook.
 func (s *Set) HasMask() bool { return s.has(KindMask) }
+
+// HasJudge reports whether any loaded plugin serves the judge hook.
+func (s *Set) HasJudge() bool { return s.has(KindJudge) }
 
 func (s *Set) has(kind Kind) bool {
 	if s == nil {
@@ -437,10 +669,12 @@ func (s *Set) Len() int {
 	return len(s.plugins)
 }
 
-// EvaluateAll runs every safety rule plugin in config order and
-// returns the strictest decision (block > hold > allow). The first
-// enforced failure blocks immediately; advisory failures are
-// collected into the returned error but do not change the verdict.
+// EvaluateAll runs every safety rule/judge plugin in config order
+// and returns the strictest decision (block > hold > allow). A
+// fail-closed failure contributes its on_error decision (deny
+// blocks immediately; hold still lets a later block win);
+// advisory failures are collected into the returned error but do
+// not change the verdict.
 func (s *Set) EvaluateAll(ctx context.Context, in Input) (Decision, string, error) {
 	if s == nil {
 		return Allow, "", nil
@@ -453,10 +687,17 @@ func (s *Set) EvaluateAll(ctx context.Context, in Input) (Decision, string, erro
 			continue
 		}
 		out, err := p.Evaluate(ctx, in)
-		d, derr := Decide(p, out, err)
+		d, derr := decide(p.config(), out, err)
 		if derr != nil {
-			if p.Enforced() {
-				return Block, "plugin " + p.Name() + " failed", derr
+			if p.config().FailClosed() {
+				if d == Block {
+					return Block, "plugin " + p.Name() + " failed", derr
+				}
+				if stricter(d, decision) {
+					decision, reason = d, "plugin "+p.Name()+" failed"
+				}
+				advisoryErr = derr
+				continue
 			}
 			advisoryErr = derr
 			continue
@@ -469,9 +710,11 @@ func (s *Set) EvaluateAll(ctx context.Context, in Input) (Decision, string, erro
 }
 
 // MaskAll pipes text through every masking plugin in config order.
-// An enforced failure returns ErrEnforcedPlugin (caller must fail
-// closed); an advisory failure skips that plugin, returns the text
-// piped through the remaining plugins, and reports the error.
+// A fail-closed failure returns ErrEnforcedPlugin (caller must
+// fail closed; a mask cell cannot be held for approval, so
+// on_error hold also aborts); an advisory failure skips that
+// plugin, returns the text piped through the remaining plugins,
+// and reports the error.
 func (s *Set) MaskAll(ctx context.Context, in Input) (string, error) {
 	if s == nil {
 		return in.Text, nil
@@ -486,7 +729,7 @@ func (s *Set) MaskAll(ctx context.Context, in Input) (string, error) {
 		step.Text = text
 		out, err := p.Mask(ctx, step)
 		if err != nil {
-			if p.Enforced() {
+			if p.config().FailClosed() {
 				return "", fmt.Errorf("%w: %v", ErrEnforcedPlugin, err)
 			}
 			advisoryErr = err

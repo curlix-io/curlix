@@ -9,12 +9,13 @@ GOOS=wasip1 GOARCH=wasm go build -o safetyRule.wasm main.go
 Wire it in `curlix.yaml`:
 
 ```yaml
-agent:
-  plugins:
-    - name: safety rule
-      path: /etc/curlix/safetyRule.wasm
-      hooks: [safety rule, mask]
-      enforced: true
+plugins:
+  - name: safety-rule
+    protocol: wasm
+    module: /etc/curlix/safetyRule.wasm
+    sha256: 0000000000000000000000000000000000000000000000000000000000000000  # replace: shasum -a 256 safetyRule.wasm
+    hooks: [safety_rule, mask]
+    on_error: deny
 ```
 
 Contract: one JSON document on stdin, one JSON document on stdout,

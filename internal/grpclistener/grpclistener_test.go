@@ -417,3 +417,40 @@ func TestConfigValidateAnonymizers(t *testing.T) {
 		t.Fatalf("valid anonymizer: %v", err)
 	}
 }
+
+func TestUpstreamCAPEMValidation(t *testing.T) {
+	cfg := testConfig()
+	cfg.UpstreamCAPEM = "not pem"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("bad upstreamCaPem accepted")
+	}
+	cfg.UpstreamCAPEM = ""
+	cfg.UpstreamCAFile = "/tmp/ca.pem"
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	cfg.UpstreamCAPEM = "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("upstreamCaPem + upstreamCaFile accepted")
+	}
+}
+
+// dialUpstream with a bad CA bundle fails closed before dialing.
+func TestDialUpstreamBadCAPEM(t *testing.T) {
+	cfg := testConfig()
+	cfg.UpstreamCAPEM = "not pem"
+	if _, err := dialUpstream(context.Background(), cfg); err == nil {
+		t.Fatal("bad upstreamCaPem dial accepted")
+	}
+}
+
+// Upstream TLS with system roots (no CA bundle) builds a client.
+func TestDialUpstreamSystemRoots(t *testing.T) {
+	cfg := testConfig()
+	cfg.UpstreamTLS = true
+	conn, err := dialUpstream(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+}

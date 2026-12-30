@@ -1,9 +1,9 @@
-# SSH / RDP listeners and WASM plugins
+# SSH / RDP listeners and plugins
 
 The agent can govern three more surfaces from `curlix.yaml`:
 SSH sessions (`agent.sshListeners`), RDP sessions
-(`agent.rdpListeners`), and operator-supplied WebAssembly policy
-hooks (`agent.plugins`). All three audit to stdout as JSON and, when
+(`agent.rdpListeners`), and operator-supplied policy hooks
+(top-level `plugins:`, or `agent.plugins:` — same entries, merged). All three audit to stdout as JSON and, when
 `agent.recording` is enabled, write to the hash-chained session
 recording. Audit and recording carry hashes, scores, and decisions —
 never command text or payloads.
@@ -106,7 +106,51 @@ agent:
 Denied sessions are closed before any byte reaches the upstream.
 Recording failure on an allow path refuses the session.
 
-## WASM plugins
+## Plugins
+
+One list, three protocols. `wasm` plugins run sandboxed on the
+agent host and may serve `safety_rule`, `mask`, and `judge` hooks.
+`http`/`grpc` plugins are judge endpoints: they run off-host, so
+they only ever receive redacted statement metadata (below) and
+cannot serve `mask` — masking needs the raw value, which never
+leaves the agent host. A `judge` hook runs in the same evaluation
+path as `safety_rule` and can only tighten.
+
+```yaml
+plugins:
+  - name: guard
+    protocol: wasm            # default
+    module: /etc/curlix/guard.wasm
+    sha256: 0000000000000000000000000000000000000000000000000000000000000000  # required: shasum -a 256 guard.wasm
+    hooks: [safety_rule, mask]
+    on_error: deny            # deny | hold
+    timeout: 1s
+  - name: http-judge
+    protocol: http
+    url: https://judge.internal/judge
+    hooks: [judge]
+    on_error: hold
+    token: {env: JUDGE_TOKEN}
+  - name: grpc-judge
+    protocol: grpc
+    url: grpcs://judge.internal:443
+    hooks: [judge]
+    on_error: deny
+```
+
+Failure handling is fail closed. `on_error: deny` blocks and
+`on_error: hold` holds for approval when a plugin errors, times
+out, returns malformed output, or (wasm) fails its hash check at
+load — a hash mismatch is a startup error, never a silent policy
+change. Without `on_error`, `enforced: true` (the default) denies
+and `enforced: false` is advisory: the error is audited and the
+call proceeds on the remaining policy. Multiple safety rule/judge
+plugins run in config order and the strictest decision wins; mask
+plugins pipe the text through in config order. A mask failure
+cannot be held, so `on_error: hold` on a mask plugin aborts the
+call instead of forwarding unmasked data.
+
+### WASM plugins
 
 A plugin is a WASI (snapshot preview 1) WebAssembly module. The
 agent writes one JSON document to its stdin and reads one JSON
@@ -114,18 +158,11 @@ document from its stdout, in a fresh sandbox instance per call: no
 filesystem, no network, no environment, capped memory
 (`memoryPages`, 64KiB pages, default 256 = 16MiB), capped output
 (`maxOutputBytes`, default 64KiB), and a per-call deadline
-(`timeout`, default 250ms, max 10s). Plugins are compiled at agent
-startup; a malformed module is a startup error.
-
-```yaml
-agent:
-  plugins:
-    - name: safety rule
-      path: /etc/curlix/safetyRule.wasm
-      hooks: [safety rule, mask]
-      enforced: true
-      timeout: 1s
-```
+(`timeout`, default 250ms, max 10s). The pinned `sha256` is
+required and verified before compilation at agent startup; a
+malformed or swapped module is a startup error. Treat the digest
+pin as the supply-chain control: build the module from reviewed
+source, pin its digest in config, and rotate both together.
 
 Input (stdin):
 
@@ -133,8 +170,8 @@ Input (stdin):
 {"kind":"safety-rule","protocol":"ssh","actor":"alice","resource":"bastion","action":"exec","text":"ls -la"}
 ```
 
-Output (stdout) for the safety rule hook — `decision` is one of
-`allow`, `hold`, `block`:
+Output (stdout) for the safety rule/judge hook — `decision` is one
+of `allow`, `hold`, `block`:
 
 ```json
 {"decision":"hold","reason":"privilege escalation needs approval"}
@@ -146,13 +183,37 @@ For the mask hook (`kind:"mask"`), return the transformed value:
 {"text":"mail ***@*** now"}
 ```
 
-Failure handling: a plugin that traps, times out, exits non-zero, or
-returns malformed output is an error. With `enforced: true` (the
-default) that error blocks the governed call — fail closed. With
-`enforced: false` the plugin is advisory: the error is audited and
-the call proceeds on the remaining policy. Multiple safety rule
-plugins run in config order and the strictest decision wins; mask
-plugins pipe the text through in config order.
+### HTTP/gRPC judge plugins
+
+The judge receives one JSON document — redacted metadata only.
+Quoted strings, numbers, emails, SSNs, card numbers, UUIDs, long
+tokens, and `key=value` secrets in the governed text are scrubbed
+(`DELETE FROM users WHERE email='?' AND id=?`); result values are
+never sent:
+
+```json
+{"kind":"judge","protocol":"postgres","actor":"alice","resource":"orders","action":"statement","statement_hash":"<sha256>","statement_length":57,"redacted_text":"DELETE FROM users WHERE email='?' AND id=?"}
+```
+
+Reply with exactly `{"decision":"allow|hold|deny","reason":"…"}`
+(`block` is accepted for `deny`); unknown fields, oversized or
+non-JSON replies, and non-200 statuses are errors and follow
+`on_error`. HTTP judges are POSTed to the configured `url` with
+`Authorization: Bearer <token>` when `token` is set. gRPC judges
+implement method `/curlix.plugin.v1.Judge/Judge` with the same
+JSON document as the message bytes (JSON codec, content-subtype
+`json`; no generated stub ships — register the method with a JSON
+codec server-side) and receive the token as `authorization`
+metadata.
+
+Egress is allowlisted to exactly the configured endpoint: no
+redirects, no environment proxy, dials only to the configured
+host:port. `https`/`grpcs` are required off-loopback; plaintext
+`http`/`grpc` is loopback-only (local development/tests).
+Cloud-metadata literal addresses are refused even when configured.
+Calls are deadline-capped (`timeout`) and responses size-capped
+(`maxOutputBytes`). A judge that is down fails each call per
+`on_error` — it never silently allows.
 
 Where the hooks run:
 

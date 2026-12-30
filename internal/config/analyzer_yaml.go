@@ -27,18 +27,41 @@ import (
 // rejected by secretRef. fail_open defaults to false: a model
 // error blocks instead of silently allowing.
 type analyzerYAML struct {
-	Enabled   *bool                `yaml:"enabled"`
-	Provider  string               `yaml:"provider"` // openai-compatible | anthropic | ollama | custom
-	Model     string               `yaml:"model"`
-	Endpoint  string               `yaml:"endpoint"`
-	APIKey    *secretRef           `yaml:"api_key"`
-	Timeout   string               `yaml:"timeout"`    // default 10s, max 5m
-	MaxCalls  *int                 `yaml:"max_calls"`  // total model-call cap; unset = uncapped
-	RateLimit string               `yaml:"rate_limit"` // e.g. 60/min, 2/s, 3600/hour
-	Cache     *analyzerCacheYAML   `yaml:"cache"`
-	FailOpen  *bool                `yaml:"fail_open"` // default false (fail closed)
-	Actions   *analyzerActionsYAML `yaml:"actions"`
-	Trigger   *analyzerTriggerYAML `yaml:"trigger"`
+	Enabled        *bool                      `yaml:"enabled"`
+	Provider       string                     `yaml:"provider"` // openai-compatible | anthropic | ollama | custom
+	Model          string                     `yaml:"model"`
+	Endpoint       string                     `yaml:"endpoint"`
+	APIKey         *secretRef                 `yaml:"api_key"`
+	Timeout        string                     `yaml:"timeout"`    // default 10s, max 5m
+	MaxCalls       *int                       `yaml:"max_calls"`  // total model-call cap; unset = uncapped
+	RateLimit      string                     `yaml:"rate_limit"` // e.g. 60/min, 2/s, 3600/hour
+	Cache          *analyzerCacheYAML         `yaml:"cache"`
+	FailOpen       *bool                      `yaml:"fail_open"` // default false (fail closed)
+	Actions        *analyzerActionsYAML       `yaml:"actions"`
+	Trigger        *analyzerTriggerYAML       `yaml:"trigger"`
+	PromptTemplate string                     `yaml:"prompt_template"`
+	ResourceCheck  *analyzerResourceCheckYAML `yaml:"resource_check"`
+	Tuning         *analyzerTuningYAML        `yaml:"tuning"`
+}
+
+// analyzerResourceCheckYAML selects which label fields may leave
+// the process in the scoring prompt (analyzer.resource_check).
+// Statement text and argument values are not fields.
+type analyzerResourceCheckYAML struct {
+	Fields []string `yaml:"fields"`
+}
+
+// analyzerTuningYAML is analyzer.tuning: sampling knobs validated
+// and passed to the endpoint in its own spelling.
+type analyzerTuningYAML struct {
+	Temperature     *float64 `yaml:"temperature"`
+	TopP            *float64 `yaml:"top_p"`
+	TopK            *int     `yaml:"top_k"`
+	Seed            *int64   `yaml:"seed"`
+	MaxOutputTokens *int     `yaml:"max_output_tokens"`
+	MaxRetries      *int     `yaml:"max_retries"`
+	Thinking        string   `yaml:"thinking"`
+	Effort          string   `yaml:"effort"`
 }
 
 type analyzerCacheYAML struct {
@@ -72,25 +95,9 @@ type analyzerExcludeYAML struct {
 
 // analyzerJSON is the resolved block carried in CURLIX_AGENT_ANALYZER.
 // It never contains the API key (CURLIX_AGENT_ANALYZER_API_KEY).
-type analyzerJSON struct {
-	Provider      string                       `json:"provider"`
-	Model         string                       `json:"model"`
-	Endpoint      string                       `json:"endpoint"`
-	Timeout       string                       `json:"timeout"`
-	MaxCalls      int                          `json:"maxCalls,omitempty"`
-	RatePerMinute int                          `json:"ratePerMinute,omitempty"`
-	Cache         analyzerCacheJSON            `json:"cache"`
-	FailOpen      bool                         `json:"failOpen"`
-	Actions       analyzer.Actions             `json:"actions"`
-	Trigger       *analyzer.Trigger            `json:"trigger,omitempty"`
-	Triggers      map[string]*analyzer.Trigger `json:"triggersByListener,omitempty"`
-}
+type analyzerJSON = analyzer.RuntimeConfig
 
-type analyzerCacheJSON struct {
-	Enabled    bool   `json:"enabled"`
-	TTL        string `json:"ttl,omitempty"`
-	MaxEntries int    `json:"maxEntries,omitempty"`
-}
+type analyzerCacheJSON = analyzer.CacheConfig
 
 func cleanList(in []string) []string {
 	seen := map[string]bool{}
@@ -304,6 +311,30 @@ func translateAnalyzer(cfg nestedConfig, set func(string, string, string) error,
 		Timeout: timeout, MaxCalls: maxCalls, RatePerMinute: ratePerMinute,
 		Cache: cache, FailOpen: a.FailOpen != nil && *a.FailOpen,
 		Actions: actions, Trigger: trigger,
+		PromptTemplate: a.PromptTemplate,
+	}
+	if a.ResourceCheck != nil {
+		fields := cleanList(a.ResourceCheck.Fields)
+		for i := range fields {
+			fields[i] = strings.ToLower(fields[i])
+		}
+		out.ResourceCheck = &analyzer.ResourceCheck{Fields: fields}
+	}
+	if a.Tuning != nil {
+		out.Tuning = &analyzer.Tuning{
+			Temperature: a.Tuning.Temperature, TopP: a.Tuning.TopP,
+			TopK: a.Tuning.TopK, Seed: a.Tuning.Seed,
+			MaxOutputTokens: a.Tuning.MaxOutputTokens,
+			MaxRetries:      a.Tuning.MaxRetries,
+			Thinking:        strings.ToLower(strings.TrimSpace(a.Tuning.Thinking)),
+			Effort:          strings.ToLower(strings.TrimSpace(a.Tuning.Effort)),
+		}
+	}
+	// One validator for YAML and runtime: prompt placeholders,
+	// resource-check fields, and tuning ranges fail here with the
+	// same message the agent would raise at startup.
+	if err := out.Validate(); err != nil {
+		return err
 	}
 	if len(triggers) > 0 {
 		out.Triggers = triggers

@@ -58,12 +58,22 @@ func (m *mockSlackAPI) handler(w http.ResponseWriter, r *http.Request) {
 
 func (m *mockSlackAPI) lastPost(t *testing.T) map[string]any {
 	t.Helper()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.posts) == 0 {
-		t.Fatal("no Slack post recorded")
+	// The pending entry is visible before the Slack post lands;
+	// poll briefly instead of racing the posting goroutine.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		m.mu.Lock()
+		if len(m.posts) > 0 {
+			post := m.posts[len(m.posts)-1]
+			m.mu.Unlock()
+			return post
+		}
+		m.mu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("no Slack post recorded")
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	return m.posts[len(m.posts)-1]
 }
 
 func slackGateConfig(apiURL string) Config {

@@ -130,10 +130,10 @@ func TestConfigValidateAndParse(t *testing.T) {
 	if _, err := ParseConfigs(`[{"path":"x"}]`); err == nil {
 		t.Error("invalid entry must error")
 	}
-	if _, err := ParseConfigs(`[{"name":"a","path":"x"},{"name":"a","path":"y"}]`); err == nil {
+	if _, err := ParseConfigs(`[{"name":"a","path":"x","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},{"name":"a","path":"y","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]`); err == nil {
 		t.Error("duplicate names must error")
 	}
-	cfgs, err := ParseConfigs(`[{"name":"a","path":"x","enforced":false}]`)
+	cfgs, err := ParseConfigs(`[{"name":"a","path":"x","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","enforced":false}]`)
 	if err != nil || len(cfgs) != 1 || cfgs[0].EnforcedOrDefault() {
 		t.Errorf("ParseConfigs = %+v,%v", cfgs, err)
 	}
@@ -144,19 +144,19 @@ func TestLoadErrors(t *testing.T) {
 	if _, err := Load(ctx, Config{Path: "x"}); err == nil {
 		t.Error("invalid config must error")
 	}
-	if _, err := Load(ctx, Config{Name: "a", Path: filepath.Join(t.TempDir(), "missing.wasm")}); err == nil {
+	if _, err := Load(ctx, Config{Name: "a", Path: filepath.Join(t.TempDir(), "missing.wasm"), SHA256: strings.Repeat("a", 64)}); err == nil {
 		t.Error("missing file must error")
 	}
 	// Oversized file via seam.
 	origStat, origRead := osStat, osReadFile
 	defer func() { osStat, osReadFile = origStat, origRead }()
 	osStat = func(string) (os.FileInfo, error) { return fakeInfo{size: maxPluginFileSize + 1}, nil }
-	if _, err := Load(ctx, Config{Name: "a", Path: "big.wasm"}); err == nil || !strings.Contains(err.Error(), "exceeds") {
+	if _, err := Load(ctx, Config{Name: "a", Path: "big.wasm", SHA256: strings.Repeat("a", 64)}); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Errorf("oversized = %v", err)
 	}
 	osStat = func(string) (os.FileInfo, error) { return fakeInfo{size: 10}, nil }
 	osReadFile = func(string) ([]byte, error) { return nil, errors.New("read boom") }
-	if _, err := Load(ctx, Config{Name: "a", Path: "x.wasm"}); err == nil || !strings.Contains(err.Error(), "read boom") {
+	if _, err := Load(ctx, Config{Name: "a", Path: "x.wasm", SHA256: strings.Repeat("a", 64)}); err == nil || !strings.Contains(err.Error(), "read boom") {
 		t.Errorf("read error = %v", err)
 	}
 	// Compile errors: invalid config, garbage module.
@@ -172,7 +172,7 @@ func TestLoadErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	osStat, osReadFile = origStat, origRead
-	p, err := Load(ctx, Config{Name: "disk", Path: path})
+	p, err := Load(ctx, Config{Name: "disk", Path: path, SHA256: SHA256Hex(fixtureWasm)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +268,7 @@ func TestSetEvaluateMaskAll(t *testing.T) {
 
 	off := false
 	mk := func(cfg Config) *Plugin { return loadFixture(t, cfg) }
-	set := &Set{plugins: []*Plugin{
+	set := &Set{plugins: []runner{
 		mk(Config{Name: "advisory-broken", Enforced: &off, Hooks: []string{"safety-rule", "mask"}}),
 		mk(Config{Name: "main", Hooks: []string{"safety-rule", "mask"}}),
 		mk(Config{Name: "mask-only", Hooks: []string{"mask"}}),
@@ -292,7 +292,7 @@ func TestSetEvaluateMaskAll(t *testing.T) {
 		t.Errorf("allow = %s,%v", d, err)
 	}
 	// Advisory-only failure: set with only advisory plugin.
-	advSet := &Set{plugins: []*Plugin{mk(Config{Name: "adv", Enforced: &off})}}
+	advSet := &Set{plugins: []runner{mk(Config{Name: "adv", Enforced: &off})}}
 	if d, _, err := advSet.EvaluateAll(ctx, Input{Text: "EXIT3"}); d != Allow || err == nil {
 		t.Errorf("advisory failure = %s,%v want allow+err", d, err)
 	}
@@ -304,7 +304,7 @@ func TestSetEvaluateMaskAll(t *testing.T) {
 	if _, err := set.MaskAll(ctx, Input{Text: "EXIT3"}); err == nil {
 		t.Error("enforced mask failure must error")
 	}
-	advMask := &Set{plugins: []*Plugin{mk(Config{Name: "adv", Enforced: &off, Hooks: []string{"mask"}})}}
+	advMask := &Set{plugins: []runner{mk(Config{Name: "adv", Enforced: &off, Hooks: []string{"mask"}})}}
 	if s, err := advMask.MaskAll(ctx, Input{Text: "EXIT3"}); s != "EXIT3" || err == nil {
 		t.Errorf("advisory mask failure = %q,%v", s, err)
 	}
@@ -332,7 +332,7 @@ func TestLoadSet(t *testing.T) {
 	if err := os.WriteFile(path, fixtureWasm, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	set, err := LoadSet(ctx, []Config{{Name: "a", Path: path}, {Name: "b", Path: path}})
+	set, err := LoadSet(ctx, []Config{{Name: "a", Path: path, SHA256: SHA256Hex(fixtureWasm)}, {Name: "b", Path: path, SHA256: SHA256Hex(fixtureWasm)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +340,7 @@ func TestLoadSet(t *testing.T) {
 		t.Error("LoadSet Len")
 	}
 	set.Close(ctx)
-	if _, err := LoadSet(ctx, []Config{{Name: "a", Path: path}, {Name: "b", Path: filepath.Join(dir, "nope.wasm")}}); err == nil {
+	if _, err := LoadSet(ctx, []Config{{Name: "a", Path: path, SHA256: SHA256Hex(fixtureWasm)}, {Name: "b", Path: filepath.Join(dir, "nope.wasm"), SHA256: SHA256Hex(fixtureWasm)}}); err == nil {
 		t.Error("LoadSet with broken plugin must error")
 	}
 	empty, err := LoadSet(ctx, nil)
@@ -403,7 +403,7 @@ func TestMaxOutputCustomAndWasiError(t *testing.T) {
 	}
 	wasiInstantiate = orig
 	// MaskAll skips safety-rule-only plugins.
-	set := &Set{plugins: []*Plugin{
+	set := &Set{plugins: []runner{
 		loadFixture(t, Config{Name: "guard-only"}),
 		loadFixture(t, Config{Name: "masker", Hooks: []string{"mask"}}),
 	}}

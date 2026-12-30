@@ -9,6 +9,14 @@ For unreleased work, see commits on `main` since the latest tag.
 
 ## Unreleased
 
+- Masking entities 19 -> 48 known types: 31 new opt-in local
+  recognizers with checksum/context validators (national IDs,
+  VIN, SWIFT/BIC, GPS, BTC/ETH, AWS/API keys, JWT, private keys,
+  passport/driver-license/date-of-birth context cues); default
+  set unchanged. `ner.models_dir` loads a deterministic
+  `gazetteer.json` in the stock build (fail closed when missing
+  or corrupt). See `docs/entity-detection.md`.
+
 - Adoption pack: one-command seeded Docker demo with sample app,
   copy-paste database templates, Claude/Cursor/MCP examples, Helm
   production/demo values with existing-Secret and NetworkPolicy

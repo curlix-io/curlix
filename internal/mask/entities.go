@@ -10,17 +10,29 @@ import (
 // name. Unknown names are a configuration error (ValidateEntities),
 // never silently dropped — a typo must not quietly unmask a type.
 //
-// Counts: 19 known types = 11 local pattern recognizers (7 default +
-// URL, MAC_ADDRESS, US_ITIN, DATE_TIME) + 3 bundled NER types
-// (PERSON, LOCATION, ORGANIZATION) + 5 remote-only types that only a
+// Counts: 48 known types = 42 local pattern recognizers (7 default +
+// 35 opt-in: URL, MAC_ADDRESS, US_ITIN, DATE_TIME, and the 31 wide
+// checksum/context types in entities_wide.go) + 3 bundled NER types
+// (PERSON, LOCATION, ORGANIZATION) + 3 remote-only types that only a
 // configured analyze service can detect (no local recognizer; listing
 // one without analyze/anonymize URLs masks nothing for that type).
+// The default set is unchanged: wider types are opt-in via entities.
 var (
-	// PatternEntities have a local recognizer in local.go.
+	// PatternEntities have a local recognizer (local.go /
+	// entities_wide.go).
 	PatternEntities = []string{
 		"EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "US_SSN",
 		"IP_ADDRESS", "IBAN_CODE", "CRYPTO",
 		"URL", "MAC_ADDRESS", "US_ITIN", "DATE_TIME",
+		"US_PASSPORT", "US_DRIVER_LICENSE", "DATE_OF_BIRTH",
+		"UK_NHS_NUMBER", "ES_NIF", "IN_AADHAAR", "IN_PAN",
+		"AU_TFN", "CA_SIN", "DE_TAX_ID", "FR_INSEE",
+		"BR_CPF", "BR_CNPJ", "MX_CURP", "JP_MYNUMBER",
+		"KR_RRN", "SG_NRIC", "ZA_ID_NUMBER", "PL_PESEL",
+		"IT_FISCAL_CODE", "NL_BSN", "SE_PERSONNUMMER",
+		"VIN", "SWIFT_BIC", "GPS_COORDINATES",
+		"BITCOIN_ADDRESS", "ETHEREUM_ADDRESS",
+		"AWS_ACCESS_KEY_ID", "API_KEY", "JWT_TOKEN", "PRIVATE_KEY",
 	}
 	// NEREntities are detected by the bundled entity detector
 	// (internal/ner) when enabled; see docs/entity-detection.md.
@@ -28,10 +40,21 @@ var (
 	// RemoteOnlyEntities have no local recognizer. They are valid
 	// configuration only for a configured analyze/anonymize service.
 	RemoteOnlyEntities = []string{
-		"US_PASSPORT", "US_DRIVER_LICENSE", "US_BANK_NUMBER",
-		"MEDICAL_LICENSE", "NRP",
+		"US_BANK_NUMBER", "MEDICAL_LICENSE", "NRP",
 	}
 )
+
+// LocalEntities returns every entity type the in-process detector
+// can detect (pattern + bundled NER), sorted. Remote-only types
+// are excluded: a local masking surface must not accept a type it
+// cannot mask.
+func LocalEntities() []string {
+	out := make([]string, 0, len(PatternEntities)+len(NEREntities))
+	out = append(out, PatternEntities...)
+	out = append(out, NEREntities...)
+	sort.Strings(out)
+	return out
+}
 
 // KnownEntities returns every entity type configuration may name,
 // sorted. Custom recognizer entity types (ad-hoc recognizers) are

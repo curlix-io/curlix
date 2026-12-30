@@ -1,10 +1,11 @@
 package httplistener
 
 import (
-	"crypto/tls"
 	"net"
 	"net/http"
 	"time"
+
+	"github.com/curlix-io/curlix/internal/listeneropts"
 )
 
 // defaultClient builds the upstream client: no redirect following (a 3xx is
@@ -21,9 +22,10 @@ func defaultClient(cfg Config) *http.Client {
 		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       90 * time.Second,
 	}
-	if cfg.UpstreamInsecureSkipVerify {
-		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true} //nolint:gosec // explicit dev-only opt-in
-	}
+	// Validate() already rejected a bad bundle/conflict; the
+	// error config trusts nothing, never system roots.
+	tlsCfg, _ := listeneropts.UpstreamTLSConfig(cfg.UpstreamCAPEM, cfg.UpstreamInsecureSkipVerify)
+	transport.TLSClientConfig = tlsCfg
 	return &http.Client{
 		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {

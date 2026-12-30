@@ -584,3 +584,38 @@ func TestIdleEchoWriteAndAcceptError(t *testing.T) {
 		t.Error("Accept on a closed idle listener succeeded")
 	}
 }
+
+func TestUpstreamTLSConfig(t *testing.T) {
+	// System roots default, TLS 1.2 floor.
+	cfg, err := UpstreamTLSConfig("", false)
+	if err != nil || cfg != nil {
+		t.Fatalf("default: %+v %v", cfg, err)
+	}
+	cfg, err = UpstreamTLSConfig("", true)
+	if err != nil || !cfg.InsecureSkipVerify {
+		t.Fatalf("insecure opt-in: %+v %v", cfg, err)
+	}
+	if _, err := UpstreamTLSConfig("not pem", false); err == nil {
+		t.Fatal("bad bundle accepted")
+	}
+	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(7),
+		Subject: pkix.Name{CommonName: "test-ca"}, NotBefore: time.Now().Add(-time.Hour),
+		NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	cfg, err = UpstreamTLSConfig(caPEM, false)
+	if err != nil || cfg.RootCAs == nil {
+		t.Fatalf("ca bundle: %+v %v", cfg, err)
+	}
+	if _, err := UpstreamTLSConfig(caPEM, true); err == nil {
+		t.Fatal("ca bundle + insecureSkipVerify accepted")
+	}
+	if err := ValidateUpstreamCA(caPEM, false); err != nil {
+		t.Fatal(err)
+	}
+}

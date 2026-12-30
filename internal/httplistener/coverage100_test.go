@@ -54,7 +54,7 @@ func TestCoverage100ParseAndValidate(t *testing.T) {
 			t.Errorf("%s: expected error", name)
 		}
 	}
-	if !knownEntity("*") || !knownEntity("email_address") || knownEntity("PERSON") {
+	if !knownEntity("*") || !knownEntity("email_address") || !knownEntity("PERSON") || knownEntity("NRP") {
 		t.Fatal("knownEntity")
 	}
 	if got := (Config{UpstreamTimeout: "3s"}).upstreamTimeout(); got != 3*time.Second {

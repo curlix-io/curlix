@@ -39,7 +39,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/tls"
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
@@ -55,6 +54,8 @@ import (
 	"time"
 
 	"github.com/curlix-io/curlix/internal/analyzer"
+	"github.com/curlix-io/curlix/internal/approver"
+	"github.com/curlix-io/curlix/internal/listeneropts"
 	"github.com/curlix-io/curlix/internal/mask"
 	"github.com/curlix-io/curlix/internal/recording"
 	"github.com/curlix-io/curlix/internal/statementgate"
@@ -127,6 +128,9 @@ type Config struct {
 	MaxResponseBytes           int64                 `json:"maxResponseBytes,omitempty"`
 	UpstreamTimeout            string                `json:"upstreamTimeout,omitempty"`            // Go duration, default 60s
 	UpstreamInsecureSkipVerify bool                  `json:"upstreamInsecureSkipVerify,omitempty"` // development only
+	// UpstreamCAPEM is the trust.ca_file/ca_dir root bundle for
+	// upstream TLS verification (injected by the config layer).
+	UpstreamCAPEM string `json:"upstreamCaPem,omitempty"`
 }
 
 // ParseConfigs decodes and validates the listener list JSON.
@@ -161,7 +165,7 @@ func ParseConfigs(raw string) ([]Config, error) {
 
 // KnownEntities lists detector entity types usable in masking.entities.
 func KnownEntities() []string {
-	return []string{"EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "US_SSN", "IP_ADDRESS", "IBAN_CODE", "CRYPTO"}
+	return mask.LocalEntities()
 }
 
 func knownEntity(e string) bool {
@@ -195,6 +199,9 @@ func (c *Config) Validate() error {
 	}
 	if u.User != nil {
 		return errors.New("upstream URL must not embed credentials; use upstreamUser/upstreamPassword/upstreamToken secret refs")
+	}
+	if err := listeneropts.ValidateUpstreamCA(c.UpstreamCAPEM, c.UpstreamInsecureSkipVerify); err != nil {
+		return err
 	}
 	if len(c.ClientToken) < 16 {
 		return errors.New("clientToken must be at least 16 characters (use a secret ref)")
@@ -301,6 +308,11 @@ type Options struct {
 	// values. Mask plugins run on the native wire paths, where
 	// cells are column-scoped.
 	Plugins *wasmplugin.Set
+	// Model is the wired analyzer: runtime; ApproverRouting the
+	// approvers: routing. Both attach to the statement gate (a
+	// gate is created for the model alone, like plugins).
+	Model           *analyzer.Runtime
+	ApproverRouting *approver.Config
 }
 
 // New validates cfg and builds a Server.
@@ -314,9 +326,10 @@ func New(cfg Config, opts Options) (*Server, error) {
 	}
 	client := opts.Client
 	if client == nil {
-		client = &http.Client{Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: cfg.UpstreamInsecureSkipVerify}, //nolint:gosec // explicit dev-only opt-in
-		}}
+		// Validate() rejects a bad bundle at startup; the error
+		// config trusts nothing, never system roots.
+		tlsCfg, _ := listeneropts.UpstreamTLSConfig(cfg.UpstreamCAPEM, cfg.UpstreamInsecureSkipVerify)
+		client = &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}}
 	}
 	s := &Server{cfg: cfg, audit: audit, client: client, now: opts.Now, fields: map[string]bool{}}
 	if s.now == nil {
@@ -335,7 +348,7 @@ func New(cfg Config, opts Options) (*Server, error) {
 	if cfg.StatementGate != nil {
 		// cfg.Validate above already validated the gate config.
 		s.gate, _ = statementgate.New(*cfg.StatementGate, audit, s.now)
-	} else if opts.Plugins.HasSafetyRule() {
+	} else if opts.Plugins.HasSafetyRule() || opts.Model != nil {
 		s.gate, _ = statementgate.New(statementgate.Config{
 			AllowForceOnly: true, ForceOnlyNoApprover: true,
 		}, audit, s.now)
@@ -352,6 +365,12 @@ func New(cfg Config, opts Options) (*Server, error) {
 		}
 		if opts.Plugins.HasSafetyRule() {
 			s.gate.SetPlugins(opts.Plugins)
+		}
+		if opts.Model != nil {
+			s.gate.SetModel(opts.Model)
+		}
+		if opts.ApproverRouting != nil {
+			s.gate.SetApproverRouting(opts.ApproverRouting)
 		}
 	}
 	return s, nil

@@ -30,3 +30,9 @@ func ParseLevel(raw string) slog.Level {
 func New(w io.Writer, component string, level slog.Level) *slog.Logger {
 	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: level})).With("component", component)
 }
+
+// NewDynamic is New with a live level: set the LevelVar to change
+// verbosity without restarting (config hot reload of log_level).
+func NewDynamic(w io.Writer, component string, level *slog.LevelVar) *slog.Logger {
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: level})).With("component", component)
+}

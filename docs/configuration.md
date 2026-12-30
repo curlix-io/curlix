@@ -13,13 +13,17 @@ three roles. **Sidecar is the default** ([sidecar.md](sidecar.md)):
 - **Gateway** (`curlix gateway`) — fallback: central, terminates
   Agent connections and native-client listeners.
 
-Two schemas, one file. Start with the **simple schema**
-(`log_level`, `mask`, `policy`, `listeners`, optional
-`control_plane`). The **advanced schema** (`identity`,
+Two schemas, one file — YAML (`curlix.yaml`) or JSON
+(`curlix.json`, same schema and field names; see
+[JSON and extension keys](#json-and-extension-keys)). Start with the
+**simple schema** (`log_level`, `mask`, `policy`, `listeners`,
+`plugins`, optional `control_plane`, `trust`, `telemetry`, `reload`). The **advanced schema** (`identity`,
 `controlPlane`, `gateway`, `agent`, `targets`, `tls`, `masking`,
 `observability`, `env`) adds identity, Gateway, and per-listener
-options. Unknown fields are rejected — a typo fails startup, it is
-never silently ignored.
+options. Unknown fields are rejected in both schemas and in
+listener entries — a typo fails startup, it is never silently
+ignored. The one exception is `x-` extension keys, allowed and
+ignored (below).
 
 ## Quick start (simple schema)
 
@@ -137,11 +141,27 @@ not listed is not masked by entity detection; remove an entity only
 if you accept that data staying visible. Do not set both
 `mask.entities` and `masking.entities` — pick one schema.
 
+48 entity types are known. The 7 defaults above; 35 more local
+pattern types are opt-in (checksum-validated where the identifier
+defines a checksum, context-cued where it does not):
+`URL`, `MAC_ADDRESS`, `US_ITIN`, `DATE_TIME`, `US_PASSPORT`,
+`US_DRIVER_LICENSE`, `DATE_OF_BIRTH`, `UK_NHS_NUMBER`, `ES_NIF`,
+`IN_AADHAAR`, `IN_PAN`, `AU_TFN`, `CA_SIN`, `DE_TAX_ID`,
+`FR_INSEE`, `BR_CPF`, `BR_CNPJ`, `MX_CURP`, `JP_MYNUMBER`,
+`KR_RRN`, `SG_NRIC`, `ZA_ID_NUMBER`, `PL_PESEL`,
+`IT_FISCAL_CODE`, `NL_BSN`, `SE_PERSONNUMMER`, `VIN`,
+`SWIFT_BIC`, `GPS_COORDINATES`, `BITCOIN_ADDRESS`,
+`ETHEREUM_ADDRESS`, `AWS_ACCESS_KEY_ID`, `API_KEY`, `JWT_TOKEN`,
+`PRIVATE_KEY`. Plus bundled NER `PERSON`, `LOCATION`,
+`ORGANIZATION`, and remote-only `US_BANK_NUMBER`,
+`MEDICAL_LICENSE`, `NRP` (analyze service only; listing one
+without `analyzeUrl`/`anonymizeUrl` masks nothing for that type).
+
 `mask.ignored` / `masking.ignored` subtracts entity types from the
 entities/default set. `mask.ner` / `masking.ner` (`enabled`,
 `models_dir`/`modelsDir`, `threads` >= 1; enabled with a missing
 model fails closed) configures bundled free-text detection; see
-[entity-detection.md](entity-detection.md) for the full 19-type
+[entity-detection.md](entity-detection.md) for the full 48-type
 table. Unknown entity names and a type in both `entities` and
 `ignored` are startup errors. Env:
 `CURLIX_AGENT_MASK_IGNORED_ENTITIES`,
@@ -237,6 +257,9 @@ analyzer:
   cache: {enabled: true, ttl: 5m, max_entries: 512}
   fail_open: false              # default false (fail closed)
   actions: {high: block, medium: require_approval, low: warn}
+  prompt_template: "Score risk 0-100, reply {\"score\": N}. {{operation}} on {{resource}} tables={{tables}} floor={{floor_score}}"
+  resource_check: {fields: [kind, name, resource, operation, tables, argument_keys, floor]}
+  tuning: {temperature: 0, top_p: 0.9, top_k: 40, seed: 7, max_output_tokens: 256, max_retries: 2, thinking: low, effort: medium}
   trigger:                      # which calls get scored (default: all)
     operations: [delete, update]
     tables: ["payments_*"]
@@ -260,13 +283,37 @@ the fix. The resolved block is carried as `CURLIX_AGENT_ANALYZER`
 (JSON, never containing the key) with the key in
 `CURLIX_AGENT_ANALYZER_API_KEY`; env still wins over YAML.
 
-Staged wiring, stated plainly: this block is validated and carried
-to the agent, and the decision/budget rules above are enforced by
-`internal/analyzer` (`Actions.Decide`, `Trigger.Matches`, `Limiter`,
-fail-closed `OnModelError`). Listener invocation of the model call
-itself is not enabled by this block yet, so no statement leaves the
-process because of it and the deterministic floor is unchanged
-until that wiring lands.
+Wiring: the resolved block is invoked at runtime on the statement
+gate path (native database listeners and SQL listeners) and the MCP
+listener. On a triggered call the Sidecar POSTs to your endpoint —
+`openai-compatible` appends `/chat/completions` to a `/v1` base,
+`anthropic` appends `/messages`, `ollama` appends `/api/chat` to a
+bare base, `custom` posts `{model, prompt, tuning}` to the endpoint
+as written; any other path is used exactly as configured. The key
+goes as `Authorization: Bearer …` (`x-api-key` for anthropic).
+Redirects are refused. The reply must carry a 0–100 score
+(`{"score": N}`, in chat text or directly); anything else is a model
+error. `timeout` bounds the whole call, `max_calls` / `rate_limit`
+cap volume (every retry counts), `cache` reuses scores for identical
+label sets, and `tuning.max_retries` retries only 429/5xx/transport
+failures. The combined score is `max(floor, model)` and the action
+for its level tightens the floor decision — the model can hold or
+block a call the floor allowed, never release one it held.
+
+Only labels leave the process, never statement text or argument
+values: `prompt_template` placeholders (`{{kind}}`, `{{name}}`,
+`{{resource}}`, `{{operation}}`, `{{tables}}`, `{{argument_keys}}`,
+`{{floor_score}}`, `{{floor_level}}`, `{{floor_rules}}`) render label
+fields, and `resource_check.fields` narrows which of them may be
+sent at all (excluded fields render empty). Naming a payload field
+is a startup error. `tuning` values are range-validated and passed
+in each provider's spelling (`temperature`/`top_p`/`seed`/
+`max_tokens`/`reasoning_effort` for openai-compatible;
+`temperature`/`top_p`/`top_k`/`max_tokens`/`thinking` budget for
+anthropic; `options` + `think` for ollama; a `tuning` object for
+custom); a knob a provider has no spelling for is omitted there.
+On MCP, `warn` proceeds with the model finding in the audit record.
+HTTP/gRPC/SSH listeners do not invoke the analyzer yet.
 
 The listener values carry tokens/passwords (secret refs in YAML), are treated as
 secrets, and are redacted in `config print`.
@@ -312,6 +359,42 @@ policy:
 The advanced schema spells the same block
 `agent.statementGate.slack` with camelCase fields. Do not set both
 `policy` and `agent.statementGate` — keep one.
+
+## Approver routing (`approvers:`, opt-in)
+
+Route held calls to approver groups by risk level and resource.
+Absent means no routing: any holder of the approver token may decide.
+
+```yaml
+approvers:
+  groups:
+    - name: dba
+      candidates: [alice, bob]     # approver ids
+    - name: model-review
+      kind: ai                     # advisory only, never decides
+  routes:
+    - {risk: high, resource: "payments_*", groups: [model-review, dba]}
+    - {risk: medium, groups: [dba]}
+  default_group: dba
+```
+
+First matching route wins (`risk: high` also matches `critical`;
+`resource` is a case-insensitive glob matched against the listener/
+resource label, then the protocol/tool name); otherwise
+`default_group`; otherwise nobody may decide (fail closed — set a
+default). An AI group may sit on a route beside human groups so its
+advice is visible on the held call, but it has no candidates, every
+route and the default must include a human group, and it can never
+approve alone or at all. With routing configured, the approver APIs
+(statement gate `POST /_curlix/statements/{id}/approve|reject` and
+MCP `POST /_curlix/approvals/{id}/approve|reject`) additionally
+require `X-Curlix-Approver-Id` naming a routed human candidate;
+the held-call list and the MCP approval-status lookup
+(`GET /_curlix/approvals/{id}`, caller or approver token) show
+`approver_groups`, `approver_candidates`, and `advisory_groups`.
+Slack/Teams decisions keep their own user-id allowlists as the
+authority. The resolved block is carried as
+`CURLIX_AGENT_APPROVERS`; env still wins over YAML.
 
 ## Safety Rules (`policy.mode` / `policy.rules`)
 
@@ -365,29 +448,43 @@ policy:
     # excluded). Audit carries the entity type only, never the value.
     - {name: no-ssn-in-request, type: pii, entities: [US_SSN, CREDIT_CARD], action: deny}
     # metadata: key/value glob. Keys: protocol, caller, listener,
-    # method, subject, command/collection (MongoDB), or an
-    # X-Curlix-Metadata-<key> request header (HTTP).
-    - {name: hold-prod-caller, type: metadata, key: environment, value: "prod*", action: hold}
+    # method, subject, a listener label (labels: below),
+    # command/collection (MongoDB), or an
+    # X-Curlix-Metadata-<key> request header (HTTP). Operator
+    # labels overwrite caller-supplied metadata headers.
+    - {name: hold-prod-caller, type: metadata, key: env, value: "prod*", action: hold}
+    # mcp_tool: tool name glob, judged on every MCP tools/call.
+    - {name: no-delete-tool, type: mcp_tool, tool: "delete_*", action: deny}
+    # ssh_command: whole-command glob. Audit carries the rule
+    # name/detail only, never the command text.
+    - {name: hold-sudo, type: ssh_command, command: "sudo *", action: hold}
+    # kubernetes: verb (get|list|watch|create|update|patch|delete
+    # or glob), resource plural glob, namespace glob; at least one
+    # set, every set field must match.
+    - {name: no-prod-secret-delete, type: kubernetes, verb: delete,
+       resource: secrets, namespace: prod, action: deny}
 ```
 
 Where each type is enforced:
 
-| Type | Database statement gate | HTTP listener |
-|---|---|---|
-| `table` | PostgreSQL/MySQL/SQL Server statements (lexical table extraction, read/write per table) and MongoDB collections; SQL listeners via `statementGate` | — |
-| `http_resource` | — | request, before upstream |
-| `http_status` | — | response, before caller |
-| `http_header` | — | request and/or response phase |
-| `pii` | SQL statement text | path/query/body/header values |
-| `metadata` | `protocol` (MongoDB also `command`, `collection`) | `caller`/`listener`/`method`/`subject`/`protocol` + `X-Curlix-Metadata-*` headers |
+| Type | Enforced on |
+|---|---|
+| `table` | PostgreSQL/MySQL/SQL Server statements (lexical table extraction, read/write per table) and MongoDB collections; SQL listeners via `statementGate` |
+| `http_resource` | HTTP request, before upstream |
+| `http_status` | HTTP response, before caller |
+| `http_header` | HTTP request and/or response phase |
+| `pii` | SQL statement text; HTTP path/query/body/header values |
+| `metadata` | every listener: `protocol`/`caller`/`listener` + listener `labels` (HTTP also `method`/`subject` + `X-Curlix-Metadata-*` headers; MongoDB also `command`, `collection`) |
+| `mcp_tool` | MCP `tools/call`, before upstream; hold uses the exact-call approval flow |
+| `ssh_command` | SSH exec commands and interactive shell lines, before upstream |
+| `kubernetes` | Kubernetes API requests (verb/resource/namespace from method+path), before upstream; hold waits for the approver |
 
 Honest limits: table extraction is a conservative lexical scan, not
 a full SQL parser (literals/comments blanked, CTE names excluded,
 unknown verbs count as read+write); `pii` does not scan MongoDB
 documents, gRPC messages, SSH commands, or MCP tool calls, whose
-summaries stay value-free; rules do not apply to MCP, SSH,
-Kubernetes, gRPC, or RDP listeners in this release. A rule whose
-type does not apply to a listener simply does not fire there; keep
+summaries stay value-free; rules do not apply to gRPC or RDP
+listeners in this release. A rule whose type does not apply to a listener simply does not fire there; keep
 direct network access to the resource closed so the governed
 listener is the only path.
 
@@ -395,8 +492,11 @@ The advanced form carries the same entries:
 `agent.statementGate.mode` / `.rules` for database statements,
 `agent.sqlListeners[].statementGate.mode` / `.rules`, and
 `agent.httpListeners[].rulePolicy.mode` / `.rules` per HTTP
-listener. Rule entries keep the snake_case field names above in
-every form.
+listener, `agent.mcpListeners[].rulePolicy` and
+`agent.sshListeners[].rulePolicy` likewise. Rule entries keep the
+snake_case field names above in every form. The simple `policy:`
+rules feed every listener; a type that does not apply to a
+listener simply does not fire there.
 
 ## Listeners per protocol (simple schema)
 
@@ -408,8 +508,8 @@ Full example: [`examples/all-listeners/`](../examples/all-listeners/).
 | Protocol | Extra fields | Required extras |
 |---|---|---|
 | `postgres` `mysql` `mongodb` `mssql` | — | — |
-| `http` | `caller_name`, `caller_token`, `upstream_token`, `read_only`, `write_action`, `allowed_paths`, `blocked_paths`, `deny_words` | caller token |
-| `mcp` | `caller_name`, `caller_token`, `upstream_token`, `allow_tools`, `hold_tools`, `block_tools` | caller token; unlisted tools blocked by default |
+| `http` | `caller_name`, `caller_token`, `upstream_token`, `read_only`, `write_action`, `allowed_paths`, `blocked_paths`, `deny_words` | caller token or `google_identity` |
+| `mcp` | `caller_name`, `caller_token`, `upstream_token`, `allow_tools`, `hold_tools`, `block_tools` | caller token or `google_identity`; unlisted tools blocked by default |
 | `ssh` | `caller_name`, `upstream_user`, `upstream_password`, `upstream_key_file`, `upstream_host_key`, `host_key_file`, `caller_password`, `authorized_keys`, `blocked_patterns`, `hold_patterns`, `approver_listen` | pinned `upstream_host_key`, caller auth |
 | `kubernetes` | `credential_exchange_url`, `client_tls_self_signed`, `client_tls_cert_file`, `client_tls_key_file` | credential-exchange URL + client TLS; one per Sidecar |
 
@@ -424,8 +524,11 @@ Every `listeners:` entry (PostgreSQL, MySQL, MongoDB, SQL Server, HTTP,
 MCP, SSH, Kubernetes) accepts the same shared knobs. The advanced form
 spells them camelCase (`maxConns`, `idleTimeout`, `network`,
 `downstreamTls`, `identityHeader`, `callerTokenHeader`,
-`passthroughUsers`) on `agent.httpListeners` / `agent.mcpListeners` /
-`agent.sshListeners` / `targets[]`. Invalid values fail startup and
+`passthroughUsers`, `labels`, `credentialPool`, `googleIdentity`
+with `allowedDomains`, `policyOverride`, `maskOverride`) on
+`agent.httpListeners` / `agent.mcpListeners` /
+`agent.sshListeners` / `targets[]` (pool/google/mask restrictions
+above apply in both schemas). Invalid values fail startup and
 `--validate` — nothing silently falls back to a weaker listener.
 
 | Field | Default | Applies to | Meaning |
@@ -437,6 +540,11 @@ spells them camelCase (`maxConns`, `idleTimeout`, `network`,
 | `caller_token: {header, env/file}` | `Authorization: Bearer` or `X-Curlix-Caller-Token` | http, mcp | Read the caller token only from the named header (optional `Bearer ` prefix). Also `{header: X-Api-Key, secret: {env: NAME}}`. The header is stripped before forwarding upstream. |
 | `identity_header` | off | http, mcp | Header carrying the end-user identity for recording attribution (audit logs carry its byte count only, never the raw value); forwarded upstream only as `X-Curlix-Agent-Identity`, never as the raw header. **Not authentication**: the caller token still gates every request, and anyone holding it can claim any identity — only trust this header when the downstream hop is trusted (for example a local proxy that sets it and strips client-supplied values). A missing identity is refused. |
 | `passthrough_users` | off | http, mcp | Allowlist of `identity_header` values that may pass through; any other identity is refused with 403. Requires `identity_header`. Masking and Safety Rules still apply to listed users. |
+| `labels` | off | all | Listener context map (`labels: {env: prod, team: payments}`): operator-set metadata propagated to audit records (`labels` field) and `metadata` Safety Rules on every call. Keys are lowercase `[a-z][a-z0-9_]*`, max 32, and may not shadow reserved keys (`protocol`, `caller`, `listener`, `method`, `subject`, `tool`, `verb`, `resource`, `namespace`). Caller-supplied metadata headers can never overwrite a label. |
+| `credential_pool` | off | http, mcp, ssh | Rotates agent-held upstream credentials: `strategy: round_robin` (default) or `least_used`, `cooldown` (default `30s`, max `1h`), and at least two `credentials` (`{name, token: {env:}/{file:}}` for http/mcp; `{name, username, password: {env:}/{file:}}` for ssh). A credential that fails (transport error, upstream 401/403/429/5xx, SSH dial failure) is skipped until its cooldown passes; when every credential is cooling down the call is refused (503 / dial failure) rather than reusing a known-bad credential. Audit carries the credential `name` only, never the secret. Set only one of `upstream_token`/`upstream_password` or `credential_pool`. Rejected on database/Kubernetes listeners: their upstream identity is per-session and is never pooled. |
+| `google_identity` | off | http, mcp | Google ID-token caller auth: `{audience: <OAuth client id>, allowed_domains: [example.com], caller: <caller entry name>}`. The caller sends `Authorization: Bearer <Google ID token>`; signature/issuer/audience/expiry are verified against Google's JWKS (fetch allowlisted to `www.googleapis.com`/`accounts.google.com` over https, redirects off the allowlist refused; `jwks_url` may only name those hosts). A verified email is required, and its domain (and the `hd` claim when present) must be in `allowed_domains` when set. The subject maps to the one operator-bound caller entry (`caller`, default the simple-schema caller name / `google` advanced) and its safety rules; token claims never pick a role. With `google_identity`, `caller_token` is optional. |
+| `policy_override` | off | all | Extra typed Safety Rules for this listener only (`{mode, rules: [...]}`), merged **tighten-only** into the global `policy:`: rules are additive, `mode: observe` never loosens an enforced global, and redefining a global rule name is rejected. A hold rule needs the approver (`policy.approver_token` + `approver_listen`, or Slack where supported). |
+| `mask_override` | off | http, mcp | Extra response masking for this listener only (`{entities: [...], fields: [...]}`), merged **tighten-only** into the global `mask:`: entities/fields are added, never removed; listing entities that drop a global entity is a config error, and `enabled: false` is always rejected. |
 
 ```yaml
 listeners:
@@ -521,6 +629,115 @@ treated as secret and redacted in `config print`); operators
 configure the YAML blocks, not the env value. Helm:
 `adminAudit.configJson`, rendered into the chart Secret.
 
+## JSON and extension keys
+
+The config file may be JSON instead of YAML: name it `curlix.json`
+(or pass any `--config` file whose content is a JSON object). Field
+names, nesting, secret references (`{"env": "NAME"}` /
+`{"file": "/path"}`), strict unknown-field rejection, and validation
+are identical to YAML. Duplicate keys are rejected in both formats,
+and the file is capped at 4 MiB.
+
+Keys starting with `x-` are extension keys: allowed at any schema
+mapping (top level, a block, a listener entry) in YAML and JSON, and
+ignored — use them for your own tooling metadata (`x-owner`,
+`x-ticket`). They are never read by Curlix. Free-form maps keep
+their keys: a telemetry header named `x-custom-auth` is a real
+header, not an extension.
+
+## Hot reload (`reload:`)
+
+The running Sidecar/Agent/Gateway polls the config file (content
+hash, every `reload.poll_seconds`, default 2s) and reloads on
+change. Reload is validate-then-swap, atomic, and fail-closed:
+
+- A file that fails validation (syntax, unknown field, bad secret
+  ref, bad CA, …) is **rejected whole**; the last-good config keeps
+  serving. There is never a partial apply.
+- **Reloadable fields** apply live: `log_level` /
+  `observability.logLevel` and `telemetry.sample_ratio`.
+- **Restart-required fields** are everything else — listeners and
+  upstreams, `mask`/`masking`, `policy`, identity, Gateway
+  addresses, `tls`, `trust`, telemetry endpoint/headers/service
+  name, `admin`/`audit`, `control_plane`, and `reload` itself. If a
+  change touches any of them, nothing is swapped (not even the
+  reloadable fields in the same edit) and the process keeps the
+  last-good config until restarted with the new file.
+- Every decision is an audit event (`event=config_reload`,
+  `outcome=applied|rejected|restart_required`, changed/restart key
+  **names only** — never values) and, with telemetry on, a metric
+  and span. The same bad content is reported once, not every poll;
+  a deleted file is reported once and last-good keeps serving.
+- `reload.enabled: false` turns polling off (restart to re-enable).
+  CLI flags and env vars still win over the file after a reload.
+
+```yaml
+reload:
+  enabled: true        # default
+  poll_seconds: 2      # 1..60
+```
+
+## Trust roots for upstream TLS (`trust:`)
+
+Extra CA roots for verifying upstream TLS, for resources behind a
+private CA. Applies to the native database hop (with
+`tls.upstreamMode: verify-ca|verify-full`), HTTP/MCP/SQL/gRPC
+listener upstreams, and the telemetry exporter. System roots are
+replaced by this bundle on those hops, so include every root those
+upstreams need.
+
+```yaml
+trust:
+  ca_file: /etc/curlix/ca.pem   # PEM bundle of CA certificates
+  ca_dir: /etc/curlix/ca.d      # and/or a flat directory of PEM files
+```
+
+Fail closed: a missing file, empty directory, subdirectory,
+non-CA or expired/not-yet-valid certificate, private key, or
+trailing garbage is a startup/reload error — never a fallback to
+system roots or unverified TLS. `trust` conflicts with
+`tls.upstreamCaFile` and per-listener `upstreamCaFile` /
+`upstreamInsecureSkipVerify` (one place per field; keep one).
+Restart-required on change. Helm: mount the file and reference it
+from `curlix.yaml`, or set `CURLIX_AGENT_TRUST_CA_PEM` via extraEnv.
+
+## Telemetry OTLP exporter (`telemetry:`, opt-in)
+
+Off by default: absent block (or `enabled: false`) means no
+exporter and no outbound telemetry traffic. When set, Curlix posts
+OTLP/HTTP JSON to `<endpoint>/v1/metrics` and `<endpoint>/v1/traces`
+every 30s and once at shutdown.
+
+```yaml
+telemetry:
+  endpoint: https://otel-collector.internal:4318  # collector base URL
+  service_name: curlix-sidecar                    # default curlix-<role>
+  sample_ratio: 0.25                              # trace sampling 0..1, default 1
+  headers:
+    Authorization: {env: OTEL_AUTH}               # secret refs only
+```
+
+What is sent: `service.name`, config-reload counts by outcome
+(`curlix.config.reloads`), dropped-record counts, and spans for
+process start and config reload with operation/protocol/outcome
+labels only. Statement text, payloads, and PII cannot be attached —
+the record API has no field for them, and label values outside a
+short safe charset are replaced with `other`. Metrics are counts
+and are not sampled; `sample_ratio` samples traces and is
+hot-reloadable.
+
+Endpoint rules (fail closed): https required (http only on
+loopback, for a local collector), no embedded credentials (use
+`headers` secret refs), no query/fragment, never a cloud-metadata
+address. A private/in-cluster collector address is your explicit
+choice and is allowed; `trust:` roots verify its TLS. Header
+values are secrets: sent only to the collector, redacted in
+`config print`, never logged. A dead collector drops batches
+(counted in `curlix.telemetry.dropped`) and never blocks governed
+traffic. Helm: `masking.telemetry.*` values; headers via
+`CURLIX_AGENT_TELEMETRY_OTLP_HEADERS` (JSON object) from your
+secret store.
+
 ## Advanced schema
 
 `identity` / `gateway` / `agent` / `targets` / `tls` configure the
@@ -528,7 +745,8 @@ Agent + Gateway fallback: org/agent identity and key, Gateway
 addresses and rate limits, per-protocol listeners
 (`agent.httpListeners`, `agent.mcpListeners`, `agent.grpcListeners`,
 `agent.sqlListeners`, `agent.sshListeners`, `agent.rdpListeners`),
-WASM `agent.plugins`, `agent.statementGate`, `agent.recording`,
+`agent.plugins` (same entries as top-level `plugins:`),
+`agent.statementGate`, `agent.recording`,
 `agent.accessGrants`, and `agent.auth` (SAML/SCIM). Per-listener
 detail: [http-listener.md](http-listener.md),
 [mcp-listener.md](mcp-listener.md),
@@ -564,6 +782,10 @@ Identity key DSN:
 | `control_plane.heartbeat_seconds … out of range` | Use 5..3600 |
 | `masking.llm.endpoint …` | http(s) URL with host, no credentials/fragment/metadata |
 | `env.X: unknown environment variable` | Use a recognized `CURLIX_*` name |
+| `duplicate config key` | Remove the duplicate (YAML and JSON) |
+| `trust.ca_file …` | Point at a PEM bundle of currently-valid CA certificates |
+| `telemetry.endpoint …` | https collector base URL (http loopback only), headers as secret refs |
+| `reload.poll_seconds …` | Use 1..60 |
 
 ## Field reference
 
@@ -578,6 +800,24 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 |---|---|---|---|---|---|
 | `log_level` | string | optional | info | `CURLIX_AGENT_LOG_LEVEL` |  |
 
+### `plugins`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `plugins` | list | optional | — | `CURLIX_AGENT_PLUGINS` | safety rule / mask / judge hooks; merged with `agent.plugins`; see [ssh-rdp-wasm.md](ssh-rdp-wasm.md) |
+| `plugins[].name` | string | required | — | — | unique across `plugins` + `agent.plugins` |
+| `plugins[].protocol` | string | optional | `wasm` | — | `wasm` \| `http` \| `grpc` (http/grpc are judge endpoints) |
+| `plugins[].module` | string | wasm: required | — | — | `.wasm` file on the agent host (`path` is the legacy spelling) |
+| `plugins[].url` | string | http/grpc: required | — | — | judge endpoint; `https://…` or `grpcs://host:port`; plaintext only on loopback; this endpoint is the egress allowlist |
+| `plugins[].sha256` | string | wasm: required | — | — | pinned hex digest of the module, verified before load (`shasum -a 256 <module>`) |
+| `plugins[].hooks` | list of string | optional | `[safety_rule]` | — | `safety_rule` \| `mask` (wasm only) \| `judge` |
+| `plugins[].enforced` | bool | optional | `true` | — | failure blocks; `false` = advisory (audited, call proceeds) unless `on_error` is set |
+| `plugins[].on_error` | string | optional | — | — | `deny` (block) \| `hold` (approval) on plugin error/timeout/hash mismatch at call time; wins over `enforced` |
+| `plugins[].timeout` | string | optional | `250ms` | — | per call, max `10s` |
+| `plugins[].memoryPages` | int | optional | `256` | — | wasm only, 64KiB pages, max `4096` |
+| `plugins[].maxOutputBytes` | int | optional | `65536` | — | stdout / judge response cap, max `1048576` |
+| `plugins[].token` | secret ref | optional | — | — | http/grpc judge bearer token |
+
 ### `mask`
 
 | Field | Type | Required | Default | Env equivalent | Notes |
@@ -588,7 +828,7 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `mask.entities` | list of string | optional | — | `CURLIX_AGENT_MASK_ENTITIES` |  |
 | `mask.ignored` | list of string | optional | — | `CURLIX_AGENT_MASK_IGNORED_ENTITIES` | subtracted from entities/default set |
 | `mask.ner.enabled` | bool | optional | — | `CURLIX_AGENT_MASK_NER_ENABLED` |  |
-| `mask.ner.models_dir` | string | optional | — | `CURLIX_AGENT_MASK_NER_MODELS_DIR` | missing model fails closed when enabled |
+| `mask.ner.models_dir` | string | optional | — | `CURLIX_AGENT_MASK_NER_MODELS_DIR` | gazetteer.json or registered model backend; missing/corrupt fails closed when enabled |
 | `mask.ner.threads` | int | optional | — | `CURLIX_AGENT_MASK_NER_THREADS` | >= 1 |
 | `mask.rules` | object/list | optional | — | — |  |
 | `mask.rules[].name` | string | optional | — | — |  |
@@ -619,19 +859,23 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `policy.mode` | string | optional | enforce | — | enforce \| observe (rules audited would_deny/would_hold, forwarded) |
 | `policy.rules` | list | optional | — | — | typed Safety Rules; invalid rule fails startup closed |
 | `policy.rules[].name` | string | required* | — | — | unique rule name |
-| `policy.rules[].type` | string | required* | — | — | table \| http_resource \| http_status \| http_header \| pii \| metadata |
+| `policy.rules[].type` | string | required* | — | — | table \| http_resource \| http_status \| http_header \| pii \| metadata \| mcp_tool \| ssh_command \| kubernetes |
 | `policy.rules[].action` | string | optional | deny | — | deny \| hold (hold needs an approver) |
 | `policy.rules[].message` | string | optional | — | — | operator message shown when the rule blocks |
 | `policy.rules[].table` | string | required* | — | — | table type: name glob |
 | `policy.rules[].access` | string | optional | both | — | table/http_resource: read \| write |
-| `policy.rules[].resource` | string | required* | — | — | http_resource: path glob |
+| `policy.rules[].resource` | string | required* | — | — | http_resource: path glob; kubernetes: resource plural glob |
 | `policy.rules[].method` | string | optional | — | — | http_resource: HTTP method |
 | `policy.rules[].statuses` | list of int | required* | — | — | http_status: upstream status codes |
 | `policy.rules[].header` | string | required* | — | — | http_header: header name |
 | `policy.rules[].value` | string | optional | — | — | http_header/metadata: value glob |
 | `policy.rules[].phase` | string | optional | both | — | http_header: request \| response |
 | `policy.rules[].entities` | list of string | required* | — | — | pii: detector entities in the request |
-| `policy.rules[].key` | string | required* | — | — | metadata: key name |
+| `policy.rules[].key` | string | required* | — | — | metadata: key name (incl. listener labels) |
+| `policy.rules[].tool` | string | required* | — | — | mcp_tool: tool name glob |
+| `policy.rules[].command` | string | required* | — | — | ssh_command: whole-command glob (never audited) |
+| `policy.rules[].verb` | string | optional | — | — | kubernetes: get/list/watch/create/update/patch/delete or glob |
+| `policy.rules[].namespace` | string | optional | — | — | kubernetes: namespace glob |
 
 ### `listeners`
 
@@ -679,6 +923,22 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `listeners[].caller_token.secret` | secret ref | optional | — | — | http/mcp: caller token secret |
 | `listeners[].identity_header` | string | optional | — | — | http/mcp: end-user identity header (attribution, not auth) |
 | `listeners[].passthrough_users` | list of string | optional | — | — | http/mcp: identity allowlist; requires identity_header |
+| `listeners[].labels` | map of string | optional | — | — | context map to audit + metadata rules; reserved keys rejected |
+| `listeners[].credential_pool.strategy` | string | optional | round_robin | — | http/mcp/ssh: round_robin \| least_used |
+| `listeners[].credential_pool.cooldown` | duration | optional | 30s | — | health-skip window after a credential failure; max 1h |
+| `listeners[].credential_pool.credentials[].name` | string | required* | — | — | audit name, never the secret |
+| `listeners[].credential_pool.credentials[].token` | secret ref | optional | — | — | http/mcp upstream bearer token |
+| `listeners[].credential_pool.credentials[].username` | string | optional | — | — | ssh upstream username |
+| `listeners[].credential_pool.credentials[].password` | secret ref | optional | — | — | ssh upstream password |
+| `listeners[].google_identity.audience` | string | required* | — | — | http/mcp: OAuth client id the ID token must be minted for |
+| `listeners[].google_identity.allowed_domains` | list of string | optional | — | — | verified email/hd domain allowlist |
+| `listeners[].google_identity.caller` | string | optional | caller name | — | caller entry whose safety rules apply |
+| `listeners[].google_identity.jwks_url` | string | optional | Google JWKS | — | https on www.googleapis.com/accounts.google.com only |
+| `listeners[].policy_override.mode` | string | optional | enforce | — | tighten-only vs global policy; observe never loosens |
+| `listeners[].policy_override.rules` | list | optional | — | — | additive typed Safety Rules for this listener |
+| `listeners[].mask_override.entities` | list of string | optional | — | — | http/mcp: added masking entities; dropping a global entity is an error |
+| `listeners[].mask_override.fields` | list of string | optional | — | — | http/mcp: added masked JSON fields |
+| `listeners[].mask_override.enabled` | bool | optional | — | — | false is rejected (overrides only tighten) |
 
 ### `control_plane`
 
@@ -707,6 +967,23 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `analyzer.actions.low` | string | optional | allow | — | must not exceed medium |
 | `analyzer.trigger` | object | optional | all calls | — | operations/tables/resources/any/exclude |
 | `listeners[].analyzer_trigger` | object | optional | — | — | per-listener override, needs enabled analyzer |
+| `analyzer.prompt_template` | string | optional | built-in | — | label placeholders only, max 8000 chars |
+| `analyzer.resource_check.fields` | list of string | optional | all labels | — | kind, name, resource, operation, tables, argument_keys, floor |
+| `analyzer.tuning.temperature` | number | optional | — | — | 0..2 |
+| `analyzer.tuning.top_p` | number | optional | — | — | over 0, at most 1 |
+| `analyzer.tuning.top_k` | int | optional | — | — | at least 1 |
+| `analyzer.tuning.seed` | int | optional | — | — | any integer |
+| `analyzer.tuning.max_output_tokens` | int | optional | — | — | 1..100000 |
+| `analyzer.tuning.max_retries` | int | optional | 0 | — | 0..5, retryable failures only |
+| `analyzer.tuning.thinking` | string | optional | — | — | off, low, medium, high |
+| `analyzer.tuning.effort` | string | optional | — | — | low, medium, high |
+| `approvers.groups[].name` | string | required* | — | `CURLIX_AGENT_APPROVERS` | unique group name |
+| `approvers.groups[].kind` | string | optional | human | — | human or ai (ai = advisory only) |
+| `approvers.groups[].candidates` | list of string | required* | — | — | human approver ids; forbidden for ai |
+| `approvers.routes[].risk` | string | optional | any | — | low, medium, high (incl. critical), critical |
+| `approvers.routes[].resource` | string | optional | any | — | resource glob, e.g. payments_* |
+| `approvers.routes[].groups` | list of string | required* | — | — | must include a human group |
+| `approvers.default_group` | string | optional | — | — | human group when no route matches |
 
 ### `admin` / `audit`
 
@@ -722,6 +999,24 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `audit.async_queue_size` | int | optional | 0 | — | 0 = synchronous writes |
 | `audit.memory_buffer` | int | optional | 1024 | — | in-memory events for the admin API |
 | `audit.fail_open` | bool | optional | false | — | false = audit failure stops serving (fail closed) |
+
+### `trust` / `telemetry` / `reload`
+
+| Field | Type | Required | Default | Env equivalent | Notes |
+|---|---|---|---|---|---|
+| `trust` | object | optional | — | — | extra upstream TLS roots; restart-required |
+| `trust.ca_file` | string | optional | — | `CURLIX_AGENT_TRUST_CA_PEM` (resolved bundle) | PEM CA bundle; validated, fail closed |
+| `trust.ca_dir` | string | optional | — | — | flat directory of PEM CA files |
+| `telemetry` | object | optional | — | — | opt-in OTLP exporter; absent = off |
+| `telemetry.enabled` | bool | optional | true when block present | — | false = no exporter, secrets not resolved |
+| `telemetry.endpoint` | string | required* | — | `CURLIX_AGENT_TELEMETRY_OTLP_ENDPOINT` | collector base URL; https (http loopback only) |
+| `telemetry.service_name` | string | optional | curlix-<role> | `CURLIX_AGENT_TELEMETRY_SERVICE_NAME` | letters/digits/`-`/`_`/`.` |
+| `telemetry.sample_ratio` | number | optional | 1 | `CURLIX_AGENT_TELEMETRY_SAMPLE_RATIO` | trace sampling 0..1; hot-reloadable |
+| `telemetry.headers` | map of secret ref | optional | — | `CURLIX_AGENT_TELEMETRY_OTLP_HEADERS` (JSON, secret) | header name → `{env:}`/`{file:}` only |
+| `reload` | object | optional | — | — | config hot reload |
+| `reload.enabled` | bool | optional | true | `CURLIX_AGENT_CONFIG_RELOAD_ENABLED` | restart to re-enable |
+| `reload.poll_seconds` | int | optional | 2 | `CURLIX_AGENT_CONFIG_RELOAD_POLL_SECONDS` | 1..60 |
+| `x-*` | any | optional | — | — | extension key at any schema mapping; allowed, ignored |
 
 ### `identity`
 
@@ -966,14 +1261,19 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `agent.rdpListeners[].idleTimeout` | string | optional | — | — |  |
 | `agent.rdpListeners[].maxSessionDuration` | string | optional | — | — |  |
 | `agent.rdpListeners[].maxSessions` | int | optional | — | — |  |
-| `agent.plugins` | object/list | optional | — | — |  |
-| `agent.plugins[].name` | string | optional | — | — |  |
-| `agent.plugins[].path` | string | optional | — | — |  |
-| `agent.plugins[].hooks` | list of string | optional | — | — |  |
-| `agent.plugins[].enforced` | bool | optional | — | — |  |
-| `agent.plugins[].timeout` | string | optional | — | — |  |
-| `agent.plugins[].memoryPages` | int | optional | — | — |  |
-| `agent.plugins[].maxOutputBytes` | int | optional | — | — |  |
+| `agent.plugins` | list | optional | — | `CURLIX_AGENT_PLUGINS` | same entries as top-level `plugins`, merged |
+| `agent.plugins[].name` | string | required | — | — | unique |
+| `agent.plugins[].protocol` | string | optional | `wasm` | — | `wasm` \| `http` \| `grpc` |
+| `agent.plugins[].module` / `.path` | string | wasm: required | — | — | `.wasm` file; keep one spelling |
+| `agent.plugins[].url` | string | http/grpc: required | — | — | judge endpoint, egress allowlist |
+| `agent.plugins[].sha256` | string | wasm: required | — | — | pinned module digest, verified before load |
+| `agent.plugins[].hooks` | list of string | optional | `[safety_rule]` | — | `safety_rule` \| `mask` \| `judge` |
+| `agent.plugins[].enforced` | bool | optional | `true` | — | failure blocks unless advisory |
+| `agent.plugins[].onError` / `.on_error` | string | optional | — | — | `deny` \| `hold` on error/timeout |
+| `agent.plugins[].timeout` | string | optional | `250ms` | — | per call, max `10s` |
+| `agent.plugins[].memoryPages` | int | optional | `256` | — | wasm only |
+| `agent.plugins[].maxOutputBytes` | int | optional | `65536` | — | output/response cap |
+| `agent.plugins[].token` | secret ref | optional | — | — | http/grpc judge bearer token |
 | `agent.statementGate` | object/list | optional | — | — |  |
 | `agent.statementGate.holdAt` | int | optional | — | — |  |
 | `agent.statementGate.blockAt` | int | optional | — | — |  |
@@ -1055,7 +1355,7 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `masking.entities` | list of string | optional | — | `CURLIX_AGENT_MASK_ENTITIES` |  |
 | `masking.ignored` | list of string | optional | — | `CURLIX_AGENT_MASK_IGNORED_ENTITIES` | subtracted from entities/default set |
 | `masking.ner.enabled` | bool | optional | — | `CURLIX_AGENT_MASK_NER_ENABLED` |  |
-| `masking.ner.modelsDir` | string | optional | — | `CURLIX_AGENT_MASK_NER_MODELS_DIR` | missing model fails closed when enabled |
+| `masking.ner.modelsDir` | string | optional | — | `CURLIX_AGENT_MASK_NER_MODELS_DIR` | gazetteer.json or registered model backend; missing/corrupt fails closed when enabled |
 | `masking.ner.threads` | int | optional | — | `CURLIX_AGENT_MASK_NER_THREADS` | >= 1 |
 | `masking.rules` | object/list | optional | — | — | same strategies as `mask.rules` |
 | `masking.rules[].name` | string | optional | — | — |  |

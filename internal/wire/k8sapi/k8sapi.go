@@ -15,6 +15,8 @@ import (
 	"os"
 	"strings"
 
+	"github.com/curlix-io/curlix/internal/safetyrules"
+	"github.com/curlix-io/curlix/internal/statementgate"
 	"github.com/curlix-io/curlix/internal/wire"
 )
 
@@ -59,6 +61,19 @@ type Engine struct {
 	// is optional, kubectl always speaks HTTPS to a Kubernetes API server, so there is no plaintext
 	// fallback here.
 	clientTLS *tls.Config
+	// policy/labels/gate are the typed Safety Rule wiring
+	// (kubernetes verb/resource/namespace + metadata rules).
+	// The gate decides deny/hold/observe and audits with labels;
+	// without a gate, deny still blocks and hold fails closed.
+	policy safetyrules.Policy
+	labels map[string]string
+	gate   *statementgate.Gate
+}
+
+// SetPolicy attaches typed Safety Rules to the engine. Call before
+// ProxyInject; not safe to change while serving.
+func (e *Engine) SetPolicy(policy safetyrules.Policy, labels map[string]string, gate *statementgate.Gate) {
+	e.policy, e.labels, e.gate = policy.Normalized(), labels, gate
 }
 
 // New returns a Kubernetes API engine that terminates client TLS using cfg.
@@ -138,6 +153,12 @@ func (e *Engine) ProxyInject(ctx context.Context, client, upstream net.Conn, res
 			continue
 		}
 
+		if err := e.checkPolicy(ctx, req, recorder); err != nil {
+			_ = writeErrorResponse(tlsClient, req, http.StatusForbidden, err.Error())
+			drainAndClose(req.Body)
+			continue
+		}
+
 		if upstreamTLS == nil {
 			upstreamTLS, err = negotiateUpstreamTLS(upstream, cred)
 			if err != nil {
@@ -158,6 +179,52 @@ func (e *Engine) ProxyInject(ctx context.Context, client, upstream net.Conn, res
 			return err
 		}
 	}
+}
+
+// checkPolicy judges one request against typed Safety Rules.
+// The gate path audits deny/hold/observe with listener labels and
+// blocks until a hold is approved; the no-gate path still denies
+// and fails holds closed (no approver can decide).
+func (e *Engine) checkPolicy(ctx context.Context, req *http.Request, recorder wire.Recorder) error {
+	if e.policy.Empty() {
+		return nil
+	}
+	decision := ClassifyQuery(req.Method, req.URL.Path, req.URL.RawQuery)
+	ruleCtx := safetyrules.Context{
+		Kubernetes: true, Verb: decision.Verb,
+		Resource: decision.Resource, Namespace: decision.Namespace,
+		Metadata: map[string]string{"listener": "kubernetes"},
+	}
+	summary := "kubernetes " + decision.Verb + " " + decision.Resource
+	if decision.Namespace != "" {
+		summary += " namespace " + decision.Namespace
+	}
+	if e.gate != nil {
+		if err := e.gate.CheckRequest(ctx, statementgate.Request{
+			Protocol: "kubernetes", Summary: summary,
+			Hash: statementgate.HashBytes([]byte(summary)), RuleContext: ruleCtx,
+			Labels: e.labels,
+		}); err != nil {
+			wire.RecordDenied(recorder, "command blocked by Safety Rule")
+			return errors.New("command blocked by Safety Rule")
+		}
+		return nil
+	}
+	metadata := map[string]string{"protocol": "kubernetes", "listener": "kubernetes"}
+	for k, v := range e.labels {
+		metadata[k] = v
+	}
+	ruleCtx.Metadata = metadata
+	match, err := e.policy.MatchContext(ruleCtx)
+	if err != nil {
+		wire.RecordDenied(recorder, "safety rule unavailable")
+		return errors.New("a Safety Rule could not be evaluated; call refused")
+	}
+	if match == nil || e.policy.Observe() {
+		return nil
+	}
+	wire.RecordDenied(recorder, "command blocked by Safety Rule: "+match.Rule.Name)
+	return errors.New("command blocked by Safety Rule: " + match.Message())
 }
 
 func negotiateUpstreamTLS(upstream net.Conn, cred UpstreamCredential) (*tls.Conn, error) {

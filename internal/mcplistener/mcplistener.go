@@ -32,7 +32,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -50,10 +49,12 @@ import (
 
 	"github.com/curlix-io/curlix/internal/accessgrant"
 	"github.com/curlix-io/curlix/internal/analyzer"
+	"github.com/curlix-io/curlix/internal/approver"
 	"github.com/curlix-io/curlix/internal/identity"
 	"github.com/curlix-io/curlix/internal/listeneropts"
 	"github.com/curlix-io/curlix/internal/mask"
 	"github.com/curlix-io/curlix/internal/recording"
+	"github.com/curlix-io/curlix/internal/safetyrules"
 )
 
 // Tool actions.
@@ -132,8 +133,12 @@ type Config struct {
 	Tools         []ToolPolicy `json:"tools,omitempty"`
 	// DefaultAction judges tools with no matching rule: block (default),
 	// hold, or allow. Allow is an explicit opt-in to unlisted tools.
-	DefaultAction string  `json:"defaultAction,omitempty"`
-	Masking       Masking `json:"masking,omitempty"`
+	DefaultAction string `json:"defaultAction,omitempty"`
+	// RulePolicy is the global typed Safety Rule policy; mcp_tool
+	// and metadata rules judge every tools/call, merged with this
+	// listener's tighten-only policyOverride.
+	RulePolicy safetyrules.Policy `json:"rulePolicy,omitempty"`
+	Masking    Masking            `json:"masking,omitempty"`
 	// Analyzer thresholds tighten tool policy by risk score: at or
 	// above HoldAt an allowed call is held for exact-call approval;
 	// at or above BlockAt it is blocked. Zero disables that action;
@@ -152,6 +157,9 @@ type Config struct {
 	UpstreamTimeout  string `json:"upstreamTimeout,omitempty"` // Go duration, default 30s
 	// UpstreamInsecureSkipVerify is development-only.
 	UpstreamInsecureSkipVerify bool `json:"upstreamInsecureSkipVerify,omitempty"`
+	// UpstreamCAPEM is the trust.ca_file/ca_dir root bundle for
+	// upstream TLS verification (injected by the config layer).
+	UpstreamCAPEM string `json:"upstreamCaPem,omitempty"`
 }
 
 // ParseConfigs decodes and validates the listener list JSON.
@@ -202,6 +210,9 @@ func (c *Config) Validate() error {
 	if u.User != nil {
 		return errors.New("upstream URL must not embed credentials; use upstreamToken")
 	}
+	if err := listeneropts.ValidateUpstreamCA(c.UpstreamCAPEM, c.UpstreamInsecureSkipVerify); err != nil {
+		return err
+	}
 	if len(c.Callers) == 0 {
 		return errors.New("at least one caller is required (no anonymous access)")
 	}
@@ -214,7 +225,11 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("callers[%d]: duplicate caller name %q", i, caller.Name)
 		}
 		names[caller.Name] = true
-		if len(caller.Token) < 16 {
+		googleCaller := c.GoogleIdentity != nil && caller.Name == c.GoogleIdentity.CallerName()
+		if len(caller.Token) < 16 && !googleCaller {
+			return fmt.Errorf("callers[%d] %q: token must be at least 16 characters (use a secret ref)", i, caller.Name)
+		}
+		if caller.Token != "" && len(caller.Token) < 16 {
 			return fmt.Errorf("callers[%d] %q: token must be at least 16 characters (use a secret ref)", i, caller.Name)
 		}
 	}
@@ -271,7 +286,35 @@ func (c *Config) Validate() error {
 	if err := mask.ValidateAnonymizers(c.Masking.Anonymizers); err != nil {
 		return err
 	}
+	if c.GoogleIdentity != nil && !names[c.GoogleIdentity.CallerName()] {
+		return fmt.Errorf("google_identity caller %q matches no configured caller; add a callers entry with that name", c.GoogleIdentity.CallerName())
+	}
+	if c.CredentialPool != nil && c.UpstreamToken != "" {
+		return errors.New("set only one of upstreamToken or credentialPool (one upstream credential source)")
+	}
+	if c.MaskOverride != nil {
+		for _, e := range c.MaskOverride.Entities {
+			if !knownEntity(e) {
+				return fmt.Errorf("mask_override entity %q is not a detector entity (want one of %s, or *)", e, strings.Join(KnownEntities(), ", "))
+			}
+		}
+	}
+	effective, err := c.Options.EffectivePolicy(c.RulePolicy)
+	if err != nil {
+		return err
+	}
+	if effective.HasHoldFor(safetyrules.TypeMCPTool, safetyrules.TypeMetadata, safetyrules.TypePII) &&
+		c.ApproverToken == "" && c.Slack == nil && c.Teams == nil {
+		return errors.New("a hold Safety Rule needs approverToken, slack, or teams so a human can decide")
+	}
 	return nil
+}
+
+// EffectivePolicy is the global rule policy merged with this
+// listener's tighten-only override.
+func (c Config) EffectivePolicy() safetyrules.Policy {
+	effective, _ := c.Options.EffectivePolicy(c.RulePolicy) // validated
+	return effective
 }
 
 func (s *Slack) validate() error {
@@ -314,7 +357,7 @@ func isLoopbackHost(host string) bool {
 
 // KnownEntities lists detector entity types usable in masking.entities.
 func KnownEntities() []string {
-	return []string{"EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "US_SSN", "IP_ADDRESS", "IBAN_CODE", "CRYPTO"}
+	return mask.LocalEntities()
 }
 
 func knownEntity(e string) bool {
@@ -408,6 +451,7 @@ type pending struct {
 	createdAt   time.Time
 	expiresAt   time.Time
 	decidedBy   string
+	route       approver.Decision // approver routing for this hold
 }
 
 // Server is one running listener. Construct with New, serve with Run or
@@ -417,6 +461,8 @@ type Server struct {
 	audit       *slog.Logger
 	client      *http.Client
 	modelScorer analyzer.ModelScorer
+	model       *analyzer.Runtime
+	routing     *approver.Config
 	masker      *mask.Local
 	fields      map[string]bool
 	slackDo     func(req *http.Request) (*http.Response, error)
@@ -424,6 +470,9 @@ type Server struct {
 	teamsVerify *identity.Verifier
 	recorder    *recording.Store
 	grants      *accessgrant.Service
+	google      GoogleVerifier
+	pool        *listeneropts.Pool
+	policy      safetyrules.Policy
 
 	teamsMu       sync.Mutex
 	teamsToken    string
@@ -444,6 +493,13 @@ type Options struct {
 	// labels only (tool name, argument key names, rules floor) and
 	// can only raise the score; an error fails closed.
 	ModelScorer analyzer.ModelScorer
+	// Model is the wired analyzer: runtime (trigger, budget,
+	// actions, fail_open). When set it supersedes ModelScorer.
+	Model *analyzer.Runtime
+	// ApproverRouting routes held calls to approver groups by
+	// risk/resource; the local approver endpoint then only accepts
+	// decisions from a routed human candidate.
+	ApproverRouting *approver.Config
 	// Recorder, when set, captures every governed decision in the
 	// hash-chained session log; an allow that cannot be recorded is
 	// refused instead of executing unrecorded.
@@ -451,6 +507,13 @@ type Options struct {
 	// Grants enforces callers with requireGrant. Required when any
 	// caller sets it; New fails closed otherwise.
 	Grants *accessgrant.Service
+	// GoogleVerifier overrides the Google ID-token verifier (tests).
+	GoogleVerifier GoogleVerifier
+}
+
+// GoogleVerifier verifies one Google ID token.
+type GoogleVerifier interface {
+	Verify(ctx context.Context, token string) (identity.Identity, error)
 }
 
 // New validates cfg and builds a Server. Audit defaults to stdout JSON.
@@ -473,9 +536,26 @@ func New(cfg Config, opts Options) (*Server, error) {
 	}
 	s := &Server{
 		cfg: cfg, audit: audit, client: client, modelScorer: opts.ModelScorer,
+		model: opts.Model, routing: opts.ApproverRouting,
 		recorder: opts.Recorder, grants: opts.Grants,
 		byID: map[string]*pending{}, byPrint: map[string]*pending{},
 		now: opts.Now,
+	}
+	s.policy = cfg.EffectivePolicy()
+	cfg.Masking.Entities, cfg.Masking.Fields = cfg.Options.MergeMaskOverride(cfg.Masking.Entities, cfg.Masking.Fields)
+	s.cfg.Masking = cfg.Masking
+	if cfg.CredentialPool != nil {
+		// Validate() above already accepted the pool config.
+		s.pool, _ = listeneropts.NewPool(*cfg.CredentialPool, opts.Now)
+	}
+	if cfg.GoogleIdentity != nil {
+		if opts.GoogleVerifier != nil {
+			s.google = opts.GoogleVerifier
+		} else {
+			// Validate() above already accepted the google config;
+			// issuer/JWKS are pinned constants.
+			s.google, _ = identity.NewGoogleVerifier(*cfg.GoogleIdentity, nil, opts.Now)
+		}
 	}
 	s.slackDo = client.Do
 	s.teamsDo = client.Do
@@ -524,9 +604,10 @@ func defaultClient(cfg Config) *http.Client {
 		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       90 * time.Second,
 	}
-	if cfg.UpstreamInsecureSkipVerify {
-		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true} //nolint:gosec // explicit dev-only opt-in
-	}
+	// Validate() already rejected a bad bundle/conflict; the
+	// error config trusts nothing, never system roots.
+	tlsCfg, _ := listeneropts.UpstreamTLSConfig(cfg.UpstreamCAPEM, cfg.UpstreamInsecureSkipVerify)
+	transport.TLSClientConfig = tlsCfg
 	return &http.Client{
 		Transport: transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -718,14 +799,14 @@ func (s *Server) serveMCP(w http.ResponseWriter, r *http.Request, start time.Tim
 		writeRPCError(w, nil, http.StatusMethodNotAllowed, -32000, "only POST is supported")
 		return
 	}
-	caller, ok := s.authenticate(r)
+	entry, caller, ok := s.authenticate(r)
 	if !ok {
 		_ = s.record("", "", "", "deny_unauthenticated", http.StatusUnauthorized, 0, "")
 		s.auditEvent(start, "", "", "", "deny_unauthenticated", http.StatusUnauthorized, nil)
 		writeRPCError(w, nil, http.StatusUnauthorized, -32001, "caller token required")
 		return
 	}
-	if s.callerConfig(caller).RequireGrant {
+	if s.callerConfig(entry).RequireGrant {
 		granted, gerr := s.grants.Check(caller, s.cfg.Name)
 		if gerr != nil || !granted {
 			_ = s.record(caller, "", "", "deny_no_grant", http.StatusForbidden, 0, "no current approved access grant")
@@ -789,7 +870,7 @@ func (s *Server) serveToolCall(w http.ResponseWriter, r *http.Request, start tim
 		return
 	}
 	tool := params.Name
-	risk := s.scoreCall(r.Context(), tool, params.Arguments)
+	risk, modelAction := s.scoreCall(r.Context(), tool, params.Arguments)
 	fingerprint, err := callFingerprint(caller, tool, params.Arguments)
 	if err != nil {
 		_ = s.record(caller, req.Method, tool, "deny_malformed_request", http.StatusBadRequest, risk.Score, "")
@@ -797,7 +878,51 @@ func (s *Server) serveToolCall(w http.ResponseWriter, r *http.Request, start tim
 		writeRPCError(w, req.ID, http.StatusBadRequest, -32602, "tool arguments must be a JSON object")
 		return
 	}
-	switch s.judgedAction(tool, risk) {
+	// Typed Safety Rules (mcp_tool/metadata) tighten tool policy:
+	// deny blocks, hold holds an otherwise-allowed call, observe
+	// audits would-deny/would-hold and forwards.
+	action := s.judgedActionModel(tool, risk, modelAction)
+	if !s.policy.Empty() {
+		metadata := s.cfg.Options.ContextMetadata(map[string]string{
+			"protocol": "mcp", "caller": caller, "listener": s.cfg.Name, "tool": tool,
+		})
+		m, merr := s.policy.MatchContext(safetyrules.Context{Tool: tool, Metadata: metadata})
+		if merr != nil {
+			_ = s.record(caller, req.Method, tool, "deny_safety_rule_unavailable", http.StatusServiceUnavailable, risk.Score, "")
+			s.auditEvent(start, caller, req.Method, tool, "deny_safety_rule_unavailable", http.StatusServiceUnavailable, nil)
+			writeRPCError(w, req.ID, http.StatusServiceUnavailable, -32000, "a Safety Rule could not be evaluated; call refused")
+			return
+		}
+		if m != nil {
+			extra := riskExtra(risk)
+			extra["call_fingerprint"] = fingerprint
+			extra["safety_rule"] = m.Rule.Name
+			extra["safety_rule_type"] = m.Rule.Type
+			extra["safety_rule_action"] = m.Rule.Action
+			extra["safety_rule_detail"] = m.Detail
+			switch {
+			case s.policy.Observe():
+				would := "would_deny"
+				if m.Rule.Action == safetyrules.ActionHold {
+					would = "would_hold"
+				}
+				_ = s.record(caller, req.Method, tool, would, 0, risk.Score, "safety_rule="+m.Rule.Name+" "+m.Detail)
+				s.auditEvent(start, caller, req.Method, tool, would, 0, extra)
+			case m.Rule.Action == safetyrules.ActionDeny:
+				_ = s.record(caller, req.Method, tool, "block", http.StatusForbidden, risk.Score, "safety_rule="+m.Rule.Name+" "+m.Detail)
+				s.auditEvent(start, caller, req.Method, tool, "block", http.StatusForbidden, extra)
+				writeToolResult(w, req.ID, true, map[string]any{
+					"status": "blocked_by_policy", "tool": tool, "listener": s.cfg.Name,
+					"safety_rule": m.Rule.Name, "detail": m.Message(),
+					"risk_score": risk.Score, "risk_level": risk.Level, "risk_rules": risk.Rules(),
+				})
+				return
+			case action == ActionAllow:
+				action = ActionHold
+			}
+		}
+	}
+	switch action {
 	case ActionAllow:
 		s.proxy(w, r, start, caller, req, body, tool, fingerprint, risk)
 	case ActionBlock:
@@ -817,18 +942,23 @@ func (s *Server) serveToolCall(w http.ResponseWriter, r *http.Request, start tim
 // scoreCall runs the deterministic analyzer floor for one tool call
 // and folds in the optional inference score (labels only out, score
 // can only rise, error fails closed).
-func (s *Server) scoreCall(ctx context.Context, tool string, raw json.RawMessage) analyzer.Result {
+func (s *Server) scoreCall(ctx context.Context, tool string, raw json.RawMessage) (analyzer.Result, analyzer.Action) {
 	keys, values := argumentShape(raw)
 	floor := analyzer.AnalyzeToolCall(analyzer.ToolCallInput{
 		Tool: tool, ArgumentKeys: keys, StringValues: values,
 	})
-	if s.modelScorer == nil {
-		return floor
+	in := analyzer.ModelInput{
+		Kind: "mcp_tool_call", Name: tool, Resource: s.cfg.Name,
+		Operation: tool, ArgumentKeys: keys, Floor: floor,
 	}
-	score, err := s.modelScorer.ScoreModel(ctx, analyzer.ModelInput{
-		Kind: "mcp_tool_call", Name: tool, ArgumentKeys: keys, Floor: floor,
-	})
-	return analyzer.CombineModel(floor, score, err)
+	if s.model != nil {
+		return s.model.Evaluate(ctx, analyzer.ActionAllow, in)
+	}
+	if s.modelScorer == nil {
+		return floor, analyzer.ActionAllow
+	}
+	score, err := s.modelScorer.ScoreModel(ctx, in)
+	return analyzer.CombineModel(floor, score, err), analyzer.ActionAllow
 }
 
 // argumentShape collects argument key names and string values at any
@@ -869,8 +999,24 @@ func argumentShape(raw json.RawMessage) (keys, values []string) {
 // judgedAction is tool policy tightened by the risk thresholds:
 // risk can turn allow into hold or block, never loosen policy.
 func (s *Server) judgedAction(tool string, risk analyzer.Result) string {
+	return s.judgedActionModel(tool, risk, analyzer.ActionAllow)
+}
+
+// judgedActionModel additionally folds in the model action: block
+// blocks, require_approval holds an otherwise-allowed call, warn
+// proceeds (the model finding rides the audit record). It can only
+// tighten tool policy, never loosen it.
+func (s *Server) judgedActionModel(tool string, risk analyzer.Result, modelAction analyzer.Action) string {
 	action := s.cfg.actionFor(tool)
 	switch s.cfg.Analyzer.Decide(risk.Score) {
+	case analyzer.ActionBlock:
+		return ActionBlock
+	case analyzer.ActionHold:
+		if action == ActionAllow {
+			action = ActionHold
+		}
+	}
+	switch modelAction {
 	case analyzer.ActionBlock:
 		return ActionBlock
 	case analyzer.ActionHold:
@@ -1027,10 +1173,14 @@ func (s *Server) newPendingLocked(caller, tool, fingerprint string, risk analyze
 		return nil, err
 	}
 	now := s.now()
+	route := s.routing.Route(risk.Level, s.cfg.Name)
+	if s.routing != nil && !route.Matched {
+		route = s.routing.Route(risk.Level, tool)
+	}
 	p := &pending{
 		id: "appr_" + hex.EncodeToString(b[:]), caller: caller, tool: tool,
 		fingerprint: fingerprint, risk: risk, status: "pending",
-		createdAt: now, expiresAt: now.Add(s.cfg.approvalTTL()),
+		createdAt: now, expiresAt: now.Add(s.cfg.approvalTTL()), route: route,
 	}
 	s.byID[p.id] = p
 	s.byPrint[fingerprint] = p
@@ -1101,7 +1251,7 @@ func (s *Server) serveApproval(w http.ResponseWriter, r *http.Request, start tim
 		return
 	}
 	isApprover := s.cfg.ApproverToken != "" && tokenEqual(approvalToken(r), s.cfg.ApproverToken)
-	_, isCaller := s.authenticate(r)
+	_, _, isCaller := s.authenticate(r)
 	switch {
 	case r.Method == http.MethodGet && action == "":
 		if !isApprover && !isCaller {
@@ -1113,8 +1263,12 @@ func (s *Server) serveApproval(w http.ResponseWriter, r *http.Request, start tim
 			"caller": snapshot.caller, "tool": snapshot.tool, "listener": s.cfg.Name,
 			"call_fingerprint": snapshot.fingerprint,
 			"risk_score":       snapshot.risk.Score, "risk_level": snapshot.risk.Level,
-			"risk_rules": snapshot.risk.Rules(),
-			"expires_at": snapshot.expiresAt.UTC().Format(time.RFC3339),
+			"risk_rules":          snapshot.risk.Rules(),
+			"expires_at":          snapshot.expiresAt.UTC().Format(time.RFC3339),
+			"approver_groups":     snapshot.route.Groups,
+			"approver_candidates": snapshot.route.Candidates,
+			"advisory_groups":     snapshot.route.AdvisoryGroups,
+			"decided_by":          snapshot.decidedBy,
 		})
 	case r.Method == http.MethodPost && (action == "approve" || action == "reject"):
 		if s.cfg.ApproverToken == "" {
@@ -1127,7 +1281,18 @@ func (s *Server) serveApproval(w http.ResponseWriter, r *http.Request, start tim
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized", "detail": "approver token required"})
 			return
 		}
-		status, decided := s.decideApproval(id, action, "local-approver")
+		approverID := r.Header.Get("X-Curlix-Approver-Id")
+		if s.routing != nil && !snapshot.route.CanDecide(approverID) {
+			s.auditEvent(start, snapshot.caller, "tools/call", snapshot.tool, "deny_approval_routing", http.StatusForbidden,
+				map[string]any{"approval_id": id})
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "approver_not_routed", "detail": "approver routing is configured; send X-Curlix-Approver-Id naming a routed human candidate"})
+			return
+		}
+		decidedBy := "local-approver"
+		if approverID != "" {
+			decidedBy = approverID
+		}
+		status, decided := s.decideApproval(id, action, decidedBy)
 		if !decided {
 			writeJSON(w, http.StatusConflict, map[string]any{"error": "approval_not_pending", "status": status})
 			return
@@ -1138,24 +1303,38 @@ func (s *Server) serveApproval(w http.ResponseWriter, r *http.Request, start tim
 		}
 		_ = s.record(snapshot.caller, "tools/call", snapshot.tool, decision, http.StatusOK, snapshot.risk.Score, "approval_id="+id+" call_fingerprint="+snapshot.fingerprint)
 		s.auditEvent(start, snapshot.caller, "tools/call", snapshot.tool, decision, http.StatusOK,
-			map[string]any{"approval_id": id, "call_fingerprint": snapshot.fingerprint, "decided_by": "local-approver"})
+			map[string]any{"approval_id": id, "call_fingerprint": snapshot.fingerprint, "decided_by": decidedBy})
 		writeJSON(w, http.StatusOK, map[string]any{"approval_id": id, "status": status})
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "method_not_allowed"})
 	}
 }
 
-func (s *Server) authenticate(r *http.Request) (string, bool) {
+// authenticate returns the caller entry name and the audit
+// subject (entry name for token callers, verified email/sub for
+// Google callers, whose entry is operator-bound, never chosen by
+// token claims).
+func (s *Server) authenticate(r *http.Request) (string, string, bool) {
 	token := s.cfg.Options.CallerToken(r)
-	if token == "" {
-		return "", false
-	}
-	for _, caller := range s.cfg.Callers {
-		if tokenEqual(token, caller.Token) {
-			return caller.Name, true
+	if token != "" {
+		for _, caller := range s.cfg.Callers {
+			if caller.Token != "" && tokenEqual(token, caller.Token) {
+				return caller.Name, caller.Name, true
+			}
 		}
 	}
-	return "", false
+	if s.google != nil {
+		if gt := bearerToken(r); gt != "" {
+			if id, err := s.google.Verify(r.Context(), gt); err == nil {
+				subject := id.Email
+				if subject == "" {
+					subject = id.Subject
+				}
+				return s.cfg.GoogleIdentity.CallerName(), subject, true
+			}
+		}
+	}
+	return "", "", false
 }
 
 func bearerToken(r *http.Request) string {
@@ -1201,7 +1380,17 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, start time.Time, 
 	}
 	upReq.Header.Set("Content-Type", "application/json")
 	upReq.Header.Set("Accept", "application/json, text/event-stream")
-	if s.cfg.UpstreamToken != "" {
+	poolCred := ""
+	if s.pool != nil {
+		cred, err := s.pool.Next()
+		if err != nil {
+			s.auditEvent(start, caller, req.Method, tool, "deny_credential_pool", http.StatusServiceUnavailable, fingerprintExtra(fingerprint))
+			writeRPCError(w, req.ID, http.StatusServiceUnavailable, -32000, "every upstream credential is in failure cooldown")
+			return
+		}
+		poolCred = cred.Name
+		upReq.Header.Set("Authorization", "Bearer "+cred.Token)
+	} else if s.cfg.UpstreamToken != "" {
 		upReq.Header.Set("Authorization", "Bearer "+s.cfg.UpstreamToken)
 	}
 	upReq.Header.Set("X-Curlix-Agent-Identity", caller)
@@ -1211,11 +1400,22 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, start time.Time, 
 	}
 	resp, err := s.client.Do(upReq)
 	if err != nil {
+		if poolCred != "" {
+			s.pool.MarkFailure(poolCred)
+		}
 		s.auditEvent(start, caller, req.Method, tool, "upstream_error", http.StatusBadGateway, fingerprintExtra(fingerprint))
 		writeRPCError(w, req.ID, http.StatusBadGateway, -32000, "upstream unavailable")
 		return
 	}
 	defer resp.Body.Close()
+	if poolCred != "" {
+		if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
+			resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			s.pool.MarkFailure(poolCred)
+		} else {
+			s.pool.MarkSuccess(poolCred)
+		}
+	}
 	maxResp := s.cfg.MaxResponseBytes
 	if maxResp <= 0 {
 		maxResp = defaultMaxResponseBytes
@@ -1266,6 +1466,9 @@ func (s *Server) proxy(w http.ResponseWriter, r *http.Request, start time.Time, 
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(out)
 	extra := fingerprintExtra(fingerprint)
+	if poolCred != "" {
+		extra["credential_pool"] = poolCred
+	}
 	extra["upstream_status"] = resp.StatusCode
 	extra["masked_values"] = maskedCount
 	extra["response_bytes"] = len(out)
@@ -1387,6 +1590,9 @@ func (s *Server) auditEvent(start time.Time, caller, method, tool, decision stri
 		"decision", decision,
 		"status", status,
 		"duration_ms", s.now().Sub(start).Milliseconds(),
+	}
+	if len(s.cfg.Labels) > 0 {
+		attrs = append(attrs, "labels", s.cfg.Labels)
 	}
 	keys := make([]string, 0, len(extra))
 	for k := range extra {
