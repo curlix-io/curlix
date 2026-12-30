@@ -149,3 +149,19 @@ func TestLLMClassify_FailsClosedOnOversizedResponse(t *testing.T) {
 		t.Fatal("oversized model response must fail closed, not decode unbounded")
 	}
 }
+
+func TestLLMClassify_SendsModelWhenSet(t *testing.T) {
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_ = json.NewEncoder(w).Encode(completionResponse{Category: "email_fields", Confidence: 0.9})
+	}))
+	defer srv.Close()
+	c := NewLLM(LLMConfig{Endpoint: srv.URL, Model: "label-model-1", Categories: []string{"email_fields"}})
+	if _, _, _, ok := c.Classify(context.Background(), "org", "email", []string{"a@b.com"}); !ok {
+		t.Fatal("expected ok=true")
+	}
+	if got["model"] != "label-model-1" {
+		t.Fatalf("model = %v, want label-model-1", got["model"])
+	}
+}

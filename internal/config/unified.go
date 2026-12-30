@@ -21,11 +21,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -256,6 +258,26 @@ type slackGateYAML struct {
 	Channel         string     `yaml:"channel"`
 	ApproverUserIDs []string   `yaml:"approverUserIds"`
 	APIBaseURL      string     `yaml:"apiBaseUrl"`
+}
+
+// llmYAML is the first-class LLM/NER labeller block (masking.llm,
+// camelCase like the rest of the advanced masking section). Opt-in:
+// absent means no LLM labelling and no behavior change; writing the
+// block enables it unless enabled: false. The model only proposes
+// labels (SourceProposed) — proposals never redact on their own and
+// the deterministic masking/policy floor is unchanged. The API key
+// is a secret reference only; inline values are rejected by
+// secretRef. Endpoint is operator-configured (a private/customer
+// endpoint is the intended deployment, like masking.analyzeUrl);
+// cloud-metadata hosts are rejected, URL credentials/fragments too.
+type llmYAML struct {
+	Enabled       *bool      `yaml:"enabled"`
+	Endpoint      string     `yaml:"endpoint"`
+	Model         string     `yaml:"model"`
+	Categories    []string   `yaml:"categories"`
+	APIKey        *secretRef `yaml:"apiKey"`
+	MinConfidence *float64   `yaml:"minConfidence"`
+	Timeout       string     `yaml:"timeout"`
 }
 
 type nestedConfig struct {
@@ -651,6 +673,7 @@ type nestedConfig struct {
 		AllowList       []string `yaml:"allowList"`
 		OverlayFile     string   `yaml:"overlayFile"`
 		RecognizersFile string   `yaml:"recognizersFile"`
+		LLM             *llmYAML `yaml:"llm"`
 	} `yaml:"masking"`
 	Observability struct {
 		LogLevel              string `yaml:"logLevel"`
@@ -760,7 +783,7 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 		role = RoleAgent
 	case hasListener || cfg.Mask != nil || cfg.Policy != nil || cfg.ControlPlaneFleet != nil ||
 		len(cfg.Targets) > 0 || cfg.Masking.Mode != "" ||
-		len(cfg.Masking.Entities) > 0:
+		len(cfg.Masking.Entities) > 0 || cfg.Masking.LLM != nil:
 		role = RoleSidecar
 	}
 	values := map[string]sourcedValue{}
@@ -944,6 +967,9 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 		if err := step(); err != nil {
 			return nil, "", nil, err
 		}
+	}
+	if err := translateMaskingLLM(cfg.Masking.LLM, set, setSecret); err != nil {
+		return nil, "", nil, err
 	}
 	if len(cfg.Gateway.Clients) > 0 {
 		clients := make([]map[string]string, 0, len(cfg.Gateway.Clients))
@@ -1129,6 +1155,69 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 		}
 	}
 	return values, role, warnings, nil
+}
+
+// translateMaskingLLM validates masking.llm and wires it onto the
+// existing labeller env path (CURLIX_AGENT_LABELLER_LLM_*), so YAML
+// and env configure the same job and env still wins by precedence.
+// Absent or enabled: false wires nothing. Every error names the fix.
+func translateMaskingLLM(llm *llmYAML, set func(string, string, string) error, setSecret func(string, *secretRef, string) error) error {
+	if llm == nil || (llm.Enabled != nil && !*llm.Enabled) {
+		return nil
+	}
+	endpoint := strings.TrimSpace(llm.Endpoint)
+	if endpoint == "" {
+		return fmt.Errorf("masking.llm.endpoint is required when masking.llm is set (point it at your model completion endpoint, or remove masking.llm)")
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("masking.llm.endpoint %q must be an http(s) URL with a host", endpoint)
+	}
+	if u.User != nil {
+		return fmt.Errorf("masking.llm.endpoint must not embed credentials; use masking.llm.apiKey: {env: NAME} or {file: /path}")
+	}
+	if u.Fragment != "" {
+		return fmt.Errorf("masking.llm.endpoint must not contain a fragment")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "metadata.google.internal" || host == "169.254.169.254" || host == "fd00:ec2::254" {
+		return fmt.Errorf("masking.llm.endpoint must not point at a cloud-metadata address")
+	}
+	categories := make([]string, 0, len(llm.Categories))
+	for _, c := range llm.Categories {
+		if c = strings.TrimSpace(c); c != "" {
+			categories = append(categories, c)
+		}
+	}
+	if len(categories) == 0 {
+		return fmt.Errorf("masking.llm.categories is required when masking.llm is set (the label taxonomy the model must pick from, e.g. [pii, secret, financial])")
+	}
+	minConfidence := 0.5
+	if llm.MinConfidence != nil {
+		minConfidence = *llm.MinConfidence
+	}
+	if minConfidence < 0 || minConfidence > 1 {
+		return fmt.Errorf("masking.llm.minConfidence %v must be between 0 and 1 (default 0.5)", minConfidence)
+	}
+	timeout := strings.TrimSpace(llm.Timeout)
+	if timeout != "" {
+		d, err := time.ParseDuration(timeout)
+		if err != nil || d <= 0 || d > 5*time.Minute {
+			return fmt.Errorf("masking.llm.timeout %q must be a duration over 0 and at most 5m (e.g. 10s)", timeout)
+		}
+	}
+	for _, pair := range [][3]string{
+		{"CURLIX_AGENT_LABELLER_LLM_ENDPOINT", endpoint, "masking.llm.endpoint"},
+		{"CURLIX_AGENT_LABELLER_LLM_MODEL", strings.TrimSpace(llm.Model), "masking.llm.model"},
+		{"CURLIX_AGENT_LABELLER_LLM_CATEGORIES", strings.Join(categories, ","), "masking.llm.categories"},
+		{"CURLIX_AGENT_LABELLER_LLM_MIN_CONFIDENCE", strconv.FormatFloat(minConfidence, 'f', -1, 64), "masking.llm.minConfidence"},
+		{"CURLIX_AGENT_LABELLER_LLM_TIMEOUT", timeout, "masking.llm.timeout"},
+	} {
+		if err := set(pair[0], pair[1], pair[2]); err != nil {
+			return err
+		}
+	}
+	return setSecret("CURLIX_AGENT_LABELLER_LLM_API_KEY", llm.APIKey, "masking.llm.apiKey")
 }
 
 // marshalHTTPListeners resolves agent.httpListeners secret refs and encodes

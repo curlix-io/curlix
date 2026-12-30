@@ -883,10 +883,12 @@ type Labeller struct {
 	// docs/AI_PATH_LABELLING_DESIGN.md §5.1a/§8 item 1. Endpoint is required for this binary to do
 	// anything; unset, LoadLabeller still returns a value (so -help works) but main.go refuses to
 	// start the scan loop.
-	LLMEndpoint      string   // CURLIX_AGENT_LABELLER_LLM_ENDPOINT
-	LLMAPIKey        string   // CURLIX_AGENT_LABELLER_LLM_API_KEY
+	LLMEndpoint      string   // CURLIX_AGENT_LABELLER_LLM_ENDPOINT (or masking.llm.endpoint in curlix.yaml)
+	LLMModel         string   // CURLIX_AGENT_LABELLER_LLM_MODEL (or masking.llm.model; optional, sent as "model" when set)
+	LLMAPIKey        string   // CURLIX_AGENT_LABELLER_LLM_API_KEY (or masking.llm.apiKey secret ref)
 	LLMCategories    []string // CURLIX_AGENT_LABELLER_LLM_CATEGORIES, comma-separated taxonomy — required alongside Endpoint
-	LLMMinConfidence float64  // CURLIX_AGENT_LABELLER_LLM_MIN_CONFIDENCE (0 accepts any response)
+	LLMMinConfidence float64  // CURLIX_AGENT_LABELLER_LLM_MIN_CONFIDENCE (default 0.5; 0 accepts any response)
+	LLMTimeout       string   // CURLIX_AGENT_LABELLER_LLM_TIMEOUT (or masking.llm.timeout; duration, empty = classifier default)
 
 	// Path-label propose endpoint (internal/pathlabel/remotestore) — same control-plane contract
 	// mask.PathOverlay's confirmed-label pull already uses; this job only ever pushes proposals
@@ -919,9 +921,11 @@ func LoadLabeller() Labeller {
 		ScanIntervalSeconds:   max(atoiDefault(env("CURLIX_AGENT_LABELLER_SCAN_INTERVAL_SECONDS", ""), 3600), labellerMinScanIntervalSeconds),
 
 		LLMEndpoint:      env("CURLIX_AGENT_LABELLER_LLM_ENDPOINT", ""),
+		LLMModel:         env("CURLIX_AGENT_LABELLER_LLM_MODEL", ""),
 		LLMAPIKey:        env("CURLIX_AGENT_LABELLER_LLM_API_KEY", ""),
 		LLMCategories:    splitCSV(env("CURLIX_AGENT_LABELLER_LLM_CATEGORIES", "")),
 		LLMMinConfidence: atofDefault(env("CURLIX_AGENT_LABELLER_LLM_MIN_CONFIDENCE", ""), 0.5),
+		LLMTimeout:       env("CURLIX_AGENT_LABELLER_LLM_TIMEOUT", ""),
 
 		PathLabelURL:         env("CURLIX_AGENT_PATH_LABEL_URL", ""),
 		PathLabelToken:       bareBearerToken(env("CURLIX_AGENT_PATH_LABEL_TOKEN", env("CURLIX_AGENT_TOKEN", ""))),
