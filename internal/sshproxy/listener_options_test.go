@@ -22,6 +22,12 @@ func TestValidateRejectsTLSAndIdentityKnobs(t *testing.T) {
 	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "downstreamTls does not apply") {
 		t.Errorf("downstreamTls on ssh: err = %v", err)
 	}
+	badCap := 0
+	cfg = good
+	cfg.MaxConns = &badCap
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "max_conns") {
+		t.Errorf("max_conns 0 on ssh: err = %v", err)
+	}
 	for name, mutate := range map[string]func(*Config){
 		"identityHeader":    func(c *Config) { c.IdentityHeader = "X-User" },
 		"callerTokenHeader": func(c *Config) { c.CallerTokenHeader = "X-Api-Key" },

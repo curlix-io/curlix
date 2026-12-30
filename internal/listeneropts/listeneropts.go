@@ -27,6 +27,10 @@ import (
 // max_conns is unset. Set max_conns: -1 for unlimited.
 const DefaultMaxConns = 200
 
+// MaxMaxConns bounds max_conns so a typo cannot force an unbounded
+// semaphore allocation at startup. -1 remains unlimited (no semaphore).
+const MaxMaxConns = 100000
+
 // MaxIdleTimeout bounds idle_timeout so a typo cannot pin connections
 // for effectively forever.
 const MaxIdleTimeout = 24 * time.Hour
@@ -46,8 +50,8 @@ type TLS struct {
 // tcp, DefaultMaxConns, no idle timeout, no downstream TLS.
 type Options struct {
 	// MaxConns caps concurrent connections. Nil selects
-	// DefaultMaxConns; -1 is unlimited; 0 and values below -1 are
-	// rejected.
+	// DefaultMaxConns; -1 is unlimited; 0, values below -1, and
+	// values above MaxMaxConns are rejected.
 	MaxConns *int `json:"maxConns,omitempty"`
 	// IdleTimeout is a Go duration (e.g. "5m"). Empty disables it.
 	// A connection with no read or write activity for this long is
@@ -151,8 +155,8 @@ func (o Options) ValidateAndTLS(listen string) (*tls.Config, error) {
 }
 
 func (o Options) validate(listen string) error {
-	if o.MaxConns != nil && (*o.MaxConns == 0 || *o.MaxConns < -1) {
-		return fmt.Errorf("max_conns %d is invalid (want a positive cap, or -1 for unlimited; omit for the default %d)", *o.MaxConns, DefaultMaxConns)
+	if o.MaxConns != nil && (*o.MaxConns == 0 || *o.MaxConns < -1 || *o.MaxConns > MaxMaxConns) {
+		return fmt.Errorf("max_conns %d is invalid (want 1..%d, or -1 for unlimited; omit for the default %d)", *o.MaxConns, MaxMaxConns, DefaultMaxConns)
 	}
 	if o.IdleTimeout != "" {
 		d, err := time.ParseDuration(o.IdleTimeout)
@@ -348,6 +352,9 @@ func (o Options) Wrap(ln net.Listener) net.Listener {
 	max := o.EffectiveMaxConns()
 	if max <= 0 {
 		return ln
+	}
+	if max > MaxMaxConns {
+		max = MaxMaxConns
 	}
 	return &limitedListener{Listener: ln, sem: make(chan struct{}, max)}
 }

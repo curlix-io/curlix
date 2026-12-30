@@ -390,7 +390,7 @@ spells them camelCase (`maxConns`, `idleTimeout`, `network`,
 
 | Field | Default | Applies to | Meaning |
 |---|---|---|---|
-| `max_conns` | `200` | all | Concurrent-connection cap. `-1` is unlimited; `0`/below `-1` is rejected. Over-cap connections are refused; established ones keep serving. SSH `maxSessions` (default 64) still applies on top. |
+| `max_conns` | `200` | all | Concurrent-connection cap. `-1` is unlimited; `0`, below `-1`, or above `100000` is rejected. Over-cap connections are refused; established ones keep serving. SSH `maxSessions` (default 64) still applies on top. |
 | `idle_timeout` | off (HTTP/MCP keep their 2m keep-alive idle) | all | Go duration (`30s`, `5m`, max `24h`). A connection with no read/write activity for this long is closed; activity resets the clock. |
 | `network` | `tcp` | all | `tcp` (`listen` is host:port) or `unix` (`listen` is an absolute socket path, created `0600`, removed on shutdown). An existing socket path is never unlinked or reused — startup fails until the operator removes a stale socket. |
 | `downstream_tls` | off | all except SSH | Client-facing TLS, TLS 1.2 floor. `cert`/`key` each take a secret ref (`{env:}`/`{file:}`) or `cert_file`/`key_file`; exactly one source each, and the pair must load at startup. Database/Kubernetes engines terminate it in their protocol handshake (e.g. `sslmode=require`); HTTP/MCP wrap the socket. SSH is already encrypted, so `downstream_tls` there is rejected. For Kubernetes it replaces `client_tls_*` (set only one form). |
@@ -627,7 +627,7 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `listeners[].client_tls_self_signed` | bool | optional | — | — | kubernetes client TLS self-signed |
 | `listeners[].client_tls_cert_file` | string | optional | — | — | kubernetes client cert file |
 | `listeners[].client_tls_key_file` | string | optional | — | — | kubernetes client key file |
-| `listeners[].max_conns` | int | optional | 200 | — | concurrent-connection cap; -1 unlimited, 0 rejected |
+| `listeners[].max_conns` | int | optional | 200 | — | concurrent-connection cap (max 100000); -1 unlimited, 0 rejected |
 | `listeners[].idle_timeout` | duration | optional | off | — | silent connections close; max 24h |
 | `listeners[].network` | string | optional | tcp | — | tcp \| unix (absolute socket path, 0600) |
 | `listeners[].downstream_tls` | object | optional | off | — | client-facing TLS, TLS 1.2 floor; not ssh |

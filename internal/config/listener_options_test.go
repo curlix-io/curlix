@@ -417,3 +417,17 @@ agent:
 		t.Errorf("advanced mcp maxConns: err = %v", err)
 	}
 }
+
+// Invalid listener options on agent.httpListeners fail at marshal time.
+func TestAdvancedHTTPListenerOptionsInvalid(t *testing.T) {
+	if _, _, _, err := ParseConfigYAML([]byte(`
+agent:
+  httpListeners:
+    - name: api
+      listen: 127.0.0.1:18080
+      upstream: https://api.internal
+      maxConns: 0
+`)); err == nil || !strings.Contains(err.Error(), "max_conns") {
+		t.Errorf("httpListeners maxConns 0: err = %v", err)
+	}
+}

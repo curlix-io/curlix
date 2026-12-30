@@ -74,6 +74,7 @@ func TestValidate(t *testing.T) {
 	}{
 		{Options{MaxConns: intp(0)}, "127.0.0.1:8080", "max_conns"},
 		{Options{MaxConns: intp(-2)}, "127.0.0.1:8080", "max_conns"},
+		{Options{MaxConns: intp(MaxMaxConns + 1)}, "127.0.0.1:8080", "max_conns"},
 		{Options{IdleTimeout: "soon"}, "127.0.0.1:8080", "idle_timeout"},
 		{Options{IdleTimeout: "-5m"}, "127.0.0.1:8080", "idle_timeout"},
 		{Options{IdleTimeout: "25h"}, "127.0.0.1:8080", "idle_timeout"},
@@ -482,6 +483,10 @@ func TestWrapIdempotentAndUnlimited(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
+	huge := (Options{MaxConns: intp(MaxMaxConns + 1)}).Wrap(ln)
+	if ll, ok := huge.(*limitedListener); !ok || cap(ll.sem) != MaxMaxConns {
+		t.Errorf("huge Wrap cap = %T, want semaphore capped at %d", huge, MaxMaxConns)
+	}
 	capped := (Options{MaxConns: intp(2)}).Wrap(ln)
 	if again := (Options{MaxConns: intp(2)}).Wrap(capped); again != capped {
 		t.Error("Wrap double-counted a capped listener")
