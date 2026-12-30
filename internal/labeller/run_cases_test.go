@@ -100,3 +100,34 @@ func (e *errLister) ListColumns(ctx context.Context, schema, table string) ([]st
 func (e *errLister) Sample(ctx context.Context, objectID, fieldPath string, maxSamples int) ([]string, bool) {
 	return nil, false
 }
+
+func TestRunBadLLMTimeoutFailsFast(t *testing.T) {
+	for _, timeout := range []string{"soon", "-5s", "0s"} {
+		cfg := validLabellerConfig()
+		cfg.LLMTimeout = timeout
+		err := Run(context.Background(), cfg, discardLogger())
+		if err == nil || !strings.Contains(err.Error(), "LLM_TIMEOUT") {
+			t.Fatalf("timeout %q: err=%v", timeout, err)
+		}
+	}
+}
+
+func TestRunValidLLMTimeoutCancelledContext(t *testing.T) {
+	cfg := validLabellerConfig()
+	cfg.DSN = "postgres://u:p@127.0.0.1:1/appdb?connect_timeout=1"
+	cfg.ScanIntervalSeconds = 3600
+	cfg.LLMTimeout = "10s"
+	cfg.LLMModel = "label-model-1"
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, cfg, discardLogger()) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("cancelled run err=%v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Run did not return on cancelled context")
+	}
+}

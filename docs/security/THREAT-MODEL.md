@@ -85,3 +85,17 @@ or data store. A threat model without a negative test is a hypothesis.
 | Negative test proving each mitigation | `TestSimpleListenersErrors` (missing caller/host-key/exchange/TLS, duplicate listen/name/approver, foreign fields, mixed forms, second kubernetes, unset secret refs), `TestSimpleListenersAllInOne` (shared mask/policy/approver reach every listener) |
 | Residual risk + owner | Shared-process blast radius and shared approver token across protocols; Kubernetes path still needs the operator's credential-exchange service and live-cluster verification. Owner: maintainer/operator |
 | Rollback / kill switch | Remove the extra `listeners:` entries; database-only and advanced-form configs are unchanged |
+
+## LLM labelling config (`masking.llm`, opt-in)
+
+| Field | Answer |
+|---|---|
+| Feature / change | First-class `masking.llm` YAML (endpoint/model/categories/apiKey ref/minConfidence/timeout) wiring the existing labeller env path |
+| Assets | Sampled field values sent for classification, LLM API key, label proposals |
+| Trust boundaries crossed | Sidecar/labeller → operator-configured model endpoint (outbound); model response → label proposals only |
+| Attacker capabilities assumed | Malicious/compromised model endpoint, prompt injection via sampled values, operator misconfiguration pointing at an unintended host |
+| Abuse cases | SSRF to cloud-metadata/internal services via endpoint; API key leakage in YAML/logs; model proposing labels that redact or loosen masking; slow endpoint stalling scans; raw samples leaving the customer network |
+| Mitigations in code | Opt-in only (absent = no behavior change); apiKey `{env:}`/`{file:}` ref only, inline rejected, never logged; endpoint http(s) host required, URL credentials/fragment and cloud-metadata hosts rejected, private/customer endpoint is the operator's explicit choice (same posture as Presidio `analyzeUrl`); timeout capped at 5m, response size capped in the classifier; proposals are `SourceProposed` only — never redact alone, deterministic masking/policy floor unchanged, steward confirms |
+| Negative test proving each mitigation | `internal/config/llm_yaml_test.go`: inline key, metadata host, embedded credentials, bad scheme/confidence/timeout, missing endpoint/categories rejected; absent/disabled wires nothing |
+| Residual risk + owner | Samples go to the endpoint the operator configures; a public model API means samples leave the network — owner: operator (keep the endpoint internal for residency). Model quality affects proposal quality only, not enforcement |
+| Rollback / kill switch | Remove `masking.llm` (or `enabled: false`) and restart: labeller LLM wiring gone, masking unchanged |

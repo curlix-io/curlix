@@ -24,6 +24,7 @@ var marshalJSON = json.Marshal
 // service that implements these two JSON endpoints" rather than binding to one vendor's client.
 type LLM struct {
 	endpoint   string
+	model      string
 	apiKey     string
 	categories []string
 	minSamples int
@@ -38,6 +39,9 @@ type LLMConfig struct {
 	// body — see completionResponse. Point this at a direct provider endpoint or an internal
 	// gateway that adapts to this shape; LLM itself has no provider-specific knowledge.
 	Endpoint string
+	// Model, if set, is sent as "model" alongside "prompt" so one
+	// gateway endpoint can serve several models. Empty omits the field.
+	Model string
 	// APIKey, if set, is sent as a Bearer token. Empty is valid for an internal gateway that
 	// authenticates some other way.
 	APIKey string
@@ -87,6 +91,7 @@ func NewLLM(cfg LLMConfig) *LLM {
 	}
 	return &LLM{
 		endpoint:   cfg.Endpoint,
+		model:      cfg.Model,
 		apiKey:     cfg.APIKey,
 		categories: cfg.Categories,
 		minSamples: minSamples,
@@ -146,7 +151,11 @@ func (c *LLM) buildPrompt(objectID, fieldPath string, samples []string) string {
 
 func (c *LLM) complete(ctx context.Context, prompt string) (completionResponse, bool) {
 	var out completionResponse
-	body, err := marshalJSON(map[string]any{"prompt": prompt})
+	payload := map[string]any{"prompt": prompt}
+	if c.model != "" {
+		payload["model"] = c.model
+	}
+	body, err := marshalJSON(payload)
 	if err != nil {
 		return out, true
 	}

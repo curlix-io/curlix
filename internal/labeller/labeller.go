@@ -145,11 +145,21 @@ func Run(ctx context.Context, cfg config.Labeller, logger *slog.Logger) error {
 		sampler, aiSampler = ss, ss
 	}
 
+	var llmTimeout time.Duration
+	if cfg.LLMTimeout != "" {
+		d, err := time.ParseDuration(cfg.LLMTimeout)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("labeller: CURLIX_AGENT_LABELLER_LLM_TIMEOUT %q must be a positive duration (e.g. 10s)", cfg.LLMTimeout)
+		}
+		llmTimeout = d
+	}
 	classifier := aiclassifier.NewLLM(aiclassifier.LLMConfig{
 		Endpoint:      cfg.LLMEndpoint,
+		Model:         cfg.LLMModel,
 		APIKey:        cfg.LLMAPIKey,
 		Categories:    cfg.LLMCategories,
 		MinConfidence: cfg.LLMMinConfidence,
+		Timeout:       llmTimeout,
 	})
 	store := remotestore.New(config.NativeProxy{
 		OrgID:                cfg.OrgID,
