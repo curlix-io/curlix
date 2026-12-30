@@ -28,6 +28,7 @@ import (
 	"github.com/curlix-io/curlix/internal/config"
 	"github.com/curlix-io/curlix/internal/mask"
 	"github.com/curlix-io/curlix/internal/mask/metrics"
+	"github.com/curlix-io/curlix/internal/ner"
 	"github.com/curlix-io/curlix/internal/pathlabel/aiclassifier"
 	"github.com/curlix-io/curlix/internal/pathlabel/remotestore"
 	"github.com/curlix-io/curlix/internal/pathlabel/trafficsampler"
@@ -220,6 +221,19 @@ func buildMaskerWithOverlay(cfg config.NativeProxy) (mask.Masker, *mask.RoleOver
 	}, nil)
 	connectionKey := metrics.ConnectionKey(cfg.DBType, cfg.ConnectionRole)
 
+	// mask.ner/masking.ner + mask.ignored/masking.ignored wiring.
+	// NER enabled adds PERSON/LOCATION/ORGANIZATION (unless ignored);
+	// enabled with a missing/unusable model directory yields a
+	// fail-closed detector, never silent no-detection.
+	entities := cfg.MaskEntities
+	nerDetector, nerOff, nerErr := nerFromConfig(cfg)
+	if cfg.MaskNEREnabled != nil && *cfg.MaskNEREnabled {
+		entities = append(append([]string(nil), entities...), mask.NEREntities...)
+		if len(cfg.MaskEntities) == 0 {
+			// Explicit set now: default pattern set + NER types.
+			entities = append(mask.SubtractIgnored(nil, nil), mask.NEREntities...)
+		}
+	}
 	var maskers []mask.Masker
 	var remote mask.Detector
 	if cfg.MaskOff() {
@@ -229,7 +243,8 @@ func buildMaskerWithOverlay(cfg config.NativeProxy) (mask.Masker, *mask.RoleOver
 			AnalyzeURL:       cfg.MaskAnalyzeURL,
 			AnonymizeURL:     cfg.MaskAnonymizeURL,
 			Language:         cfg.MaskLanguage,
-			Entities:         cfg.MaskEntities,
+			Entities:         entities,
+			Ignored:          cfg.MaskIgnored,
 			Anonymizers:      cfg.MaskAnonymizers,
 			AdHocRecognizers: cfg.MaskAdHocRecognizers,
 			AllowList:        cfg.MaskAllowList,
@@ -242,7 +257,8 @@ func buildMaskerWithOverlay(cfg config.NativeProxy) (mask.Masker, *mask.RoleOver
 	} else {
 		// Default: in-process detection, masking on with no external service.
 		remote = mask.NewLocal(mask.LocalConfig{
-			Entities: cfg.MaskEntities, Anonymizers: cfg.MaskAnonymizers,
+			Entities: entities, Ignored: cfg.MaskIgnored, Anonymizers: cfg.MaskAnonymizers,
+			NERDetector: nerDetector, NEROff: nerOff, NERFailClosed: nerErr != nil,
 			AdHocRecognizers: cfg.MaskAdHocRecognizers, AllowList: cfg.MaskAllowList,
 			AllowListMatch: mask.AllowListMatch(cfg.MaskAllowListMatch),
 			Metrics:        metricsRecorder, ConnectionKey: connectionKey,
@@ -280,6 +296,28 @@ func buildMaskerWithOverlay(cfg config.NativeProxy) (mask.Masker, *mask.RoleOver
 	}
 	return mask.NewChain(maskers...), overlay, remote, store, metricsRecorder
 }
+
+// nerFromConfig resolves mask.ner/masking.ner. On error it returns
+// a detector that always errors, so Local with NERFailClosed blocks
+// eligible values instead of forwarding them unmasked.
+func nerFromConfig(cfg config.NativeProxy) (ner.Detector, bool, error) {
+	var threads *int
+	if cfg.MaskNERThreads != 0 {
+		t := cfg.MaskNERThreads
+		threads = &t
+	}
+	detector, off, err := ner.NewFromOperatorConfig(ner.OperatorConfig{
+		Enabled: cfg.MaskNEREnabled, ModelsDir: cfg.MaskNERModelsDir, Threads: threads,
+	})
+	if err != nil {
+		return errNERDetector{err: err}, false, err
+	}
+	return detector, off, nil
+}
+
+type errNERDetector struct{ err error }
+
+func (d errNERDetector) Detect(string) ([]ner.Span, error) { return nil, d.err }
 
 // buildTrafficSampler returns an internal/pathlabel/trafficsampler.Buffer ready to be wired into
 // this agent's wire engines via engineFactory's collector parameter, or nil when the traffic-fed AI

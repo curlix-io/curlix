@@ -48,6 +48,7 @@ type MetricsRecorder interface {
 // mode, an unavailable or unconfigured service fails rows containing eligible free-text, and
 // short eligible values are analyzed too. A successful detection miss still passes unchanged.
 type Remote struct {
+	ignored      map[string]bool
 	analyzeURL   string
 	anonymizeURL string
 	language     string
@@ -121,6 +122,10 @@ type RemoteConfig struct {
 	// recognizer — the NER-backed types (PERSON, LOCATION, ORGANIZATION, NRP) are expensive and
 	// prone to false positives on ordinary business data, so they require an explicit opt-in.
 	Entities []string
+	// Ignored entity types are subtracted from Entities (or the
+	// default set) before every analyze call, and any span of an
+	// ignored type a service returns anyway is dropped.
+	Ignored []string
 	// Anonymizers is Presidio's /anonymize "anonymizers" object, keyed by entity type (or
 	// "DEFAULT"), letting each type get its own strategy (redact, partial mask, hash, ...). Nil
 	// falls back to a single DEFAULT replace-with-"[redacted]" rule.
@@ -178,6 +183,7 @@ var defaultAnonymizer = func() map[string]any {
 		"EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "US_SSN", "IP_ADDRESS", "IBAN_CODE",
 		"CRYPTO", "PERSON", "LOCATION", "ORGANIZATION", "NRP", "DATE_TIME", "URL",
 		"US_PASSPORT", "US_DRIVER_LICENSE", "US_BANK_NUMBER", "US_ITIN", "MEDICAL_LICENSE",
+		"MAC_ADDRESS",
 	} {
 		m[e] = map[string]any{"type": "replace", "new_value": "[REDACTED:" + e + "]"}
 	}
@@ -198,10 +204,7 @@ func NewRemote(cfg RemoteConfig) *Remote {
 	if to <= 0 {
 		to = 3 * time.Second
 	}
-	entities := cfg.Entities
-	if len(entities) == 0 {
-		entities = defaultEntities
-	}
+	entities := SubtractIgnored(cfg.Entities, cfg.Ignored)
 	anonymizers := cfg.Anonymizers
 	if len(anonymizers) == 0 {
 		anonymizers = defaultAnonymizer
@@ -219,7 +222,12 @@ func NewRemote(cfg RemoteConfig) *Remote {
 		value := *cfg.RegexFlags
 		regexFlags = &value
 	}
+	ignored := map[string]bool{}
+	for _, e := range normalizeEntities(cfg.Ignored) {
+		ignored[e] = true
+	}
 	r := &Remote{
+		ignored:        ignored,
 		analyzeURL:     cfg.AnalyzeURL,
 		anonymizeURL:   cfg.AnonymizeURL,
 		language:       lang,
@@ -249,9 +257,9 @@ func NewRemote(cfg RemoteConfig) *Remote {
 // Presidio request — matching RemoteConfig.ScoreThreshold's convention. A nil/empty entities slice
 // falls back to defaultEntities, matching NewRemote's own construction-time behavior.
 func (r *Remote) ReplaceConfig(recognizers []any, entities []string, scoreThreshold float64) {
-	if len(entities) == 0 {
-		entities = defaultEntities
-	}
+	// Ignored is construction-time operator config; a control-plane
+	// swap cannot re-add an ignored type.
+	entities = SubtractIgnored(entities, r.ignoredList())
 	threshold := noScoreThreshold
 	if scoreThreshold > 0 {
 		threshold = scoreThreshold
@@ -270,17 +278,29 @@ func (r *Remote) currentState() *remoteState {
 	return &remoteState{entities: defaultEntities, scoreThreshold: noScoreThreshold}
 }
 
-func (r *Remote) currentRecognizers() []any {
-	return r.currentState().recognizers
+func (r *Remote) ignoredList() []string {
+	out := make([]string, 0, len(r.ignored))
+	for e := range r.ignored {
+		out = append(out, e)
+	}
+	return out
 }
 
 func (r *Remote) currentEntities() []string {
-	entities := r.currentState().entities
+	return r.entitiesFrom(r.currentState())
+}
+
+// entitiesFrom derives the effective entity set from one state
+// snapshot (plus the tighten-only fleet overlay), so callers that
+// also read recognizers/threshold from the same snapshot can never
+// observe a torn combination across a ReplaceConfig swap.
+func (r *Remote) entitiesFrom(state *remoteState) []string {
+	entities := state.entities
 	// Fleet overlay unions central mask entities over the local set
 	// (tighten-only); no overlay = local set unchanged.
 	eff, _, ok := fleet.Current()
 	if !ok {
-		return entities
+		return subtractIgnored(entities, r.ignoredList())
 	}
 	seen := make(map[string]bool, len(entities))
 	out := append([]string(nil), entities...)
@@ -288,15 +308,11 @@ func (r *Remote) currentEntities() []string {
 		seen[e] = true
 	}
 	for _, e := range eff.MaskEntities {
-		if !seen[e] {
+		if !seen[e] && !r.ignored[e] {
 			out = append(out, e)
 		}
 	}
-	return out
-}
-
-func (r *Remote) currentScoreThreshold() float64 {
-	return r.currentState().scoreThreshold
+	return subtractIgnored(out, r.ignoredList())
 }
 
 // Enabled reports whether the remote masking service is configured.
@@ -434,11 +450,12 @@ func (r *Remote) anonymizeSpans(ctx context.Context, text string, spans []detect
 // on a transport/decode/non-200 error; a successful call always returns len(results) ==
 // len(texts), each entry possibly empty when nothing was found for that text.
 func (r *Remote) analyzeBatch(ctx context.Context, texts []string) ([][]detectedSpan, bool) {
-	body := map[string]any{"text": texts, "language": r.language, "entities": r.currentEntities()}
-	if recognizers := r.currentRecognizers(); len(recognizers) > 0 {
-		body["ad_hoc_recognizers"] = recognizers
+	state := r.currentState()
+	body := map[string]any{"text": texts, "language": r.language, "entities": r.entitiesFrom(state)}
+	if len(state.recognizers) > 0 {
+		body["ad_hoc_recognizers"] = state.recognizers
 	}
-	if threshold := r.currentScoreThreshold(); threshold != noScoreThreshold {
+	if threshold := state.scoreThreshold; threshold != noScoreThreshold {
 		body["score_threshold"] = threshold
 	}
 	if len(r.allowList) > 0 {
@@ -451,6 +468,17 @@ func (r *Remote) analyzeBatch(ctx context.Context, texts []string) ([][]detected
 	var out [][]detectedSpan
 	if !r.postJSON(ctx, r.analyzeURL, body, &out) || len(out) != len(texts) {
 		return nil, true
+	}
+	if len(r.ignored) > 0 {
+		for i, spans := range out {
+			kept := spans[:0]
+			for _, sp := range spans {
+				if !r.ignored[sp.EntityType] {
+					kept = append(kept, sp)
+				}
+			}
+			out[i] = kept
+		}
 	}
 	return out, false
 }

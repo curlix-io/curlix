@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/curlix-io/curlix/internal/mask"
 	"gopkg.in/yaml.v3"
 )
 
@@ -288,10 +289,16 @@ type nestedConfig struct {
 	// optional for gateway/identity/protocol listeners.
 	LogLevel string `yaml:"log_level"`
 	Mask     *struct {
-		Enabled  *bool            `yaml:"enabled"`
-		Mode     string           `yaml:"mode"` // strict (default) | best-effort | off
-		Entities []string         `yaml:"entities"`
-		Rules    []simpleMaskRule `yaml:"rules"`
+		Enabled  *bool    `yaml:"enabled"`
+		Mode     string   `yaml:"mode"` // strict (default) | best-effort | off
+		Entities []string `yaml:"entities"`
+		Ignored  []string `yaml:"ignored"` // subtracted from entities/default set
+		NER      *struct {
+			Enabled   *bool  `yaml:"enabled"`
+			ModelsDir string `yaml:"models_dir"`
+			Threads   *int   `yaml:"threads"` // explicit value must be >= 1
+		} `yaml:"ner"`
+		Rules []simpleMaskRule `yaml:"rules"`
 	} `yaml:"mask"`
 	Policy *struct {
 		HoldAt         *int       `yaml:"hold_at"`
@@ -665,16 +672,22 @@ type nestedConfig struct {
 		UpstreamServerName string `yaml:"upstreamServerName"`
 	} `yaml:"tls"`
 	Masking struct {
-		Mode            string             `yaml:"mode"`
-		AnalyzeURL      string             `yaml:"analyzeUrl"`
-		AnonymizeURL    string             `yaml:"anonymizeUrl"`
-		Language        string             `yaml:"language"`
-		Entities        []string           `yaml:"entities"`
-		Rules           []advancedMaskRule `yaml:"rules"`
-		AllowList       []string           `yaml:"allowList"`
-		OverlayFile     string             `yaml:"overlayFile"`
-		RecognizersFile string             `yaml:"recognizersFile"`
-		LLM             *llmYAML           `yaml:"llm"`
+		Mode         string             `yaml:"mode"`
+		AnalyzeURL   string             `yaml:"analyzeUrl"`
+		AnonymizeURL string             `yaml:"anonymizeUrl"`
+		Language     string             `yaml:"language"`
+		Entities     []string           `yaml:"entities"`
+		Rules        []advancedMaskRule `yaml:"rules"`
+		Ignored      []string           `yaml:"ignored"` // subtracted from entities/default set
+		NER          *struct {
+			Enabled   *bool  `yaml:"enabled"`
+			ModelsDir string `yaml:"modelsDir"`
+			Threads   *int   `yaml:"threads"` // explicit value must be >= 1
+		} `yaml:"ner"`
+		AllowList       []string `yaml:"allowList"`
+		OverlayFile     string   `yaml:"overlayFile"`
+		RecognizersFile string   `yaml:"recognizersFile"`
+		LLM             *llmYAML `yaml:"llm"`
 	} `yaml:"masking"`
 	Observability struct {
 		LogLevel              string `yaml:"logLevel"`
@@ -784,7 +797,8 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 		role = RoleAgent
 	case hasListener || cfg.Mask != nil || cfg.Policy != nil || cfg.ControlPlaneFleet != nil ||
 		len(cfg.Targets) > 0 || cfg.Masking.Mode != "" ||
-		len(cfg.Masking.Entities) > 0 || len(cfg.Masking.Rules) > 0 || cfg.Masking.LLM != nil || cfg.Analyzer != nil:
+		len(cfg.Masking.Entities) > 0 || len(cfg.Masking.Rules) > 0 || len(cfg.Masking.Ignored) > 0 ||
+		cfg.Masking.NER != nil || cfg.Masking.LLM != nil || cfg.Analyzer != nil:
 		role = RoleSidecar
 	}
 	values := map[string]sourcedValue{}
@@ -1147,6 +1161,12 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 		}
 		_ = set("CURLIX_AGENT_AUTH", auth, "agent.auth") // first writer
 	}
+	// mask/masking entity + NER validation: unknown entity, a type in
+	// both entities and ignored, ner.threads < 1, or ner settings
+	// without ner.enabled are startup errors, never silently dropped.
+	if err := validateMaskYAML(cfg, set); err != nil {
+		return nil, "", nil, err
+	}
 	// env: escape hatch (env-name map inside nested schema).
 	envKeys := make([]string, 0, len(cfg.Env))
 	for k := range cfg.Env {
@@ -1170,6 +1190,75 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 		}
 	}
 	return values, role, warnings, nil
+}
+
+// validateMaskYAML validates mask.entities/ignored/ner and
+// masking.entities/ignored/ner together (the two spellings feed the
+// same resolved values, so contradictions across them are errors)
+// and installs ignored/NER into the resolved env values.
+func validateMaskYAML(cfg nestedConfig, set func(string, string, string) error) error {
+	var entities, ignored []string
+	entities = append(entities, cfg.Masking.Entities...)
+	ignored = append(ignored, cfg.Masking.Ignored...)
+	if cfg.Mask != nil {
+		entities = append(entities, cfg.Mask.Entities...)
+		ignored = append(ignored, cfg.Mask.Ignored...)
+		for _, r := range cfg.Mask.Rules {
+			if r.Entity != "" {
+				entities = append(entities, r.Entity)
+			}
+			entities = append(entities, r.Entities...)
+		}
+	}
+	if err := mask.ValidateEntities(entities, ignored); err != nil {
+		return err
+	}
+	if err := set("CURLIX_AGENT_MASK_IGNORED_ENTITIES", strings.Join(ignored, ","), "masking.ignored/mask.ignored"); err != nil {
+		return err
+	}
+	type nerCfg struct {
+		enabled   *bool
+		modelsDir string
+		threads   *int
+		source    string
+	}
+	var ners []nerCfg
+	if cfg.Masking.NER != nil {
+		ners = append(ners, nerCfg{cfg.Masking.NER.Enabled, cfg.Masking.NER.ModelsDir, cfg.Masking.NER.Threads, "masking.ner"})
+	}
+	if cfg.Mask != nil && cfg.Mask.NER != nil {
+		ners = append(ners, nerCfg{cfg.Mask.NER.Enabled, cfg.Mask.NER.ModelsDir, cfg.Mask.NER.Threads, "mask.ner"})
+	}
+	for _, n := range ners {
+		if n.threads != nil && *n.threads < 1 {
+			return fmt.Errorf("%s.threads must be >= 1, got %d", n.source, *n.threads)
+		}
+		if n.enabled == nil && (n.modelsDir != "" || n.threads != nil) {
+			return fmt.Errorf("%s: models_dir/modelsDir and threads require enabled: true", n.source)
+		}
+		if n.enabled != nil {
+			if err := set("CURLIX_AGENT_MASK_NER_ENABLED", strconv.FormatBool(*n.enabled), n.source+".enabled"); err != nil {
+				return err
+			}
+			if !*n.enabled {
+				for _, e := range entities {
+					switch strings.ToUpper(strings.TrimSpace(e)) {
+					case "PERSON", "LOCATION", "ORGANIZATION":
+						return fmt.Errorf("%s.enabled is false but %s is in entities; remove one", n.source, strings.ToUpper(strings.TrimSpace(e)))
+					}
+				}
+			}
+		}
+		if err := set("CURLIX_AGENT_MASK_NER_MODELS_DIR", n.modelsDir, n.source+".models_dir"); err != nil {
+			return err
+		}
+		if n.threads != nil {
+			if err := set("CURLIX_AGENT_MASK_NER_THREADS", strconv.Itoa(*n.threads), n.source+".threads"); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // translateMaskingLLM validates masking.llm and wires it onto the

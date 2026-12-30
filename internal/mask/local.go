@@ -3,11 +3,13 @@ package mask
 import (
 	"context"
 	"net"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/curlix-io/curlix/internal/fleet"
 	"github.com/curlix-io/curlix/internal/ner"
@@ -31,6 +33,7 @@ type Local struct {
 	allowMatch    AllowListMatch
 	metrics       MetricsRecorder
 	connectionKey string
+	ignored       []string
 	nerDetector   ner.Detector
 	nerOff        bool
 	nerFailClosed bool
@@ -39,6 +42,7 @@ type Local struct {
 
 type localState struct {
 	entities   map[string]bool
+	ignored    map[string]bool
 	custom     []customRecognizer
 	compileErr bool
 }
@@ -51,7 +55,11 @@ type customRecognizer struct {
 
 // LocalConfig configures the in-process detector.
 type LocalConfig struct {
-	Entities         []string
+	Entities []string
+	// Ignored entity types are subtracted from Entities (or from the
+	// default set when Entities is empty) and never detected, even
+	// if a fleet overlay or custom recognizer names them.
+	Ignored          []string
 	Anonymizers      map[string]any
 	AdHocRecognizers []any
 	AllowList        []string
@@ -87,9 +95,10 @@ func NewLocal(cfg LocalConfig) *Local {
 	l := &Local{
 		minLen: minLen, anonymizers: anonymizers, allowList: cfg.AllowList,
 		allowMatch: allowMatch, metrics: cfg.Metrics, connectionKey: cfg.ConnectionKey,
+		ignored:     cfg.Ignored,
 		nerDetector: cfg.NERDetector, nerOff: cfg.NEROff, nerFailClosed: cfg.NERFailClosed,
 	}
-	l.state.Store(buildLocalState(cfg.AdHocRecognizers, cfg.Entities))
+	l.state.Store(buildLocalState(cfg.AdHocRecognizers, cfg.Entities, cfg.Ignored))
 	return l
 }
 
@@ -100,16 +109,16 @@ func (l *Local) Enabled() bool { return true }
 // ReplaceConfig hot-swaps entities + custom recognizers from the control
 // plane, mirroring Remote.ReplaceConfig. Empty entities = default set.
 func (l *Local) ReplaceConfig(recognizers []any, entities []string, _ float64) {
-	l.state.Store(buildLocalState(recognizers, entities))
+	l.state.Store(buildLocalState(recognizers, entities, l.ignored))
 }
 
-func buildLocalState(recognizers []any, entities []string) *localState {
-	if len(entities) == 0 {
-		entities = defaultEntities
+func buildLocalState(recognizers []any, entities, ignored []string) *localState {
+	st := &localState{entities: map[string]bool{}, ignored: map[string]bool{}}
+	for _, e := range normalizeEntities(ignored) {
+		st.ignored[e] = true
 	}
-	st := &localState{entities: map[string]bool{}}
-	for _, e := range entities {
-		st.entities[strings.ToUpper(strings.TrimSpace(e))] = true
+	for _, e := range SubtractIgnored(entities, ignored) {
+		st.entities[e] = true
 	}
 	for _, raw := range recognizers {
 		rec, ok := raw.(map[string]any)
@@ -161,6 +170,10 @@ var (
 	localIPv6   = regexp.MustCompile(`\b(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}\b`)
 	localIBAN   = regexp.MustCompile(`\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b`)
 	localCrypto = regexp.MustCompile(`\b(?:bc1[a-z0-9]{25,59}|[13][a-km-zA-HJ-NP-Z1-9]{25,34}|0x[0-9a-fA-F]{40})\b`)
+	localURL    = regexp.MustCompile(`\b(?:https?://[^\s<>"']+|www\.[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?:/[^\s<>"']*)?)`)
+	localMAC    = regexp.MustCompile(`\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b`)
+	localITIN   = regexp.MustCompile(`\b9\d{2}-\d{2}-\d{4}\b`)
+	localDate   = regexp.MustCompile(`\b(?:\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)?|\d{1,2}/\d{1,2}/\d{4}|(?:January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2}, \d{4}|\d{1,2} (?:January|February|March|April|May|June|July|August|September|October|November|December) \d{4})\b`)
 )
 
 type localDetector struct {
@@ -175,9 +188,15 @@ var localDetectors = []localDetector{
 	{"US_SSN", localSSN, validSSN},
 	{"IBAN_CODE", localIBAN, validIBAN},
 	{"CRYPTO", localCrypto, nil},
+	// MAC before IP_ADDRESS: a colon MAC also matches the IPv6 shape;
+	// stable span ordering keeps the MAC label for the same span.
+	{"MAC_ADDRESS", localMAC, validMAC},
 	{"IP_ADDRESS", localIPv4, func(s string) bool { return net.ParseIP(s) != nil }},
 	{"IP_ADDRESS", localIPv6, func(s string) bool { ip := net.ParseIP(s); return ip != nil && strings.Contains(s, ":") }},
 	{"PHONE_NUMBER", localPhone, nil},
+	{"URL", localURL, validURL},
+	{"US_ITIN", localITIN, validITIN},
+	{"DATE_TIME", localDate, validDateTime},
 }
 
 func validCard(s string) bool {
@@ -235,6 +254,66 @@ func validIBAN(s string) bool {
 	return rem == 1
 }
 
+func validURL(s string) bool {
+	if strings.HasPrefix(s, "www.") {
+		s = "https://" + s
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := u.Hostname()
+	return host == "localhost" || strings.Contains(host, ".")
+}
+
+func validMAC(s string) bool {
+	sep := s[2]
+	for i := 2; i < len(s); i += 3 {
+		if s[i] != sep {
+			return false // mixed separators are not a MAC
+		}
+	}
+	return s != "00:00:00:00:00:00" && s != "00-00-00-00-00-00"
+}
+
+// validITIN: 9XX area with middle group 70-88, 90-92, or 94-99
+// (IRS ITIN ranges). A 9XX SSN-shaped value outside those groups is
+// not an ITIN.
+func validITIN(s string) bool {
+	parts := strings.Split(s, "-")
+	if len(parts) != 3 {
+		return false
+	}
+	mid, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return false
+	}
+	return (mid >= 70 && mid <= 88) || (mid >= 90 && mid <= 92) || (mid >= 94 && mid <= 99)
+}
+
+var dateLayouts = []string{
+	"2006-01-02", "2006-01-02T15:04", "2006-01-02T15:04:05",
+	"2006-01-02 15:04", "2006-01-02 15:04:05",
+	time.RFC3339, "1/2/2006", "01/02/2006",
+	"January 2, 2006", "2 January 2006",
+}
+
+func validDateTime(s string) bool {
+	for _, layout := range dateLayouts {
+		if _, err := time.Parse(layout, s); err == nil {
+			return true
+		}
+	}
+	// Fractional seconds / zone without colon (RFC3339 variants the
+	// regex admits but the layouts above do not).
+	for _, layout := range []string{"2006-01-02T15:04:05.999999999Z07:00", "2006-01-02T15:04:05Z0700", "2006-01-02T15:04:05.999999999Z0700"} {
+		if _, err := time.Parse(layout, s); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func (l *Local) allowed(value string) bool {
 	for _, a := range l.allowList {
 		if l.allowMatch == AllowListMatchRegex {
@@ -254,6 +333,9 @@ var embeddedNER = &ner.Embedded{}
 // (central config can only add mask entities, never remove local
 // ones). No overlay applied = local set only.
 func entityEnabled(st *localState, entity string) bool {
+	if st.ignored[entity] {
+		return false // explicit operator subtraction wins, fleet included
+	}
 	return st.entities[entity] || fleet.HasMaskEntity(entity)
 }
 
@@ -265,7 +347,7 @@ func (l *Local) detect(text string) []detectedSpan {
 func (l *Local) detectErr(text string) ([]detectedSpan, error) {
 	st := l.state.Load()
 	if st == nil {
-		st = buildLocalState(nil, nil)
+		st = buildLocalState(nil, nil, l.ignored)
 	}
 	var spans []detectedSpan
 	for _, d := range localDetectors {
@@ -284,6 +366,9 @@ func (l *Local) detectErr(text string) ([]detectedSpan, error) {
 		}
 	}
 	for _, cr := range st.custom {
+		if st.ignored[cr.entity] {
+			continue
+		}
 		if len(st.entities) > 0 && !entityEnabled(st, cr.entity) && len(cr.patterns) == 0 {
 			continue
 		}
@@ -313,7 +398,10 @@ func (l *Local) detectErr(text string) ([]detectedSpan, error) {
 	}
 	// Bundled entity detection (PERSON/LOCATION/ORGANIZATION) runs
 	// in-process when those entities are enabled; labels only.
-	if !l.nerOff && (entityEnabled(st, ner.Person) || entityEnabled(st, ner.Location) || entityEnabled(st, ner.Organization)) {
+	// NERFailClosed runs the detector even when no NER entity is
+	// enabled, so an unavailable configured model blocks eligible
+	// values instead of silently degrading to no detection.
+	if !l.nerOff && (l.nerFailClosed || entityEnabled(st, ner.Person) || entityEnabled(st, ner.Location) || entityEnabled(st, ner.Organization)) {
 		detector := l.nerDetector
 		if detector == nil {
 			detector = embeddedNER
@@ -333,7 +421,7 @@ func (l *Local) detectErr(text string) ([]detectedSpan, error) {
 		}
 	}
 	// Earliest first; on overlap keep the longer span.
-	sort.Slice(spans, func(i, j int) bool {
+	sort.SliceStable(spans, func(i, j int) bool {
 		if spans[i].Start != spans[j].Start {
 			return spans[i].Start < spans[j].Start
 		}
