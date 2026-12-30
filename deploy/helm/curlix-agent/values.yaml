@@ -201,6 +201,12 @@ masking:
     timeout: "" # CURLIX_AGENT_LABELLER_LLM_TIMEOUT, e.g. 10s
     # API key: set CURLIX_AGENT_LABELLER_LLM_API_KEY via your secret
     # store / extraEnv; never inline it in values.
+  # Model risk analyzer (opt-in): resolved analyzer: JSON from
+  # curlix.yaml (docs/configuration.md). Empty = off. Set the API
+  # key via your secret store / extraEnv as
+  # CURLIX_AGENT_ANALYZER_API_KEY; never inline it in values.
+  riskAnalyzer:
+    json: "" # CURLIX_AGENT_ANALYZER
   # Fleet (optional): set via control_plane: in curlix.yaml (docs/fleet.md);
   # carried internally as CURLIX_AGENT_FLEET. No Helm value: absent = standalone.
   analyzer:

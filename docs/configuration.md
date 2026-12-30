@@ -119,6 +119,70 @@ in-process masking. `recognizersFile` uses Presidio's own
 recognizer YAML shape (`recognizers:` list with `name`,
 `supported_language`, `patterns`, `context`, `supported_entity`).
 
+## Model risk analyzer (`analyzer:`, opt-in)
+
+First-class YAML for optional model risk scoring on top of the
+deterministic analyzer floor (the `policy:` hold/block thresholds).
+The model only *advises*: `actions` map its risk level onto the
+existing floor (`require_approval` = hold for a human, `warn` =
+proceed but audit-marked, `block`, `allow`) and can only tighten a
+decision, never lower a hold or block. Absent means off and nothing
+changes; writing the block enables it (`enabled: false` disables).
+
+There is no hosted-model default: `provider`, `model`, and an
+explicit `endpoint` are all required, so statements only ever go to
+an endpoint you configure — keep it customer-side. `api_key` is a
+secret reference only; inline values are rejected, as are
+cloud-metadata hosts and URL-embedded credentials. `fail_open`
+defaults to `false`: if the model is unavailable or times out, the
+call blocks instead of silently allowing (set `fail_open: true`
+only to fall back to the deterministic floor alone).
+
+```yaml
+analyzer:
+  provider: openai-compatible   # openai-compatible | anthropic | ollama | custom
+  model: risk-model-1           # required, no default model
+  endpoint: http://model.internal:8080/v1  # required, your endpoint
+  api_key: {env: CURLIX_ANALYZER_API_KEY}  # secret ref only
+  timeout: 5s                   # default 10s, max 5m
+  max_calls: 1000               # total model-call cap; unset = uncapped
+  rate_limit: 60/min            # or 2/s, 3600/hour
+  cache: {enabled: true, ttl: 5m, max_entries: 512}
+  fail_open: false              # default false (fail closed)
+  actions: {high: block, medium: require_approval, low: warn}
+  trigger:                      # which calls get scored (default: all)
+    operations: [delete, update]
+    tables: ["payments_*"]
+    exclude: {tables: [payments_archive]}
+listeners:
+  - name: localdb
+    protocol: postgres
+    listen: 127.0.0.1:15432
+    upstream: db.internal:5432
+    analyzer_trigger: {any: true, exclude: {operations: [select]}}
+```
+
+`actions` default to `high: require_approval`, `medium: warn`,
+`low: allow`, and must not get stricter as risk drops. A trigger
+matches when any listed dimension matches (case-insensitive glob);
+`any: true` scores every call; `exclude` always wins. A
+per-listener `analyzer_trigger` overrides `analyzer.trigger` for
+that listener and requires an enabled `analyzer:` block — it is an
+error otherwise, never silently ignored. `--validate` errors name
+the fix. The resolved block is carried as `CURLIX_AGENT_ANALYZER`
+(JSON, never containing the key) with the key in
+`CURLIX_AGENT_ANALYZER_API_KEY`; env still wins over YAML.
+
+Staged wiring, stated plainly: this block is validated and carried
+to the agent, and the decision/budget rules above are enforced by
+`internal/analyzer` (`Actions.Decide`, `Trigger.Matches`, `Limiter`,
+fail-closed `OnModelError`). Listener invocation of the model call
+itself is not enabled by this block yet, so no statement leaves the
+process because of it and the deterministic floor is unchanged
+until that wiring lands.
+
+The listener values carry tokens/passwords (secret refs in YAML), are treated as
+secrets, and are redacted in `config print`.
 LLM labelling (opt-in; labels only, never redacts on its own, the
 deterministic masking/policy floor is unchanged):
 
@@ -334,6 +398,23 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `control_plane.name` | string | optional | — | — | fleet display name |
 | `control_plane.heartbeat_seconds` | int | optional | 30 | — | default 30, range 5..3600 |
 | `control_plane.config_pull` | bool | optional | true | — | default true |
+| `analyzer.enabled` | bool | optional | true when set | — | writing block enables unless false |
+| `analyzer.provider` | string | required* | — | — | openai-compatible, anthropic, ollama, custom; no hosted default |
+| `analyzer.model` | string | required* | — | — | model name at your endpoint |
+| `analyzer.endpoint` | string | required* | — | — | http(s), no credentials/fragment/metadata host |
+| `analyzer.api_key` | secret ref | optional | — | `CURLIX_AGENT_ANALYZER_API_KEY` | secret reference only |
+| `analyzer.timeout` | string | optional | 10s | — | duration, max 5m |
+| `analyzer.max_calls` | int | optional | — | — | total model-call cap |
+| `analyzer.rate_limit` | string | optional | — | — | e.g. 60/min, 2/s, 3600/hour |
+| `analyzer.cache.enabled` | bool | optional | false | — | score cache opt-in |
+| `analyzer.cache.ttl` | string | optional | 5m | — | duration, max 24h |
+| `analyzer.cache.max_entries` | int | optional | 1024 | — | positive |
+| `analyzer.fail_open` | bool | optional | false | — | false blocks on model error |
+| `analyzer.actions.high` | string | optional | require_approval | — | allow, warn, block, require_approval |
+| `analyzer.actions.medium` | string | optional | warn | — | must not exceed high |
+| `analyzer.actions.low` | string | optional | allow | — | must not exceed medium |
+| `analyzer.trigger` | object | optional | all calls | — | operations/tables/resources/any/exclude |
+| `listeners[].analyzer_trigger` | object | optional | — | — | per-listener override, needs enabled analyzer |
 
 ### `identity`
 

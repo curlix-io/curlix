@@ -54,6 +54,9 @@ type simpleListener struct {
 	ClientTLSSelfSigned   *bool  `yaml:"client_tls_self_signed"`
 	ClientTLSCertFile     string `yaml:"client_tls_cert_file"`
 	ClientTLSKeyFile      string `yaml:"client_tls_key_file"`
+	// analyzer_trigger overrides analyzer.trigger for this listener
+	// (any protocol); requires an enabled analyzer: block.
+	AnalyzerTrigger *analyzerTriggerYAML `yaml:"analyzer_trigger"`
 }
 
 // simpleShared is the mask:/policy: state every simple listener shares.
