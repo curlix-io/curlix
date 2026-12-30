@@ -78,6 +78,14 @@ recording:
 accessGrants:
   configJson: "" # e.g. '{"enabled":true,"listen":"127.0.0.1:18091","dir":"/var/lib/gateway/grants","approverToken":"...","resources":["demo-api"]}'
 
+# Local admin surface + audit knobs (docs/configuration.md). Empty = disabled.
+# configJson is the JSON form of admin:/audit:, wired to
+# CURLIX_AGENT_ADMIN_AUDIT via the chart Secret (it contains the admin
+# token). Keep adminListen loopback unless a token is set; audit
+# redactStatements defaults true and failOpen defaults false.
+adminAudit:
+  configJson: "" # e.g. '{"adminEnabled":true,"adminListen":"127.0.0.1:18092","auditEnabled":true,"auditFile":"/var/lib/gateway/audit.log"}'
+
 # --- Gateway dispatch (Query SQL/Mongo execution through this agent) ----------------
 gateway:
   enabled: true

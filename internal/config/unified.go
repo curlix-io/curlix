@@ -366,9 +366,13 @@ type nestedConfig struct {
 	// Listeners is the unified simple form: every popular resource
 	// (databases, HTTP APIs, MCP, SSH, Kubernetes) as one list, all
 	// bound by one Sidecar process. See simple_listeners.go.
-	Listeners         []simpleListener `yaml:"listeners"`
-	Analyzer          *analyzerYAML    `yaml:"analyzer"`
-	ControlPlaneFleet *fleetYAML       `yaml:"control_plane"`
+	Listeners []simpleListener `yaml:"listeners"`
+	Analyzer  *analyzerYAML    `yaml:"analyzer"`
+	// Admin/Audit are the simple-schema local admin surface and
+	// audit sink knobs (see admin_audit.go). Absent = off / stdout.
+	Admin             *adminYAML `yaml:"admin"`
+	Audit             *auditYAML `yaml:"audit"`
+	ControlPlaneFleet *fleetYAML `yaml:"control_plane"`
 	Identity          struct {
 		OrgID       string     `yaml:"orgId"`
 		AgentID     string     `yaml:"agentId"`
@@ -764,6 +768,7 @@ type nestedConfig struct {
 
 var nestedTopKeys = map[string]bool{
 	"log_level": true, "mask": true, "policy": true, "listeners": true, "analyzer": true, "control_plane": true,
+	"admin": true, "audit": true,
 	"identity": true, "controlPlane": true, "gateway": true, "agent": true,
 	"targets": true, "tls": true, "masking": true, "observability": true,
 	"env": true,
@@ -811,14 +816,14 @@ func ParseConfigYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 	}
 	for k := range top {
 		if !nestedTopKeys[k] {
-			return nil, "", nil, fmt.Errorf("unknown top-level field %q (fields: log_level, mask, policy, listeners, analyzer, control_plane, identity, controlPlane, gateway, agent, targets, tls, masking, observability, env)", k)
+			return nil, "", nil, fmt.Errorf("unknown top-level field %q (fields: log_level, mask, policy, listeners, analyzer, control_plane, admin, audit, identity, controlPlane, gateway, agent, targets, tls, masking, observability, env)", k)
 		}
 	}
 	return parseNestedYAML(raw)
 }
 
 func isSecretKey(key string) bool {
-	for _, frag := range []string{"_KEY", "_TOKEN", "_PASSWORD", "_SECRET", "_API_KEY", "ENROLLMENT_TOKENS", "_DSN", "_HTTP_LISTENERS", "_MCP_LISTENERS", "_GRPC_LISTENERS", "_SQL_LISTENERS", "_SSH_LISTENERS", "_RDP_LISTENERS", "_PLUGINS", "_STATEMENT_GATE", "_ACCESS_GRANTS", "_FLEET", "_MASK_ANONYMIZERS"} {
+	for _, frag := range []string{"_KEY", "_TOKEN", "_PASSWORD", "_SECRET", "_API_KEY", "ENROLLMENT_TOKENS", "_DSN", "_HTTP_LISTENERS", "_MCP_LISTENERS", "_GRPC_LISTENERS", "_SQL_LISTENERS", "_SSH_LISTENERS", "_RDP_LISTENERS", "_PLUGINS", "_STATEMENT_GATE", "_ACCESS_GRANTS", "_FLEET", "_MASK_ANONYMIZERS", "_ADMIN_AUDIT"} {
 		if strings.Contains(key, frag) {
 			return true
 		}
@@ -859,7 +864,7 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 		role = RoleGateway
 	case hasGatewayIdentity:
 		role = RoleAgent
-	case hasListener || cfg.Mask != nil || cfg.Policy != nil || cfg.ControlPlaneFleet != nil ||
+	case hasListener || cfg.Mask != nil || cfg.Policy != nil || cfg.Admin != nil || cfg.Audit != nil || cfg.ControlPlaneFleet != nil ||
 		len(cfg.Targets) > 0 || cfg.Masking.Mode != "" ||
 		len(cfg.Masking.Entities) > 0 || len(cfg.Masking.Rules) > 0 || len(cfg.Masking.Ignored) > 0 ||
 		cfg.Masking.NER != nil || cfg.Masking.LLM != nil || cfg.Analyzer != nil:
@@ -1149,6 +1154,14 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 			return nil, "", nil, err
 		}
 		_ = set(FleetEnvKey, encoded, "control_plane")
+	}
+	if cfg.Admin != nil || cfg.Audit != nil {
+		encoded, adminWarnings, err := marshalAdminAudit(cfg)
+		if err != nil {
+			return nil, "", nil, err
+		}
+		warnings = append(warnings, adminWarnings...)
+		_ = set(AdminAuditEnvKey, encoded, "admin/audit")
 	}
 	// Mode is inferred, never declared: a gateway address or identity
 	// with no local listener/upstream means tunnel; anything else is

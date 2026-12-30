@@ -26,3 +26,10 @@ masking:
 #   actions: {high: require_approval, medium: warn, low: allow}
 env:
   CURLIX_AGENT_PII_OVERLAY: '{"email":"[REDACTED:EMAIL]"}'
+# Optional local admin surface + audit knobs (docs/configuration.md):
+# admin:
+#   listen: 127.0.0.1:18092 # loopback default; non-loopback needs token: {env: ...}
+# audit:
+#   file: /var/log/curlix/audit.log
+#   redact_statements: true # default
+#   fail_open: false        # default: audit failure stops serving

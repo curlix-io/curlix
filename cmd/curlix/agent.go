@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"github.com/curlix-io/curlix/internal/accessgrant"
+	"github.com/curlix-io/curlix/internal/adminaudit"
 	"github.com/curlix-io/curlix/internal/agent"
 	"github.com/curlix-io/curlix/internal/agent/dbexec"
 	"github.com/curlix-io/curlix/internal/agent/dbquery"
@@ -269,7 +270,33 @@ func runAgentMode(args []string, sidecar bool) int {
 	cfg := config.LoadAgent()
 	config.NormalizeAgent(&cfg)
 	logger := skylog.New(stderr, "curlix-"+roleName, skylog.ParseLevel(cfg.LogLevel))
-	auditLogger := slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: skylog.ParseLevel(cfg.LogLevel)})).With("component", "curlix-access-grants")
+	// Admin/audit knobs (admin:/audit: YAML, carried as
+	// CURLIX_AGENT_ADMIN_AUDIT). Absent = existing stdout audit and
+	// no admin surface. The sink is not opened for --validate.
+	adminAuditCfg, err := adminaudit.ParseConfig(config.LookupEnv(config.AdminAuditEnvKey))
+	if err != nil {
+		fmt.Fprintf(stderr, "curlix %s: %v\n", roleName, err)
+		return 2
+	}
+	var auditSink *adminaudit.Sink
+	if adminAuditCfg.Enabled() && !*validate {
+		auditSink, err = adminaudit.NewSink(adminAuditCfg, stdout)
+		if err != nil {
+			fmt.Fprintf(stderr, "curlix %s: %v\n", roleName, err)
+			return 2
+		}
+		defer auditSink.Close()
+		if adminAuditCfg.FailOpen {
+			logger.Warn("audit.fail_open is true: audit write failures will drop records instead of blocking")
+		}
+	}
+	auditLoggerFor := func(component string) *slog.Logger {
+		if auditSink != nil {
+			return auditSink.Logger(component, skylog.ParseLevel(cfg.LogLevel))
+		}
+		return slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: skylog.ParseLevel(cfg.LogLevel)})).With("component", component)
+	}
+	auditLogger := auditLoggerFor("curlix-access-grants")
 	httpListeners, err := httplistener.ParseConfigs(config.LookupEnv("CURLIX_AGENT_HTTP_LISTENERS"))
 	if err != nil {
 		fmt.Fprintf(stderr, "curlix agent: %v\n", err)
@@ -323,11 +350,35 @@ func runAgentMode(args []string, sidecar bool) int {
 		if rc := printChecks(role); rc != 0 {
 			return rc
 		}
-		fmt.Fprintf(stdout, "valid %s config: gateway=%s native_proxy=%t mask_mode=%s http_listeners=%d grpc_listeners=%d mcp_listeners=%d sql_listeners=%d ssh_listeners=%d rdp_listeners=%d plugins=%d recording=%t access_grants=%t auth=%t\n", roleName, orNotConfigured(cfg.GatewayAddr), cfg.NativeProxyEnabled(), cfg.NativeProxy.MaskMode, len(httpListeners), len(grpcListeners), len(mcpListeners), len(sqlListeners), len(sshListeners), len(rdpListeners), len(pluginCfgs), recorder != nil, grants != nil, authConfig != nil)
+		fmt.Fprintf(stdout, "valid %s config: gateway=%s native_proxy=%t mask_mode=%s http_listeners=%d grpc_listeners=%d mcp_listeners=%d sql_listeners=%d ssh_listeners=%d rdp_listeners=%d plugins=%d recording=%t access_grants=%t auth=%t admin_audit=%t\n", roleName, orNotConfigured(cfg.GatewayAddr), cfg.NativeProxyEnabled(), cfg.NativeProxy.MaskMode, len(httpListeners), len(grpcListeners), len(mcpListeners), len(sqlListeners), len(sshListeners), len(rdpListeners), len(pluginCfgs), recorder != nil, grants != nil, authConfig != nil, adminAuditCfg.Enabled())
 		return 0
 	}
 	ctx, stop := notifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if auditSink != nil && !adminAuditCfg.FailOpen {
+		// Fail closed: an audit write failure stops serving
+		// instead of running unaudited (audit.fail_open: false).
+		auditSink.OnFailure = func(err error) {
+			logger.Error("audit write failed; stopping (audit.fail_open is false)", "error", err)
+			stop()
+		}
+	}
+	if adminAuditCfg != nil && adminAuditCfg.AdminEnabled {
+		adminSrv := adminaudit.NewServer(adminAuditCfg, auditSink, func() any {
+			fields := config.ResolvedFields()
+			rows := make([]map[string]string, 0, len(fields))
+			for _, f := range fields {
+				rows = append(rows, map[string]string{"name": f.Name, "value": f.Value, "source": f.Source})
+			}
+			return rows
+		})
+		go func() {
+			if err := adminSrv.Serve(ctx); err != nil && ctx.Err() == nil {
+				logger.Error("admin surface ended", "error", err)
+				stop()
+			}
+		}()
+	}
 	// Optional fleet enrollment (control_plane block, Sidecar only):
 	// outbound enroll/heartbeat/config pull in the background. The
 	// listeners below never wait on it and keep serving standalone
@@ -419,7 +470,7 @@ func runAgentMode(args []string, sidecar bool) int {
 	// with caller identity, safety rules, response masking, local approvals.
 	// Audit records go to stdout (one JSON record per decision, no payloads).
 	if len(httpListeners) > 0 {
-		auditLogger := slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: skylog.ParseLevel(cfg.LogLevel)})).With("component", "curlix-http-listener")
+		auditLogger := auditLoggerFor("curlix-http-listener")
 		go func(run func(context.Context, []httplistener.Config, httplistener.Options) error) {
 			opts := httplistener.Options{Audit: auditLogger, Recorder: recorder, Grants: grants}
 			if err := run(ctx, httpListeners, opts); err != nil && ctx.Err() == nil {
@@ -432,7 +483,7 @@ func runAgentMode(args []string, sidecar bool) int {
 	// Generic gRPC proxy listeners (agent.grpcListeners): caller
 	// identity, method safety rules, response masking, local approvals.
 	if len(grpcListeners) > 0 {
-		auditLogger := slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: skylog.ParseLevel(cfg.LogLevel)})).With("component", "curlix-grpc-listener")
+		auditLogger := auditLoggerFor("curlix-grpc-listener")
 		go func(run func(context.Context, []grpclistener.Config, grpclistener.Options) error) {
 			opts := grpclistener.Options{Audit: auditLogger, Recorder: recorder, Grants: grants}
 			if err := run(ctx, grpcListeners, opts); err != nil && ctx.Err() == nil {
@@ -446,7 +497,7 @@ func runAgentMode(args []string, sidecar bool) int {
 	// approvals (local, Slack, or Teams), response masking. Audit records go to
 	// stdout (one JSON record per decision, no payload).
 	if len(mcpListeners) > 0 {
-		auditLogger := slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: skylog.ParseLevel(cfg.LogLevel)})).With("component", "curlix-mcp-listener")
+		auditLogger := auditLoggerFor("curlix-mcp-listener")
 		go func(run func(context.Context, []mcplistener.Config, mcplistener.Options) error) {
 			opts := mcplistener.Options{Audit: auditLogger, Recorder: recorder, Grants: grants}
 			if err := run(ctx, mcpListeners, opts); err != nil && ctx.Err() == nil {
@@ -461,7 +512,7 @@ func runAgentMode(args []string, sidecar bool) int {
 	// stdout (one JSON record per decision, hash + score only);
 	// statement-gate decisions also land in the session recording.
 	if len(sqlListeners) > 0 {
-		auditLogger := slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: skylog.ParseLevel(cfg.LogLevel)})).With("component", "curlix-sql-listener")
+		auditLogger := auditLoggerFor("curlix-sql-listener")
 		go func(run func(context.Context, []sqllistener.Config, sqllistener.Options) error) {
 			opts := sqllistener.Options{Audit: auditLogger, Recorder: recorder, Plugins: plugins}
 			if err := run(ctx, sqlListeners, opts); err != nil && ctx.Err() == nil {
@@ -474,7 +525,7 @@ func runAgentMode(args []string, sidecar bool) int {
 	// Governed SSH listeners (agent.sshListeners): caller auth,
 	// command safety rules/holds, plugin hooks, session recording.
 	if len(sshListeners) > 0 {
-		auditLogger := slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: skylog.ParseLevel(cfg.LogLevel)})).With("component", "curlix-ssh-listener")
+		auditLogger := auditLoggerFor("curlix-ssh-listener")
 		go func(run func(context.Context, []sshproxy.Config, sshproxy.Options) error) {
 			opts := sshproxy.Options{Audit: auditLogger, Recorder: recorder, Plugins: plugins}
 			if err := run(ctx, sshListeners, opts); err != nil && ctx.Err() == nil {
@@ -487,7 +538,7 @@ func runAgentMode(args []string, sidecar bool) int {
 	// Governed RDP listeners (agent.rdpListeners): connection-request
 	// policy plus session metadata audit/recording.
 	if len(rdpListeners) > 0 {
-		auditLogger := slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: skylog.ParseLevel(cfg.LogLevel)})).With("component", "curlix-rdp-listener")
+		auditLogger := auditLoggerFor("curlix-rdp-listener")
 		go func(run func(context.Context, []rdpproxy.Config, rdpproxy.Options) error) {
 			opts := rdpproxy.Options{Audit: auditLogger, Recorder: recorder}
 			if err := run(ctx, rdpListeners, opts); err != nil && ctx.Err() == nil {
@@ -500,7 +551,7 @@ func runAgentMode(args []string, sidecar bool) int {
 	// SAML login + SCIM provisioning (agent.auth): identity audit
 	// records (IDs only) go to stdout, like HTTP listener audit.
 	if authConfig != nil {
-		auditLogger := slog.New(slog.NewJSONHandler(stdout, &slog.HandlerOptions{Level: skylog.ParseLevel(cfg.LogLevel)})).With("component", "curlix-identity")
+		auditLogger := auditLoggerFor("curlix-identity")
 		go func(run func(context.Context, identity.AuthConfig, *slog.Logger) error) {
 			if err := run(ctx, *authConfig, auditLogger); err != nil && ctx.Err() == nil {
 				logger.Error("identity auth ended", "error", err)
@@ -514,7 +565,7 @@ func runAgentMode(args []string, sidecar bool) int {
 	registerQuery(ctx, cfg, execTargets, reg, masker, logger)
 
 	if cfg.GatewayAddr == "" {
-		if cfg.NativeProxyEnabled() || cfg.QueryEnabled() || cfg.NativeProxy.K8sAPIListenAddr != "" || len(httpListeners) > 0 || len(grpcListeners) > 0 || len(mcpListeners) > 0 || len(sqlListeners) > 0 || len(sshListeners) > 0 || len(rdpListeners) > 0 || grants != nil || authConfig != nil {
+		if cfg.NativeProxyEnabled() || cfg.QueryEnabled() || cfg.NativeProxy.K8sAPIListenAddr != "" || len(httpListeners) > 0 || len(grpcListeners) > 0 || len(mcpListeners) > 0 || len(sqlListeners) > 0 || len(sshListeners) > 0 || len(rdpListeners) > 0 || grants != nil || authConfig != nil || (adminAuditCfg != nil && adminAuditCfg.AdminEnabled) {
 			<-ctx.Done()
 			return 0
 		}
