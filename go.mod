@@ -12,9 +12,10 @@ module github.com/curlix-io/curlix
 go 1.26.12
 
 require (
-	github.com/aws/aws-sdk-go-v2 v1.51.2
+	github.com/aws/aws-sdk-go-v2 v1.51.4
 	github.com/aws/aws-sdk-go-v2/config v1.34.3
 	github.com/aws/aws-sdk-go-v2/service/secretsmanager v1.53.3
+	github.com/aws/aws-sdk-go-v2/service/ssm v1.86.5
 	github.com/aws/aws-sdk-go-v2/service/sts v1.57.3
 	github.com/go-sql-driver/mysql v1.11.0
 	github.com/jackc/pgx/v5 v5.14.1
@@ -42,8 +43,8 @@ require (
 	github.com/aws/aws-sdk-go-v2/credentials v1.22.3 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.17 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager v0.6.10 // indirect
-	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.20 // indirect
-	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.20 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.22 // indirect
+	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.22 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.20 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.32 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/checksum v1.11.21 // indirect
@@ -53,7 +54,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/signin v1.16.3 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sso v1.41.3 // indirect
 	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.46.3 // indirect
-	github.com/aws/smithy-go v1.32.1 // indirect
+	github.com/aws/smithy-go v1.33.1 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/danieljoos/wincred v1.2.3 // indirect
 	github.com/dvsekhvalnov/jose2go v1.16.0 // indirect

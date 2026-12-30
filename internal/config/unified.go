@@ -29,9 +29,11 @@ import (
 	"sync"
 	"time"
 
+	"context"
 	"github.com/curlix-io/curlix/internal/listeneropts"
 	"github.com/curlix-io/curlix/internal/mask"
 	"github.com/curlix-io/curlix/internal/safetyrules"
+	"github.com/curlix-io/curlix/internal/secretref"
 	"gopkg.in/yaml.v3"
 )
 
@@ -169,29 +171,72 @@ func YAMLRole() string {
 
 // --- YAML loading -----------------------------------------------------------
 
-// secretRef is a YAML secret reference: exactly one of env/file. Inline
-// secret strings are rejected in the nested schema.
+// secretRef is a YAML secret reference: exactly one of env/file/ssm/
+// secretsManager/vault. Inline secret strings are rejected. Store
+// references carry a path only ({ssm: /curlix/prod/llm-key},
+// {secretsManager: curlix/prod/llm#api_key},
+// {vault: secret/data/curlix/llm#api_key}); this customer-side
+// process resolves them with the customer's own identity.
 type secretRef struct {
-	Env  string `yaml:"env"`
-	File string `yaml:"file"`
+	Env            string `yaml:"env"`
+	File           string `yaml:"file"`
+	SSM            string `yaml:"ssm"`
+	SecretsManager string `yaml:"secretsManager"`
+	Vault          string `yaml:"vault"`
+}
+
+func (s *secretRef) kindRef() (string, string) {
+	switch {
+	case s.Env != "":
+		return "env", s.Env
+	case s.File != "":
+		return "file", s.File
+	case s.SSM != "":
+		return "ssm", s.SSM
+	case s.SecretsManager != "":
+		return "secretsManager", s.SecretsManager
+	case s.Vault != "":
+		return "vault", s.Vault
+	}
+	return "", ""
 }
 
 func (s *secretRef) UnmarshalYAML(node *yaml.Node) error {
 	if node.Kind != yaml.MappingNode {
-		return fmt.Errorf("secrets must be a reference ({env: NAME} or {file: /path}), not an inline value")
+		return fmt.Errorf("secrets must be a reference ({env: NAME}, {file: /path}, {ssm: /path}, {secretsManager: name#key}, or {vault: path#key}), not an inline value")
 	}
-	type plain secretRef
+	var raw map[string]string
 	dec := yaml.NewDecoder(bytes.NewReader(mustMarshalNode(node)))
-	dec.KnownFields(true)
-	var p plain
-	if err := dec.Decode(&p); err != nil {
+	if err := dec.Decode(&raw); err != nil {
 		return err
 	}
-	*s = secretRef(p)
-	if (s.Env == "") == (s.File == "") {
-		return fmt.Errorf("secret reference must set exactly one of env/file")
+	for k, v := range raw {
+		switch k {
+		case "env":
+			s.Env = v
+		case "file":
+			s.File = v
+		case "ssm":
+			s.SSM = v
+		case "secretsManager", "secrets_manager":
+			s.SecretsManager = v
+		case "vault":
+			s.Vault = v
+		default:
+			return fmt.Errorf("unknown secret reference kind %q (use env, file, ssm, secretsManager, or vault)", k)
+		}
 	}
-	return nil
+	set := 0
+	for _, v := range []string{s.Env, s.File, s.SSM, s.SecretsManager, s.Vault} {
+		if v != "" {
+			set++
+		}
+	}
+	if set != 1 {
+		return fmt.Errorf("secret reference must set exactly one of env/file/ssm/secretsManager/vault")
+	}
+	kind, ref := s.kindRef()
+	return secretref.Validate(kind, ref)
 }
 
 func mustMarshalNode(node *yaml.Node) []byte {
@@ -206,18 +251,8 @@ func (s *secretRef) resolve() (string, error) {
 	if s == nil {
 		return "", nil
 	}
-	if s.Env != "" {
-		v, ok := os.LookupEnv(s.Env)
-		if !ok || strings.TrimSpace(v) == "" {
-			return "", fmt.Errorf("secret env var %s is not set", s.Env)
-		}
-		return strings.TrimSpace(v), nil
-	}
-	b, err := os.ReadFile(s.File)
-	if err != nil {
-		return "", fmt.Errorf("read secret file: %w", err)
-	}
-	return strings.TrimSpace(string(b)), nil
+	kind, ref := s.kindRef()
+	return secretref.Resolve(context.Background(), kind, ref)
 }
 
 // oidcYAML is the YAML shape of an OIDC caller/approver trust.
@@ -1423,7 +1458,7 @@ func translateMaskingLLM(llm *llmYAML, set func(string, string, string) error, s
 		return fmt.Errorf("masking.llm.endpoint %q must be an http(s) URL with a host", endpoint)
 	}
 	if u.User != nil {
-		return fmt.Errorf("masking.llm.endpoint must not embed credentials; use masking.llm.apiKey: {env: NAME} or {file: /path}")
+		return fmt.Errorf("masking.llm.endpoint must not embed credentials; use masking.llm.apiKey: {env: NAME}, {file: /path}, {ssm: /path}, {secretsManager: name#key}, or {vault: path#key}")
 	}
 	if u.Fragment != "" {
 		return fmt.Errorf("masking.llm.endpoint must not contain a fragment")
