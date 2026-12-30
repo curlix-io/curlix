@@ -54,6 +54,7 @@ type Remote struct {
 	language     string
 	minLen       int
 	anonymizers  map[string]any
+	anonExplicit bool
 	// allowList/allowListMatch are Presidio's /analyze "allow_list"/"allow_list_match" — construction-
 	// time only, like anonymizers, since there's no control-plane dynamic-source equivalent for this
 	// yet (unlike entities/recognizers/threshold, which live in remoteState for hot-swapping).
@@ -228,6 +229,7 @@ func NewRemote(cfg RemoteConfig) *Remote {
 		language:       lang,
 		minLen:         minLen,
 		anonymizers:    anonymizers,
+		anonExplicit:   len(cfg.Anonymizers) > 0,
 		allowList:      cfg.AllowList,
 		allowListMatch: allowListMatch,
 		regexFlags:     regexFlags,
@@ -290,24 +292,36 @@ func (r *Remote) currentEntities() []string {
 // also read recognizers/threshold from the same snapshot can never
 // observe a torn combination across a ReplaceConfig swap.
 func (r *Remote) entitiesFrom(state *remoteState) []string {
-	entities := state.entities
-	// Fleet overlay unions central mask entities over the local set
-	// (tighten-only); no overlay = local set unchanged.
+	entities := subtractIgnored(state.entities, r.ignoredList())
+	central := centralEntities(r.connectionKey)
 	eff, _, ok := fleet.Current()
-	if !ok {
-		return subtractIgnored(entities, r.ignoredList())
+	if !ok && len(central) == 0 {
+		return entities
 	}
 	seen := make(map[string]bool, len(entities))
 	out := append([]string(nil), entities...)
 	for _, e := range entities {
 		seen[e] = true
 	}
-	for _, e := range eff.MaskEntities {
-		if !seen[e] && !r.ignored[e] {
-			out = append(out, e)
+	add := func(e string) {
+		// Local ignored subtraction wins; central ignored_entities
+		// suppress only central-added entities (local floor stays).
+		if seen[e] || r.ignored[e] {
+			return
 		}
+		if compiled, cok := centralCompiled(); cok && compiled.Ignored[e] {
+			return
+		}
+		seen[e] = true
+		out = append(out, e)
 	}
-	return subtractIgnored(out, r.ignoredList())
+	for _, e := range eff.MaskEntities {
+		add(e)
+	}
+	for e := range central {
+		add(e)
+	}
+	return out
 }
 
 // Enabled reports whether the remote masking service is configured.
@@ -352,10 +366,12 @@ type detectedSpan struct {
 // its own — these calls hit the same backing service, so a real outage was already effectively
 // correlated across columns in practice.
 func (r *Remote) MaskRow(ctx context.Context, cols []Column, row [][]byte) ([][]byte, error) {
+	strict := r.strict || centralStrict(r.connectionKey)
+	mandatory := maskMandatoryColumns(r.connectionKey, cols, row)
 	if !r.Enabled() {
-		if r.strict {
+		if strict {
 			for i := range row {
-				if i < len(cols) && row[i] != nil && cols[i].Text && cols[i].FreeText && len(row[i]) > 0 {
+				if i < len(cols) && !mandatory[i] && row[i] != nil && cols[i].Text && cols[i].FreeText && len(row[i]) > 0 {
 					return row, ErrMaskerUnavailable
 				}
 			}
@@ -365,10 +381,10 @@ func (r *Remote) MaskRow(ctx context.Context, cols []Column, row [][]byte) ([][]
 	var eligible []int
 	var texts []string
 	for i := range row {
-		if i >= len(cols) || row[i] == nil || !cols[i].Text || !cols[i].FreeText {
+		if mandatory[i] || i >= len(cols) || row[i] == nil || !cols[i].Text || !cols[i].FreeText {
 			continue
 		}
-		if len(row[i]) < r.minLen && !r.strict {
+		if len(row[i]) < r.minLen && !strict {
 			continue
 		}
 		eligible = append(eligible, i)
@@ -387,10 +403,15 @@ func (r *Remote) MaskRow(ctx context.Context, cols []Column, row [][]byte) ([][]
 	}
 	results, failed := r.analyzeBatch(ctx, texts)
 	if failed {
-		if r.strict {
+		if strict {
 			return row, ErrMaskerUnavailable
 		}
-		return row, nil
+		// Best-effort analyze failure still applies central
+		// recognizer spans in-process (tighten-only).
+		results = make([][]detectedSpan, len(texts))
+		for j, text := range texts {
+			results[j] = mergeSpans(centralRecognizerSpans(text, nil))
+		}
 	}
 	for j, i := range eligible {
 		spans := results[j]
@@ -399,7 +420,7 @@ func (r *Remote) MaskRow(ctx context.Context, cols []Column, row [][]byte) ([][]
 		}
 		masked, ok := r.anonymizeSpans(ctx, texts[j], spans)
 		if !ok {
-			if r.strict {
+			if strict {
 				return row, ErrMaskerUnavailable
 			}
 			continue
@@ -421,13 +442,14 @@ func (r *Remote) anonymizeSpans(ctx context.Context, text string, spans []detect
 	// Marked strategy ops (partial/hash/mask from mask.rules) are
 	// applied locally: exact keep_last/mask_char semantics, and a
 	// hash salt must never leave this process.
-	if hasStrategyOp(r.anonymizers, spans) {
-		return applySpansLocally(r.anonymizers, text, spans)
+	anonymizers := anonymizersWithCentral(r.anonymizers, r.anonExplicit, r.connectionKey)
+	if hasStrategyOp(anonymizers, spans) {
+		return applySpansLocally(anonymizers, text, spans)
 	}
 	body := map[string]any{
 		"text":             text,
 		"analyzer_results": spans,
-		"anonymizers":      r.anonymizers,
+		"anonymizers":      anonymizers,
 	}
 	var out struct {
 		Text string `json:"text"`
@@ -446,11 +468,27 @@ func (r *Remote) anonymizeSpans(ctx context.Context, text string, spans []detect
 // len(texts), each entry possibly empty when nothing was found for that text.
 func (r *Remote) analyzeBatch(ctx context.Context, texts []string) ([][]detectedSpan, bool) {
 	state := r.currentState()
-	body := map[string]any{"text": texts, "language": r.language, "entities": r.entitiesFrom(state)}
+	language := r.language
+	if compiled, ok := centralCompiled(); ok && compiled.Config.Language != "" &&
+		compiled.Config.Language != "en" && (language == "" || language == "en") {
+		// Central language applies only when local is unset/default;
+		// an explicit local language is the floor and stays.
+		language = compiled.Config.Language
+	}
+	body := map[string]any{"text": texts, "language": language, "entities": r.entitiesFrom(state)}
 	if len(state.recognizers) > 0 {
 		body["ad_hoc_recognizers"] = state.recognizers
 	}
-	if threshold := state.scoreThreshold; threshold != noScoreThreshold {
+	threshold := state.scoreThreshold
+	if compiled, ok := centralCompiled(); ok && compiled.Config.DefaultScoreThreshold != nil {
+		// Tighten-only: lower threshold detects more. Central can
+		// only lower the local threshold, never raise it.
+		central := *compiled.Config.DefaultScoreThreshold
+		if threshold == noScoreThreshold || central < threshold {
+			threshold = central
+		}
+	}
+	if threshold != noScoreThreshold {
 		body["score_threshold"] = threshold
 	}
 	if len(r.allowList) > 0 {
@@ -464,16 +502,32 @@ func (r *Remote) analyzeBatch(ctx context.Context, texts []string) ([][]detected
 	if !r.postJSON(ctx, r.analyzeURL, body, &out) || len(out) != len(texts) {
 		return nil, true
 	}
-	if len(r.ignored) > 0 {
-		for i, spans := range out {
-			kept := spans[:0]
-			for _, sp := range spans {
-				if !r.ignored[sp.EntityType] {
-					kept = append(kept, sp)
-				}
+	localFloor := map[string]bool{}
+	for _, e := range subtractIgnored(state.entities, r.ignoredList()) {
+		localFloor[e] = true
+	}
+	for i, spans := range out {
+		kept := spans[:0]
+		for _, sp := range spans {
+			if r.ignored[sp.EntityType] {
+				continue
 			}
-			out[i] = kept
+			// Central ignored/allow-list suppress central-added
+			// spans only; the local floor is never suppressed.
+			value := ""
+			if sp.Start >= 0 && sp.End <= len(texts[i]) && sp.Start < sp.End {
+				value = texts[i][sp.Start:sp.End]
+			}
+			if centralSuppressed(sp.EntityType, value, localFloor[sp.EntityType]) {
+				continue
+			}
+			kept = append(kept, sp)
 		}
+		// Central recognizers are enforced in-process, not sent as
+		// ad-hoc recognizers: a remote service rejecting one must
+		// never loosen masking.
+		kept = append(kept, centralRecognizerSpans(texts[i], localFloor)...)
+		out[i] = mergeSpans(kept)
 	}
 	return out, false
 }

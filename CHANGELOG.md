@@ -9,6 +9,13 @@ For unreleased work, see commits on `main` since the latest tag.
 
 ## Unreleased
 
+- Fleet: Agent role also enrolls/pulls central config when
+  `control_plane:` is set (role reported at enroll/heartbeat), and
+  the full central masking object is enforced tighten-only
+  (detection/column/field rules, recognizers, bundles, strategies,
+  strict mode, resource overrides, secret_refs resolved
+  customer-side). See `docs/fleet.md`.
+
 - Masking entities 19 -> 48 known types: 31 new opt-in local
   recognizers with checksum/context validators (national IDs,
   VIN, SWIFT/BIC, GPS, BTC/ETH, AWS/API keys, JWT, private keys,

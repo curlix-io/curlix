@@ -82,25 +82,28 @@ places with undefined precedence:
 
 | Field | OSS Sidecar | Paid (central policy) | Paid YAML role |
 |---|---|---|---|
-| Mask entities | `mask.entities` / `masking.entities` | Console policy, pulled as `mask_entities` | Local floor; central only adds (union) |
-| Mask mode | `mask.mode` / `masking.mode` | Not central | YAML only; `off` stays off |
+| Mask entities | `mask.entities` / `masking.entities` | Console policy, pulled as `mask_entities` plus detection/column/field rules, recognizers, bundles, resource overrides | Local floor; central only adds (union, strongest strategy) |
+| Mask mode | `mask.mode` / `masking.mode` | Console policy, pulled as `mask_mode` | Local floor; central `strict` wins and turns masking on over `off`, central `best-effort` never loosens |
 | Hold / block thresholds | `policy.hold_at` / `policy.block_at` | Console policy, pulled as `hold_at` / `block_at` | Local floor; central only lowers |
 | Deny words | Listener `deny_words` | Console policy, pulled as `deny_words` | Local floor; central only adds (union) |
-| Presidio URLs / language | `masking.analyzeUrl` / `anonymizeUrl` / `language` | Never central, never console | YAML only (customer endpoint) |
-| LLM endpoint / model | `masking.llm.*` | Never central, never console | YAML only (customer endpoint) |
+| Presidio URLs | `masking.analyzeUrl` / `anonymizeUrl` | Never central, never console | YAML only (customer endpoint) |
+| Detection language / score threshold | `masking.language` / threshold | Console policy (`language`, `default_score_threshold`) | Local floor; central language only when local unset/default, threshold takes the lower |
 | Masking credential reference | `masking.llm.apiKey` / `analyzer.api_key` secret ref | Console/API `secret_refs` path only | YAML ref or central path; Sidecar resolves customer-side |
+| Secret references | secret refs in YAML | `secret_refs` store paths only (`ssm:`/`secrets-manager:`/`vault:`/`env:`/`file:`) | Resolved customer-side; values never central |
+| LLM endpoint / model / key ref | `masking.llm.*` | Never central, never console | YAML only (customer endpoint; key as secret ref) |
 | Approver / enrollment tokens | `{env:}`/`{file:}` refs in YAML | Never central | YAML only, refs only |
 | Listeners / upstreams | `listeners:` | Not central | YAML only (wiring) |
 | Fleet enrollment | — (standalone) | `control_plane:` opts in | YAML bootstrap: URL + enrollment token ref |
 
-Precedence, stated once: **OSS is YAML only. Paid central policy
-(mask entities, hold/block thresholds, deny words) is tighten-only
-over YAML — it can add entities/deny words and lower thresholds,
-never loosen what YAML set. Customer endpoints and secret values
-are YAML only, never central. The one exception is `secret_refs`:
-a store path only (`ssm:/...`, `secrets-manager:name#key`,
-`vault:path#key`), set in the console/API or YAML and resolved by
-the customer Sidecar with its own identity.** A pulled central config carrying an
+Precedence, stated once: **OSS is YAML only. Paid central masking
+and policy is tighten-only over YAML — it can add masking and deny
+words, tighten to strict, and lower thresholds, never loosen what
+YAML set; central ignored/allow-list entries never suppress the
+YAML floor. Customer endpoints and secret values are YAML only,
+never central. The one exception is `secret_refs`: a store path
+only (`ssm:/...`, `secrets-manager:name#key`, `vault:path#key`),
+set in the console/API or YAML and resolved by the customer
+Sidecar with its own identity.** A pulled central config carrying an
 endpoint or secret field is rejected whole and the last good config
 keeps applying.
 
@@ -594,7 +597,7 @@ env value. Options naming no configured listener fail startup.
 
 ## Fleet (`control_plane:`)
 
-Optional outbound enrollment/heartbeat/config pull for the Sidecar;
+Optional outbound enrollment/heartbeat/config pull for the Sidecar and Agent (role reported at enroll/heartbeat);
 absent means fully standalone. See [fleet.md](fleet.md).
 
 ```yaml

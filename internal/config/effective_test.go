@@ -268,3 +268,23 @@ listeners:
 		t.Fatalf("nil scan refs = %v", refs)
 	}
 }
+
+func TestEffectiveConfigReportCentralFull(t *testing.T) {
+	central := &fleet.CentralConfig{
+		Version: "9", MaskMode: "strict",
+		DetectionRules: []fleet.DetectionRule{{Name: "r", SupportedEntityTypes: []string{"EMAIL_ADDRESS"}}},
+		SecretRefs:     map[string]string{"masking_llm": "ssm:/curlix/prod/llm-key"},
+	}
+	report, err := EffectiveConfigReport([]byte(effectiveYAML), central)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"mask.mode", "strict", "detection_rules=1", "masking_llm (paths only)"} {
+		if !strings.Contains(report, want) {
+			t.Fatalf("report missing %q\n%s", want, report)
+		}
+	}
+	if strings.Contains(report, "/curlix/prod/llm-key") {
+		t.Fatalf("report leaked secret path\n%s", report)
+	}
+}

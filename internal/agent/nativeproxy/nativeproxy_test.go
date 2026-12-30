@@ -108,9 +108,13 @@ func TestBuildMaskerLocalDefaultWhenNothingConfigured(t *testing.T) {
 }
 
 func TestBuildMaskerOffIsExplicitOptOut(t *testing.T) {
+	// Local off passthroughs standalone; the chain carries the fleet
+	// gate so central policy can tighten over the off floor.
 	m := BuildMasker(config.NativeProxy{MaskMode: config.ModeOff})
-	if _, ok := m.(mask.Noop); !ok {
-		t.Fatalf("expected mask.Noop on explicit off, got %T", m)
+	cols := []mask.Column{{Name: "note", Text: true, FreeText: true}}
+	row, err := m.MaskRow(context.Background(), cols, [][]byte{[]byte("mail ada@example.com")})
+	if err != nil || string(row[0]) != "mail ada@example.com" {
+		t.Fatalf("expected passthrough on explicit off with no central config, got %q err=%v", row[0], err)
 	}
 }
 

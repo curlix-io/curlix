@@ -246,7 +246,15 @@ func buildMaskerWithOverlay(cfg config.NativeProxy) (mask.Masker, *mask.RoleOver
 	var maskers []mask.Masker
 	var remote mask.Detector
 	if cfg.MaskOff() {
+		// Local off is the floor; central policy tightens over it.
+		// The gate passthroughs until a central config is applied,
+		// then central-only masking (entities/rules/recognizers/
+		// mandatory columns/strict) turns on.
 		remote = nil
+		maskers = append(maskers, mask.NewFleetGateMasker(mask.NewLocal(mask.LocalConfig{
+			NoDefaultEntities: true, Ignored: cfg.MaskIgnored, Anonymizers: cfg.MaskAnonymizers,
+			Metrics: metricsRecorder, ConnectionKey: connectionKey,
+		})))
 	} else if cfg.MaskAnalyzeURL != "" && cfg.MaskAnonymizeURL != "" {
 		remote = mask.NewRemote(mask.RemoteConfig{
 			AnalyzeURL:       cfg.MaskAnalyzeURL,
@@ -300,9 +308,8 @@ func buildMaskerWithOverlay(cfg config.NativeProxy) (mask.Masker, *mask.RoleOver
 	if overlay != nil {
 		maskers = append(maskers, overlay)
 	}
-	if len(maskers) == 0 {
-		return mask.Noop{}, nil, remote, nil, metricsRecorder
-	}
+	// maskers is never empty: MaskOff installs the fleet gate, every
+	// other path installs the remote/local detector.
 	return mask.NewChain(maskers...), overlay, remote, store, metricsRecorder
 }
 

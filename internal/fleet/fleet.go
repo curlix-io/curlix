@@ -1,7 +1,7 @@
 // Package fleet is the optional outbound-only fleet client for the
-// Curlix Sidecar: enrollment, heartbeat, and central config pull from
-// a control plane. It is off unless the operator configures a
-// control_plane block; absent that block the Sidecar is fully
+// Curlix Sidecar and Agent: enrollment, heartbeat, and central config
+// pull from a control plane. It is off unless the operator configures
+// a control_plane block; absent that block the process is fully
 // standalone and this package never runs.
 //
 // Trust model: the Sidecar dials out over TLS (https, loopback http
@@ -9,8 +9,10 @@
 // bearer fleet token issued at enrollment. Pulled config is not
 // signed; TLS plus the bearer token authenticate the channel, and
 // the tighten-only merge below bounds what a pulled config can do:
-// it can only add mask entities and deny words and lower hold/block
-// thresholds relative to the local floor, never loosen them. The
+// it can only add masking (entities, column/field/detection rules,
+// recognizers, strategies, strict mode) and deny words and lower
+// hold/block thresholds relative to the local floor, never loosen
+// them. Secret references are paths only, resolved customer-side. The
 // fleet token lives in memory only — never on disk, in logs, or in
 // audit records. Control-plane loss never stops the listeners: the
 // last good config keeps applying and enrollment/heartbeat retry
@@ -58,14 +60,33 @@ type ListenerInfo struct {
 type CentralConfig struct {
 	Version      string   `json:"version"`
 	MaskEntities []string `json:"mask_entities"`
+	MaskMode     string   `json:"mask_mode,omitempty"`
 	HoldAt       int      `json:"hold_at"`
 	BlockAt      int      `json:"block_at"`
 	DenyWords    []string `json:"deny_words"`
-	// SecretRefs maps a purpose (masking_llm, analyzer, presidio) to a
-	// reference only: "ssm:/path", "secrets-manager:name#key",
-	// "vault:secret/data/path#key", "env:NAME", or "file:/path".
-	// Values never travel central; this Sidecar resolves each path
-	// customer-side with its own identity. Endpoints stay YAML-only.
+	// Extended masking sections (see central.go). Name/Description
+	// are display only; AttributeIDs non-empty still applies to all
+	// resources customer-side (tighten-only: more masking, and the
+	// attribute catalog lives centrally).
+	Name                  string                               `json:"name,omitempty"`
+	Description           string                               `json:"description,omitempty"`
+	ResourceOverrides     map[string]ResourceOverride          `json:"resource_overrides,omitempty"`
+	DefaultScoreThreshold *float64                             `json:"default_score_threshold,omitempty"`
+	Language              string                               `json:"language,omitempty"`
+	IgnoredEntities       []string                             `json:"ignored_entities,omitempty"`
+	AllowList             []string                             `json:"allow_list,omitempty"`
+	NEREnabled            bool                                 `json:"ner_enabled,omitempty"`
+	ColumnRules           map[string]map[string]any            `json:"column_rules,omitempty"`
+	ColumnRuleScopes      map[string]map[string]map[string]any `json:"column_rule_scopes,omitempty"`
+	FieldRules            []FieldRule                          `json:"field_rules,omitempty"`
+	DetectionRules        []DetectionRule                      `json:"detection_rules,omitempty"`
+	Recognizers           []Recognizer                         `json:"recognizers,omitempty"`
+	EntityBundles         []EntityBundle                       `json:"entity_bundles,omitempty"`
+	AttributeIDs          []string                             `json:"attribute_ids,omitempty"`
+	// SecretRefs maps a purpose to a reference only (ssm:/path,
+	// secrets-manager:name#key, vault:path#key, env:NAME, file:/path).
+	// Values never travel central; this process resolves each path
+	// customer-side and an unresolvable ref rejects the whole config.
 	SecretRefs map[string]string `json:"secret_refs,omitempty"`
 }
 
@@ -85,6 +106,9 @@ type Effective struct {
 	HoldAt       int
 	BlockAt      int
 	DenyWords    []string
+	// MaskMode is "strict" when central config tightens to strict;
+	// empty otherwise (central best-effort never loosens local).
+	MaskMode string
 }
 
 // ValidateCentral checks a pulled config before it is applied.
@@ -117,23 +141,13 @@ func ValidateCentral(c CentralConfig) error {
 			return errors.New("fleet config: deny_words entry is empty")
 		}
 	}
-	if len(c.SecretRefs) > 32 {
-		return errors.New("fleet config: secret_refs has too many entries")
-	}
-	for purpose, ref := range c.SecretRefs {
-		if purpose == "" || len(purpose) > 64 || strings.ContainsAny(purpose, " \t") {
-			return fmt.Errorf("fleet config: secret_refs purpose %q is invalid", purpose)
-		}
-		if _, _, err := secretref.ParseCentralRef(ref); err != nil {
-			return fmt.Errorf("fleet config: secret_refs[%s]: %w", purpose, err)
-		}
-	}
-	return nil
+	return validateCentralFull(c)
 }
 
 // resolveSecretRefs resolves every central reference customer-side.
 // Any failure rejects the whole pulled config (last good keeps
-// applying); resolved values are held in memory only.
+// applying); resolved values are held in memory only and never
+// logged (callers log the count only).
 func resolveSecretRefs(refs map[string]string) (map[string]string, error) {
 	if len(refs) == 0 {
 		return nil, nil
@@ -142,11 +156,11 @@ func resolveSecretRefs(refs map[string]string) (map[string]string, error) {
 	for purpose, ref := range refs {
 		kind, path, err := secretref.ParseCentralRef(ref)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("secret_refs.%s: invalid reference", purpose)
 		}
 		v, err := secretref.Resolve(context.Background(), kind, path)
 		if err != nil {
-			return nil, fmt.Errorf("secret_refs[%s]: %w", purpose, err)
+			return nil, fmt.Errorf("secret_refs.%s: did not resolve customer-side", purpose)
 		}
 		out[purpose] = v
 	}
@@ -159,12 +173,23 @@ func resolveSecretRefs(refs map[string]string) (map[string]string, error) {
 // normalized (entities upper-cased, deny words lower-cased, both
 // deduplicated and sorted) so equal configs compare equal.
 func MergeTightenOnly(local LocalFloor, central CentralConfig) Effective {
-	return Effective{
+	eff := Effective{
 		MaskEntities: unionNormalized(local.MaskEntities, central.MaskEntities, strings.ToUpper),
 		HoldAt:       minSet(local.HoldAt, central.HoldAt),
 		BlockAt:      minSet(local.BlockAt, central.BlockAt),
 		DenyWords:    unionNormalized(local.DenyWords, central.DenyWords, strings.ToLower),
 	}
+	if compiled, err := CompileCentral(central); err == nil {
+		// Every central-added entity type joins the union so the
+		// existing overlay consumers see the full tightening.
+		for e := range compiled.Entities {
+			eff.MaskEntities = unionNormalized(eff.MaskEntities, []string{e}, strings.ToUpper)
+		}
+		if compiled.Strict {
+			eff.MaskMode = "strict"
+		}
+	}
+	return eff
 }
 
 // TightenThreshold returns the stricter (lower) of two thresholds;
@@ -209,12 +234,13 @@ type appliedState struct {
 	effective Effective
 	version   string
 	central   *CentralConfig
+	compiled  *Compiled
 	secrets   map[string]string
 }
 
 // ResolvedSecret returns a customer-side resolved central secret
-// reference value by purpose (masking_llm, analyzer, presidio).
-// The value never came from central config; only its path did.
+// reference value by purpose. The value never came from central
+// config; only its store path did.
 func ResolvedSecret(purpose string) (string, bool) {
 	st := applied.Load()
 	if st == nil {
@@ -265,7 +291,9 @@ func ResetForTest() { applied.Store(nil) }
 // zero-value seams (HTTP, Sleep, Now) default to production values;
 // tests inject fakes.
 type Client struct {
-	Settings  Settings
+	Settings Settings
+	// Role is "sidecar" or "agent", reported at enroll/heartbeat.
+	Role      string
 	Version   string // binary version reported at enroll/heartbeat
 	Listeners []ListenerInfo
 	Floor     LocalFloor
@@ -284,6 +312,7 @@ type Client struct {
 type enrollRequest struct {
 	EnrollmentToken string         `json:"enrollment_token"`
 	Name            string         `json:"name"`
+	Role            string         `json:"role"`
 	Version         string         `json:"version"`
 	Listeners       []ListenerInfo `json:"listeners"`
 }
@@ -297,6 +326,7 @@ type enrollResponse struct {
 
 type heartbeatRequest struct {
 	SidecarID     string         `json:"sidecar_id"`
+	Role          string         `json:"role"`
 	Version       string         `json:"version"`
 	Listeners     []ListenerInfo `json:"listeners"`
 	ConfigVersion string         `json:"config_version"`
@@ -396,7 +426,7 @@ func (c *Client) applyConfig(cfg *CentralConfig) {
 	}
 	secrets, err := resolveSecretRefs(cfg.SecretRefs)
 	if err != nil {
-		c.logger().Warn("fleet: ignoring central config, secret reference did not resolve customer-side, keeping last good", "error", err)
+		c.logger().Warn("fleet: ignoring central config, secret reference did not resolve customer-side, keeping last good", "error", err, "secret_refs_count", len(cfg.SecretRefs))
 		return
 	}
 	SetAppliedCentral(MergeTightenOnly(c.Floor, *cfg), *cfg)
@@ -406,7 +436,7 @@ func (c *Client) applyConfig(cfg *CentralConfig) {
 		applied.Store(&cp)
 	}
 	c.appliedVer = cfg.Version
-	c.logger().Info("fleet: applied central config", "config_version", cfg.Version)
+	c.logger().Info("fleet: applied central config", "config_version", cfg.Version, "secret_refs_count", len(cfg.SecretRefs))
 }
 
 // adoptInterval takes a server-suggested heartbeat interval when it
@@ -417,11 +447,19 @@ func (c *Client) adoptInterval(seconds int) {
 	}
 }
 
+func (c *Client) role() string {
+	if c.Role == "agent" {
+		return "agent"
+	}
+	return "sidecar"
+}
+
 func (c *Client) enroll(ctx context.Context) error {
 	var resp enrollResponse
 	req := enrollRequest{
 		EnrollmentToken: c.Settings.EnrollmentToken,
 		Name:            c.Settings.Name,
+		Role:            c.role(),
 		Version:         c.Version,
 		Listeners:       c.listeners(),
 	}
@@ -443,6 +481,7 @@ func (c *Client) heartbeat(ctx context.Context) error {
 	var resp heartbeatResponse
 	req := heartbeatRequest{
 		SidecarID:     c.sidecarID,
+		Role:          c.role(),
 		Version:       c.Version,
 		Listeners:     c.listeners(),
 		ConfigVersion: c.appliedVer,

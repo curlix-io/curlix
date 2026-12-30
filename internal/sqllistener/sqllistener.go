@@ -340,7 +340,7 @@ func New(cfg Config, opts Options) (*Server, error) {
 		for _, e := range cfg.Masking.Entities {
 			entities = append(entities, strings.ToUpper(e))
 		}
-		s.masker = mask.NewLocal(mask.LocalConfig{Entities: entities, Anonymizers: cfg.Masking.Anonymizers})
+		s.masker = mask.NewLocal(mask.LocalConfig{Entities: entities, Anonymizers: cfg.Masking.Anonymizers, ConnectionKey: cfg.Name})
 		for _, f := range cfg.Masking.Fields {
 			s.fields[strings.ToLower(strings.TrimSpace(f))] = true
 		}
