@@ -37,5 +37,14 @@ if grep -rEn 'ghcr.io/curlix-io/curlix:latest' deploy/ proto/ >/dev/null 2>&1; t
   echo "version mismatch: curlix image pinned to :latest in deploy/ or proto/" >&2; fail=1
 fi
 
+# Workflow files must not hardcode a curlix image tag that can drift from
+# the chart version (helm CI broke exactly this way at the 0.3.4 bump).
+for wf in .github/workflows/*.yml; do
+  hardcoded="$(grep -Eo 'ghcr.io/curlix-io/curlix:[0-9]+\.[0-9]+\.[0-9]+' "$wf" | head -1 || true)"
+  if [ -n "$hardcoded" ] && [ "${hardcoded##*:}" != "$chart_version" ]; then
+    echo "version mismatch: $wf hardcodes '$hardcoded', chart version is '$chart_version'" >&2; fail=1
+  fi
+done
+
 [ "$fail" -eq 0 ] && echo "version OK: $chart_version (chart, appVersion, values tag, CloudFormation AgentImage)"
 exit "$fail"
