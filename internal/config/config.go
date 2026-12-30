@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/curlix-io/curlix/internal/gateway"
+	"github.com/curlix-io/curlix/internal/listeneropts"
 	"github.com/curlix-io/curlix/internal/mask"
 	"github.com/curlix-io/curlix/internal/tunnel"
 	"gopkg.in/yaml.v3"
@@ -71,6 +72,14 @@ type NativeProxy struct {
 	// a TargetResolver and pushes it on the stream-open payload (see
 	// docs/design/curlix-go-wire-proxy.md §4.2).
 	Targets []tunnel.Target
+
+	// ListenerOptions holds per-listener knobs (max_conns, idle_timeout,
+	// network, downstream_tls) for native database and Kubernetes
+	// listeners, keyed by listener name (CURLIX_AGENT_LISTENER_OPTIONS).
+	// ListenerOptionsErr is a parse/validation failure: listener startup
+	// must refuse rather than run without the configured knobs.
+	ListenerOptions    map[string]listeneropts.Options
+	ListenerOptionsErr error
 
 	// Masking (shared by both modes).
 	MaskAnalyzeURL   string // empty disables the default remote masker
@@ -234,6 +243,7 @@ type NativeProxy struct {
 	// Kubernetes-specific and independent of NativeProxy.Mode; set K8sAPIListenAddr to enable it, in
 	// addition to (not instead of) the NativeProxy tunnel/listener modes if both are needed.
 	K8sAPIListenAddr string // CURLIX_AGENT_K8S_API_LISTEN_ADDR, e.g. ":8443" — empty disables this listener
+	K8sListenerName  string // CURLIX_AGENT_K8S_LISTENER_NAME: listeners: name keying ListenerOptions
 	// K8sAPIUpstreamAddr is the real cluster API server this listener forwards to after credential
 	// exchange. Defaults to the standard in-cluster Kubernetes API server address, correct for the
 	// overwhelmingly common case (agent granting access to its own cluster); override only for an
@@ -449,6 +459,7 @@ func LoadNativeProxy() NativeProxy {
 		K8sClientTLSCertPEM:      pemFromEnv("CURLIX_AGENT_K8S_CLIENT_TLS_CERT_PEM", "CURLIX_AGENT_K8S_CLIENT_TLS_CERT_FILE"),
 		K8sClientTLSKeyPEM:       pemFromEnv("CURLIX_AGENT_K8S_CLIENT_TLS_KEY_PEM", "CURLIX_AGENT_K8S_CLIENT_TLS_KEY_FILE"),
 		K8sAPIListenAddr:         env("CURLIX_AGENT_K8S_API_LISTEN_ADDR", ""),
+		K8sListenerName:          env("CURLIX_AGENT_K8S_LISTENER_NAME", ""),
 		K8sAPIUpstreamAddr:       env("CURLIX_AGENT_K8S_API_UPSTREAM_ADDR", "kubernetes.default.svc:443"),
 		K8sClientTLSSelfSigned:   truthy(env("CURLIX_AGENT_K8S_CLIENT_TLS_SELF_SIGNED", "")),
 		K8sClientTLSSecretARN:    env("CURLIX_AGENT_K8S_CLIENT_TLS_SECRET_ARN", ""),
@@ -491,6 +502,7 @@ func LoadNativeProxy() NativeProxy {
 	if a.Mode == ModeTunnel && a.GatewayAddr == "" {
 		a.GatewayAddr = muxAddr(key.GatewayHost, "enroll") // native tunnel shares the enroll host (ALPN curlix-native-tunnel)
 	}
+	a.ListenerOptions, a.ListenerOptionsErr = parseListenerOptions(env(ListenerOptionsEnvKey, ""))
 	if recognizers, err := LoadRecognizers(
 		env("CURLIX_AGENT_MASK_RECOGNIZERS_YAML", ""),
 		env("CURLIX_AGENT_MASK_RECOGNIZERS_FILE", ""),

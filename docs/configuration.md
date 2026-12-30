@@ -378,6 +378,54 @@ Mixing the simple and advanced form of one protocol is rejected
 `listeners` and `targets`. Duplicate `listen` addresses fail
 startup closed.
 
+### Per-listener limits, TLS, and identity
+
+Every `listeners:` entry (PostgreSQL, MySQL, MongoDB, SQL Server, HTTP,
+MCP, SSH, Kubernetes) accepts the same shared knobs. The advanced form
+spells them camelCase (`maxConns`, `idleTimeout`, `network`,
+`downstreamTls`, `identityHeader`, `callerTokenHeader`,
+`passthroughUsers`) on `agent.httpListeners` / `agent.mcpListeners` /
+`agent.sshListeners` / `targets[]`. Invalid values fail startup and
+`--validate` — nothing silently falls back to a weaker listener.
+
+| Field | Default | Applies to | Meaning |
+|---|---|---|---|
+| `max_conns` | `200` | all | Concurrent-connection cap. `-1` is unlimited; `0`, below `-1`, or above `100000` is rejected. Over-cap connections are refused; established ones keep serving. SSH `maxSessions` (default 64) still applies on top. |
+| `idle_timeout` | off (HTTP/MCP keep their 2m keep-alive idle) | all | Go duration (`30s`, `5m`, max `24h`). A connection with no read/write activity for this long is closed; activity resets the clock. |
+| `network` | `tcp` | all | `tcp` (`listen` is host:port) or `unix` (`listen` is an absolute socket path, created `0600`, removed on shutdown). An existing socket path is never unlinked or reused — startup fails until the operator removes a stale socket. |
+| `downstream_tls` | off | all except SSH | Client-facing TLS, TLS 1.2 floor. `cert`/`key` each take a secret ref (`{env:}`/`{file:}`) or `cert_file`/`key_file`; exactly one source each, and the pair must load at startup. Database/Kubernetes engines terminate it in their protocol handshake (e.g. `sslmode=require`); HTTP/MCP wrap the socket. SSH is already encrypted, so `downstream_tls` there is rejected. For Kubernetes it replaces `client_tls_*` (set only one form). |
+| `caller_token: {header, env/file}` | `Authorization: Bearer` or `X-Curlix-Caller-Token` | http, mcp | Read the caller token only from the named header (optional `Bearer ` prefix). Also `{header: X-Api-Key, secret: {env: NAME}}`. The header is stripped before forwarding upstream. |
+| `identity_header` | off | http, mcp | Header carrying the end-user identity for recording attribution (audit logs carry its byte count only, never the raw value); forwarded upstream only as `X-Curlix-Agent-Identity`, never as the raw header. **Not authentication**: the caller token still gates every request, and anyone holding it can claim any identity — only trust this header when the downstream hop is trusted (for example a local proxy that sets it and strips client-supplied values). A missing identity is refused. |
+| `passthrough_users` | off | http, mcp | Allowlist of `identity_header` values that may pass through; any other identity is refused with 403. Requires `identity_header`. Masking and Safety Rules still apply to listed users. |
+
+```yaml
+listeners:
+  - name: orders
+    protocol: postgres
+    listen: 127.0.0.1:15432
+    upstream: db.internal:5432
+    max_conns: 25
+    idle_timeout: 5m
+    downstream_tls:
+      cert: {file: /etc/curlix/orders-cert.pem}
+      key: {env: ORDERS_TLS_KEY_PEM}
+  - name: api
+    protocol: http
+    listen: /run/curlix/api.sock
+    network: unix
+    upstream: https://api.internal:8443/v1
+    max_conns: -1
+    identity_header: X-User
+    passthrough_users: [alice, bob]
+    caller_token: {header: X-Api-Key, env: API_CALLER_TOKEN}
+```
+
+Database/Kubernetes options are carried internally as
+`CURLIX_AGENT_LISTENER_OPTIONS` (JSON keyed by listener name, treated
+as a secret and redacted in `config print` because it may hold a
+resolved TLS key); operators configure the YAML fields above, not the
+env value. Options naming no configured listener fail startup.
+
 ## Fleet (`control_plane:`)
 
 Optional outbound enrollment/heartbeat/config pull for the Sidecar;
@@ -579,6 +627,18 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `listeners[].client_tls_self_signed` | bool | optional | — | — | kubernetes client TLS self-signed |
 | `listeners[].client_tls_cert_file` | string | optional | — | — | kubernetes client cert file |
 | `listeners[].client_tls_key_file` | string | optional | — | — | kubernetes client key file |
+| `listeners[].max_conns` | int | optional | 200 | — | concurrent-connection cap (max 100000); -1 unlimited, 0 rejected |
+| `listeners[].idle_timeout` | duration | optional | off | — | silent connections close; max 24h |
+| `listeners[].network` | string | optional | tcp | — | tcp \| unix (absolute socket path, 0600) |
+| `listeners[].downstream_tls` | object | optional | off | — | client-facing TLS, TLS 1.2 floor; not ssh |
+| `listeners[].downstream_tls.cert` | secret ref | optional | — | — | exactly one of cert / cert_file |
+| `listeners[].downstream_tls.key` | secret ref | optional | — | — | exactly one of key / key_file |
+| `listeners[].downstream_tls.cert_file` | string | optional | — | — | certificate file path |
+| `listeners[].downstream_tls.key_file` | string | optional | — | — | key file path |
+| `listeners[].caller_token.header` | string | optional | Authorization | — | http/mcp: header the caller token is read from |
+| `listeners[].caller_token.secret` | secret ref | optional | — | — | http/mcp: caller token secret |
+| `listeners[].identity_header` | string | optional | — | — | http/mcp: end-user identity header (attribution, not auth) |
+| `listeners[].passthrough_users` | list of string | optional | — | — | http/mcp: identity allowlist; requires identity_header |
 
 ### `control_plane`
 

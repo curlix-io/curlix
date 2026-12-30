@@ -29,6 +29,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/curlix-io/curlix/internal/listeneropts"
 	"github.com/curlix-io/curlix/internal/mask"
 	"github.com/curlix-io/curlix/internal/safetyrules"
 	"gopkg.in/yaml.v3"
@@ -436,11 +437,12 @@ type nestedConfig struct {
 		// proxy with caller identity, safety rules, response masking, and
 		// local write approvals). See docs/http-listener.md.
 		HTTPListeners []struct {
-			Name          string     `yaml:"name"`
-			Listen        string     `yaml:"listen"`
-			Upstream      string     `yaml:"upstream"`
-			UpstreamToken *secretRef `yaml:"upstreamToken"`
-			Callers       []struct {
+			Name                     string `yaml:"name"`
+			Listen                   string `yaml:"listen"`
+			listenerOptsYAMLAdvanced `yaml:",inline"`
+			Upstream                 string     `yaml:"upstream"`
+			UpstreamToken            *secretRef `yaml:"upstreamToken"`
+			Callers                  []struct {
 				Name         string     `yaml:"name"`
 				Token        *secretRef `yaml:"token"`
 				OIDC         *oidcYAML  `yaml:"oidc"`
@@ -486,11 +488,12 @@ type nestedConfig struct {
 		// allow/block/hold, exact-call approvals, response masking,
 		// optional Slack/Teams approvals). See docs/mcp-listener.md.
 		MCPListeners []struct {
-			Name          string     `yaml:"name"`
-			Listen        string     `yaml:"listen"`
-			Upstream      string     `yaml:"upstream"`
-			UpstreamToken *secretRef `yaml:"upstreamToken"`
-			Callers       []struct {
+			Name                     string `yaml:"name"`
+			Listen                   string `yaml:"listen"`
+			listenerOptsYAMLAdvanced `yaml:",inline"`
+			Upstream                 string     `yaml:"upstream"`
+			UpstreamToken            *secretRef `yaml:"upstreamToken"`
+			Callers                  []struct {
 				Name         string     `yaml:"name"`
 				Token        *secretRef `yaml:"token"`
 				RequireGrant *bool      `yaml:"requireGrant"`
@@ -620,8 +623,9 @@ type nestedConfig struct {
 		// auth, command safety rules/holds, session recording).
 		// See docs/ssh-rdp-wasm.md.
 		SSHListeners []struct {
-			Name                       string     `yaml:"name"`
-			Listen                     string     `yaml:"listen"`
+			Name                       string `yaml:"name"`
+			Listen                     string `yaml:"listen"`
+			listenerOptsYAMLAdvanced   `yaml:",inline"`
 			Upstream                   string     `yaml:"upstream"`
 			UpstreamUser               string     `yaml:"upstreamUser"`
 			UpstreamPassword           *secretRef `yaml:"upstreamPassword"`
@@ -724,11 +728,12 @@ type nestedConfig struct {
 		} `yaml:"auth"`
 	} `yaml:"agent"`
 	Targets []struct {
-		Name   string `yaml:"name"`
-		Addr   string `yaml:"addr"`
-		Type   string `yaml:"type"`
-		DBType string `yaml:"dbType"`
-		Listen string `yaml:"listen"`
+		Name                     string `yaml:"name"`
+		Addr                     string `yaml:"addr"`
+		Type                     string `yaml:"type"`
+		DBType                   string `yaml:"dbType"`
+		Listen                   string `yaml:"listen"`
+		listenerOptsYAMLAdvanced `yaml:",inline"`
 	} `yaml:"targets"`
 	TLS struct {
 		CABundleFile       string `yaml:"caBundleFile"`
@@ -823,7 +828,7 @@ func ParseConfigYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 }
 
 func isSecretKey(key string) bool {
-	for _, frag := range []string{"_KEY", "_TOKEN", "_PASSWORD", "_SECRET", "_API_KEY", "ENROLLMENT_TOKENS", "_DSN", "_HTTP_LISTENERS", "_MCP_LISTENERS", "_GRPC_LISTENERS", "_SQL_LISTENERS", "_SSH_LISTENERS", "_RDP_LISTENERS", "_PLUGINS", "_STATEMENT_GATE", "_ACCESS_GRANTS", "_FLEET", "_MASK_ANONYMIZERS", "_ADMIN_AUDIT"} {
+	for _, frag := range []string{"_KEY", "_TOKEN", "_PASSWORD", "_SECRET", "_API_KEY", "ENROLLMENT_TOKENS", "_DSN", "_HTTP_LISTENERS", "_MCP_LISTENERS", "_GRPC_LISTENERS", "_SQL_LISTENERS", "_SSH_LISTENERS", "_RDP_LISTENERS", "_PLUGINS", "_STATEMENT_GATE", "_ACCESS_GRANTS", "_FLEET", "_MASK_ANONYMIZERS", "_ADMIN_AUDIT", "_LISTENER_OPTIONS"} {
 		if strings.Contains(key, frag) {
 			return true
 		}
@@ -1066,6 +1071,7 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 	}
 	if len(cfg.Targets) > 0 {
 		targets := make([]map[string]string, 0, len(cfg.Targets))
+		targetOpts := map[string]listeneropts.Options{}
 		for i, t := range cfg.Targets {
 			dbType := t.DBType
 			if dbType == "" {
@@ -1075,6 +1081,17 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 				return nil, "", nil, fmt.Errorf("targets[%d]: type and dbType differ", i)
 			}
 			targets = append(targets, map[string]string{"name": t.Name, "addr": t.Addr, "db_type": dbType, "listen": t.Listen})
+			name := t.Name
+			if name == "" {
+				name = dbType
+			}
+			if t.listenerOptsYAMLAdvanced.anySet() {
+				opts, err := resolveAdvancedOpts(t.listenerOptsYAMLAdvanced, t.Listen, fmt.Sprintf("targets[%d]", i), false)
+				if err != nil {
+					return nil, "", nil, err
+				}
+				targetOpts[name] = opts
+			}
 			if i == 0 {
 				// First target also seeds the single-target listener settings.
 				for _, pair := range [][2]string{
@@ -1090,6 +1107,10 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 		}
 		b, _ := json.Marshal(targets)
 		_ = set("CURLIX_AGENT_TARGETS", string(b), "targets") // first writer
+		if len(targetOpts) > 0 {
+			b, _ := json.Marshal(targetOpts)
+			_ = set(ListenerOptionsEnvKey, string(b), "targets")
+		}
 
 	}
 	// Simple schema: log_level / mask / policy / listeners translate
@@ -1443,8 +1464,9 @@ func marshalHTTPListeners(cfg nestedConfig) (string, error) {
 		Anonymizers map[string]any `json:"anonymizers,omitempty"`
 	}
 	type listener struct {
-		Name                       string              `json:"name"`
-		Listen                     string              `json:"listen"`
+		Name   string `json:"name"`
+		Listen string `json:"listen"`
+		listeneropts.Options
 		Upstream                   string              `json:"upstream"`
 		UpstreamToken              string              `json:"upstreamToken,omitempty"`
 		Callers                    []caller            `json:"callers"`
@@ -1475,8 +1497,13 @@ func marshalHTTPListeners(cfg nestedConfig) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		opts, err := resolveAdvancedOpts(l.listenerOptsYAMLAdvanced, l.Listen, src, true)
+		if err != nil {
+			return "", err
+		}
 		entry := listener{
-			Name: l.Name, Listen: l.Listen, Upstream: l.Upstream,
+			Options: opts,
+			Name:    l.Name, Listen: l.Listen, Upstream: l.Upstream,
 			UpstreamToken: upstreamToken, ApproverToken: approverToken,
 			ApproverOIDC: convertOIDC(l.ApproverOIDC),
 			ApprovalTTL:  l.ApprovalTTL, UpstreamTimeout: l.UpstreamTimeout,
@@ -1719,8 +1746,9 @@ func marshalMCPListeners(cfg nestedConfig) (string, error) {
 		JWKSURL        string   `json:"jwksUrl,omitempty"`
 	}
 	type listener struct {
-		Name                       string   `json:"name"`
-		Listen                     string   `json:"listen"`
+		Name   string `json:"name"`
+		Listen string `json:"listen"`
+		listeneropts.Options
 		Upstream                   string   `json:"upstream"`
 		UpstreamToken              string   `json:"upstreamToken,omitempty"`
 		Callers                    []caller `json:"callers"`
@@ -1753,8 +1781,13 @@ func marshalMCPListeners(cfg nestedConfig) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		opts, err := resolveAdvancedOpts(l.listenerOptsYAMLAdvanced, l.Listen, src, true)
+		if err != nil {
+			return "", err
+		}
 		entry := listener{
-			Name: l.Name, Listen: l.Listen, Upstream: l.Upstream,
+			Options: opts,
+			Name:    l.Name, Listen: l.Listen, Upstream: l.Upstream,
 			UpstreamToken: upstreamToken, ApproverToken: approverToken,
 			DefaultAction: l.DefaultAction,
 			ApprovalTTL:   l.ApprovalTTL, UpstreamTimeout: l.UpstreamTimeout,
