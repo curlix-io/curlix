@@ -350,9 +350,15 @@ func TestRunAndRunAll(t *testing.T) {
 	release := make(chan struct{})
 	listenAndServe = func(*http.Server) error { <-release; return http.ErrServerClosed }
 	defer close(release)
+	// The mocked serve worker never returns, so Run's bounded drain must
+	// give up after shutdownTimeout instead of hanging.
+	origTimeout := shutdownTimeout
+	shutdownTimeout = 50 * time.Millisecond
+	defer func() { shutdownTimeout = origTimeout }()
 	if err := s2.Run(context.Background()); err == nil {
 		t.Fatal("Run approver failure swallowed")
 	}
+	shutdownTimeout = origTimeout
 	listenAndServe = orig
 
 	// RunAll: empty, invalid, and one live listener.
@@ -379,6 +385,14 @@ func TestRunAndRunAll(t *testing.T) {
 	bad.Listen = "127.0.0.1:99999"
 	if err := RunAll(context.Background(), []Config{bad}, slog.New(slog.NewJSONHandler(io.Discard, nil))); err == nil {
 		t.Fatal("RunAll listen failure swallowed")
+	}
+	// RunAll waits for started listeners when a later config is invalid
+	// or a sibling fails: no child goroutine outlives the return.
+	if err := RunAll(context.Background(), []Config{cfg, {}}, slog.New(slog.NewJSONHandler(io.Discard, nil))); err == nil {
+		t.Fatal("RunAll late invalid config accepted")
+	}
+	if err := RunAll(context.Background(), []Config{cfg, bad}, slog.New(slog.NewJSONHandler(io.Discard, nil))); err == nil {
+		t.Fatal("RunAll sibling listen failure swallowed")
 	}
 }
 
