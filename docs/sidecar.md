@@ -1,9 +1,11 @@
-# Curlix Sidecar (default) and Agent + Gateway (fallback)
+# Curlix Sidecar OR Agent + Gateway
 
-Curlix is one binary with three roles. **Sidecar is the default.** Start
-there; move to Agent + Gateway only when you need what the fallback adds.
+Curlix is one binary with three roles. **Choose one per resource /
+use case — either/or, not a fallback.** Option 1 is the Sidecar;
+Option 2 is Agent + Gateway. Diagram + how to choose:
+[Sidecar or Agent?](https://curlix.io/documentation/introduction/architecture/#sidecar-or-agent).
 
-## Sidecar — default
+## Option 1 — Sidecar
 
 One binary next to the resource. Clients connect to the Sidecar listener;
 the Sidecar connects to the upstream resource. Listeners, masking, and
@@ -118,7 +120,7 @@ Sidecar fails closed: Gateway identity or addresses (the optional
 control-plane connection, outbound only), tunnel
 mode, query dispatch, RDP listeners, session recording/replay, access
 grants, and SAML/SCIM identity config are rejected at startup and by
-`--validate`, with a message naming the fallback. Sidecar never silently
+`--validate`, with a message naming the Agent option. Sidecar never silently
 becomes Agent or Gateway. It also requires at least one listener.
 
 Honest limits: Sidecar has no human identity/access-request flow, no
@@ -127,7 +129,7 @@ no managed-credential injection. Masking and Safety Rules apply on
 configured, supported governed paths only; keep direct network access to
 the resource closed so the Sidecar listener is the only path.
 
-## Agent + Gateway — fallback
+## Option 2 — Agent + Gateway
 
 ```bash
 curlix agent --config curlix.yaml [--validate]    # customer network, dials out
@@ -144,7 +146,7 @@ and control-plane integration.
 
 ## Which one?
 
-| | Sidecar (default) | Agent + Gateway (fallback) |
+| | Option 1 — Sidecar | Option 2 — Agent + Gateway |
 |---|---|---|
 | Command | `curlix sidecar --config curlix.yaml` | `curlix agent` + `curlix gateway` |
 | Placement | Next to the resource | Agent in your network, Gateway central |
