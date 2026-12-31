@@ -13,14 +13,20 @@ package main
 // It talks to the existing cloud API only (no new endpoints): browser
 // loopback login (RFC 8252, code exchanged server-side, token never in the
 // redirect URL), resource-role list, JIT access requests, native credential
-// mint, and proxy-session mint. The saved session is the same
+// mint, proxy-session mint, and the Kubernetes proxy-session mint. The saved session is the same
 // ~/.curlix/config.json the Python CLI uses, so either binary can read a
-// session the other created. Advanced commands that only exist in the
-// Python CLI today (query, k8s, sessions, mTLS) are not claimed here.
+// session the other created. Popular-8 connect dispatch: PostgreSQL, MySQL,
+// MongoDB (credentials/proxy-session), Kubernetes (kubeconfig), MCP tools
+// (OAuth endpoint), and SQL Server / SSH / HTTP APIs / AWS, which have no
+// Curlix Cloud dispatch or credential vending yet and fail closed with the
+// Sidecar listener path instead of a fake session. Advanced commands that
+// only exist in the Python CLI today (query, sessions, mTLS) are not
+// claimed here.
 
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -652,8 +658,18 @@ const cloudConnectUsage = `Usage: curlix connect <name> [--duration 2h] [--open]
        curlix access mint|request <name> [same flags as connect]
 
 Connects by resource name (id also works). JIT-gated resources open an
-access request and wait for approval. --open prints a ready-to-run
-psql/mysql command.
+access request and wait for approval. --open prints a ready-to-run native
+client command.
+
+Examples (popular 8):
+  curlix connect my-postgres --duration 2h --open   # psql
+  curlix connect prod-mysql --open                  # mysql
+  curlix connect orders-mongo --open                # mongosh
+  curlix connect prod-cluster --open                # writes kubeconfig, kubectl
+  curlix connect my-mcp-tools                       # MCP OAuth endpoint
+  curlix connect my-sqlserver                       # Sidecar listener (cloud: Setup needed)
+  curlix connect my-ssh-host                        # Sidecar listener (cloud: Setup needed)
+  curlix connect my-http-api                        # Sidecar listener (cloud: Setup needed)
 `
 
 type cloudRole struct {
@@ -804,11 +820,36 @@ func runCloudAccessList(args []string) int {
 }
 
 var cloudEphemeralModes = map[string]bool{"rds_iam": true, "vault_dynamic": true, "session_user": true}
-var cloudDefaultListenerPort = map[string]int{"postgres": 15433, "mysql": 13306, "mongo": 27019}
+var cloudDefaultListenerPort = map[string]int{
+	"postgres": 15433, "mysql": 13306, "mongo": 27019,
+	"sqlserver": 11433, "kubernetes": 16443,
+}
+
+// normalizeCloudDriver folds aliases to the popular-8 canonical driver.
+func normalizeCloudDriver(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "postgresql", "pgsql":
+		return "postgres"
+	case "mariadb":
+		return "mysql"
+	case "mongodb":
+		return "mongo"
+	case "mssql", "sql-server", "sql_server":
+		return "sqlserver"
+	case "k8s":
+		return "kubernetes"
+	case "https", "http-api", "http-apis", "rest":
+		return "http"
+	case "aws-cli", "aws_cli":
+		return "aws"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
 
 func runCloudConnect(args []string) int {
 	flags, err := parseCloudFlags(args,
-		[]string{"api-url", "duration", "ttl", "reason", "database", "host", "port", "wait-timeout", "poll-interval"},
+		[]string{"api-url", "duration", "ttl", "reason", "database", "host", "port", "wait-timeout", "poll-interval", "output"},
 		[]string{"open", "no-wait", "help", "h"})
 	if err != nil {
 		fmt.Fprintf(stderr, "curlix connect: %v\n%s", err, cloudConnectUsage)
@@ -866,6 +907,16 @@ func runCloudConnect(args []string) int {
 		if !done {
 			return code
 		}
+	}
+	switch normalizeCloudDriver(role.Driver) {
+	case "kubernetes":
+		return connectKubernetes(client, role, ttlSeconds, flags)
+	case "mcp":
+		return connectMCP(client, role)
+	case "sqlserver", "ssh", "http":
+		return connectSidecarOnly(role)
+	case "aws":
+		return connectAWS(role)
 	}
 	if role.CredentialMode != "" && !cloudEphemeralModes[role.CredentialMode] {
 		return connectViaProxySession(client, role, ttlSeconds, flags)
@@ -932,7 +983,7 @@ func connectViaCredentials(client *cloudClient, role cloudRole, ttlSeconds int, 
 	if name == "" {
 		name = role.Name
 	}
-	driver := strings.ToLower(cloudString(cred, "driver"))
+	driver := normalizeCloudDriver(cloudString(cred, "driver"))
 	fmt.Fprintf(stdout, "✓ credentials for %s\n", name)
 	fmt.Fprintf(stdout, "  user=%s host=%s port=%s db=%s\n",
 		cloudString(cred, "username"), cloudString(cred, "host"),
@@ -967,6 +1018,14 @@ func connectViaCredentials(client *cloudClient, role cloudRole, ttlSeconds int, 
 		fmt.Fprintf(stdout, "  Run this to connect:\n  MYSQL_PWD=%s mysql --host=%s --port=%s --user=%s --database=%s\n",
 			shellQuote(secret), shellQuote(host), shellQuote(port), shellQuote(user), shellQuote(db))
 		return 0
+	case "mongo":
+		fmt.Fprintf(stdout, "  Run this to connect:\n  mongosh %s\n",
+			shellQuote(fmt.Sprintf("mongodb://%s:%s@%s:%s/%s", url.QueryEscape(user), url.QueryEscape(secret), host, port, db)))
+		return 0
+	case "sqlserver":
+		fmt.Fprintf(stdout, "  Run this to connect:\n  SQLCMDPASSWORD=%s sqlcmd -S %s,%s -U %s -d %s -C\n",
+			shellQuote(secret), shellQuote(host), shellQuote(port), shellQuote(user), shellQuote(db))
+		return 0
 	default:
 		return cloudFail(fmt.Errorf("cannot auto-open driver %q — use the connection string above", driver))
 	}
@@ -997,15 +1056,9 @@ func connectViaProxySession(client *cloudClient, role cloudRole, ttlSeconds int,
 	if user == "" {
 		user = "curlix"
 	}
-	driver := strings.ToLower(cloudString(sess, "driver"))
+	driver := normalizeCloudDriver(cloudString(sess, "driver"))
 	if driver == "" {
-		driver = strings.ToLower(role.Driver)
-	}
-	if driver == "postgresql" {
-		driver = "postgres"
-	}
-	if driver == "mongodb" {
-		driver = "mongo"
+		driver = normalizeCloudDriver(role.Driver)
 	}
 	host := flags.Values["host"]
 	if host == "" {
@@ -1060,7 +1113,11 @@ func connectViaProxySession(client *cloudClient, role cloudRole, ttlSeconds int,
 			shellQuote(token), shellQuote(host), port, shellQuote(user), shellQuote(db))
 		return 0
 	case "mongo":
-		fmt.Fprintf(stdout, "  Run this to connect:\n  %s\n", proxyConnectionString(driver, host, port, db, user, token))
+		fmt.Fprintf(stdout, "  Run this to connect:\n  mongosh %s\n", shellQuote(proxyConnectionString(driver, host, port, db, user, token)))
+		return 0
+	case "sqlserver":
+		fmt.Fprintf(stdout, "  Run this to connect:\n  SQLCMDPASSWORD=%s sqlcmd -S %s,%d -U %s -d %s -C\n",
+			shellQuote(token), shellQuote(host), port, shellQuote(user), shellQuote(db))
 		return 0
 	default:
 		return cloudFail(fmt.Errorf("cannot auto-open driver %q — use the connection string above", driver))
@@ -1077,6 +1134,173 @@ func proxyConnectionString(driver, host string, port int, db, user, token string
 		return fmt.Sprintf("mysql://%s:%s@%s:%d/%s", escapedUser, escapedToken, host, port, db)
 	case "mongo":
 		return fmt.Sprintf("mongodb://%s:%s@%s:%d/%s", escapedUser, escapedToken, host, port, db)
+	case "sqlserver":
+		return fmt.Sprintf("sqlserver://%s:%s@%s:%d/%s", escapedUser, escapedToken, host, port, db)
 	}
 	return ""
+}
+
+// --- Kubernetes: mint k8s proxy-session, write kubeconfig (0600) ---
+
+func kubeconfigSlug(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '.' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteRune('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "cluster"
+	}
+	return b.String()
+}
+
+func connectKubernetes(client *cloudClient, role cloudRole, ttlSeconds int, flags *cloudFlags) int {
+	payload := map[string]any{}
+	if ttlSeconds > 0 {
+		payload["ttl_seconds"] = ttlSeconds
+	}
+	sess, err := client.do(http.MethodPost,
+		"/data/studio/connections/"+url.PathEscape(role.ID)+"/k8s-proxy-session", payload, true)
+	if err != nil {
+		return cloudFail(err)
+	}
+	token := cloudString(sess, "session_token")
+	if token == "" {
+		return cloudFail(fmt.Errorf("kubernetes session mint returned no token"))
+	}
+	clusterRef := cloudString(sess, "cluster_ref")
+	if clusterRef == "" {
+		clusterRef = cloudString(role.ConnectionRef, "cluster_ref")
+	}
+	if clusterRef == "" {
+		clusterRef = role.Name
+	}
+	host := flags.Values["host"]
+	if host == "" {
+		host = cloudString(sess, "listener_host")
+	}
+	if host == "" {
+		host = "localhost"
+	}
+	port := 0
+	if raw := flags.Values["port"]; raw != "" {
+		port, _ = strconv.Atoi(raw)
+	}
+	if port == 0 {
+		port, _ = strconv.Atoi(cloudString(sess, "listener_port"))
+	}
+	if port == 0 {
+		port = cloudDefaultListenerPort["kubernetes"]
+	}
+	path := flags.Values["output"]
+	if path == "" {
+		path = filepath.Join(cloudConfigDir(), "kubeconfigs", kubeconfigSlug(clusterRef)+".yaml")
+	}
+	caPEM := cloudString(sess, "listener_ca_pem")
+	clusterTLS := "    insecure-skip-tls-verify: true\n"
+	if caPEM != "" {
+		clusterTLS = "    certificate-authority-data: " +
+			base64.StdEncoding.EncodeToString([]byte(caPEM)) + "\n"
+	}
+	kubeconfig := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: %s
+  cluster:
+    server: https://%s:%d
+%susers:
+- name: %s
+  user:
+    token: %s
+contexts:
+- name: %s
+  context:
+    cluster: %s
+    user: %s
+current-context: %s
+`, clusterRef, host, port, clusterTLS, clusterRef, token, clusterRef, clusterRef, clusterRef, clusterRef)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return cloudFail(err)
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(kubeconfig), 0o600); err != nil {
+		return cloudFail(err)
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil {
+		return cloudFail(err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return cloudFail(err)
+	}
+	fmt.Fprintf(stdout, "✓ kubeconfig for %s\n", clusterRef)
+	fmt.Fprintf(stdout, "  server = https://%s:%d\n", host, port)
+	if caPEM != "" {
+		fmt.Fprintln(stdout, "  TLS: verified against this org's registered agent cert (real pinning)")
+	} else {
+		fmt.Fprintln(stdout, "  TLS: verification disabled (no cert registered — ask an admin, Administration → Connectivity)")
+	}
+	if expires := cloudString(sess, "expires_at"); expires != "" {
+		fmt.Fprintf(stdout, "  session expires_at=%s\n", expires)
+	}
+	fmt.Fprintf(stdout, "  wrote %s\n", path)
+	fmt.Fprintf(stdout, "  kubectl --kubeconfig %s get pods\n", shellQuote(path))
+	return 0
+}
+
+// --- MCP tools: OAuth endpoint on this deployment, no token to paste ---
+
+func connectMCP(client *cloudClient, role cloudRole) int {
+	endpoint := client.baseURL + "/api/v1/mcp"
+	fmt.Fprintf(stdout, "✓ MCP endpoint for %s\n", role.Name)
+	fmt.Fprintf(stdout, "  %s\n", endpoint)
+	fmt.Fprintln(stdout, "  Sign-in is OAuth in your MCP client — no API key to paste.")
+	fmt.Fprintf(stdout, "  Claude Code:\n  claude mcp add --transport http curlix %s\n", shellQuote(endpoint))
+	fmt.Fprintf(stdout, "  Cursor (~/.cursor/mcp.json):\n  {\"mcpServers\":{\"curlix\":{\"url\":%s}}}\n",
+		strconv.Quote(endpoint))
+	return 0
+}
+
+// --- SQL Server / SSH / HTTP: no cloud dispatch yet, Sidecar listener path ---
+
+func connectSidecarOnly(role cloudRole) int {
+	driver := normalizeCloudDriver(role.Driver)
+	protocol, listen, clientCmd := driver, "", ""
+	switch driver {
+	case "sqlserver":
+		protocol, listen = "mssql", "127.0.0.1:11433"
+		clientCmd = "sqlcmd -S 127.0.0.1,11433 -U <user> -d <db> -C"
+	case "ssh":
+		listen = "127.0.0.1:12222"
+		clientCmd = "ssh -p 12222 <caller>@127.0.0.1"
+	case "http":
+		listen = "127.0.0.1:18080"
+		clientCmd = "curl http://127.0.0.1:18080/"
+	}
+	fmt.Fprintf(stderr, "curlix: %s is Setup needed in Curlix Cloud — no cloud dispatch serves it yet, so no session was minted.\n", role.Name)
+	fmt.Fprintln(stderr, "Run it through a Sidecar OR Agent listener in your VPC (curlix.yaml):")
+	fmt.Fprintf(stderr, "  listeners:\n    - {name: %s, protocol: %s, listen: %s, upstream: <upstream>}\n",
+		kubeconfigSlug(role.Name), protocol, listen)
+	fmt.Fprintf(stderr, "  curlix sidecar --config curlix.yaml   # or: curlix agent\n")
+	fmt.Fprintf(stderr, "  %s\n", clientCmd)
+	return 1
+}
+
+// --- AWS: no credential vending endpoint yet ---
+
+func connectAWS(role cloudRole) int {
+	account := cloudString(role.ConnectionRef, "aws_account_id")
+	if account == "" {
+		account = cloudString(role.ConnectionRef, "account")
+	}
+	region := cloudString(role.ConnectionRef, "region")
+	fmt.Fprintf(stderr, "curlix: %s is Setup needed — Curlix does not vend AWS CLI credentials yet, so nothing was minted.\n", role.Name)
+	if account != "" || region != "" {
+		fmt.Fprintf(stderr, "  account=%s region=%s\n", account, region)
+	}
+	fmt.Fprintln(stderr, "  AWS databases work today: curlix connect <postgres-or-mysql-name> --open (RDS IAM mints short-lived credentials).")
+	fmt.Fprintln(stderr, "  For the AWS CLI itself, use your existing SSO profile: aws sso login --profile <profile>")
+	return 1
 }
