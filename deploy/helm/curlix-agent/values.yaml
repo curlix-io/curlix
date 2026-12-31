@@ -198,6 +198,11 @@ k8sExec:
 masking:
   enabled: true
   mode: best-effort # CURLIX_AGENT_MASK_MODE
+  aggregateCountPolicy: "" # CURLIX_AGENT_MASK_AGGREGATE_POLICY — allow|mask|withhold, empty = mask
+  bounds:
+    smallGroupK: "" # CURLIX_AGENT_MASK_SMALL_GROUP_K — empty/0 = off
+    aggregateBudget: "" # CURLIX_AGENT_MASK_AGGREGATE_BUDGET — empty/0 = off
+    shadowEnabled: "" # CURLIX_AGENT_MASK_SHADOW_ENABLED — "true" reports only
   entities: "" # CURLIX_AGENT_MASK_ENTITIES — empty = default 7 entity types
   ignored: "" # CURLIX_AGENT_MASK_IGNORED_ENTITIES — subtracted from entities/default set
   ner:

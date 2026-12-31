@@ -806,7 +806,18 @@ type nestedConfig struct {
 			ModelsDir string `yaml:"modelsDir"`
 			Threads   *int   `yaml:"threads"` // explicit value must be >= 1
 		} `yaml:"ner"`
-		AllowList       []string `yaml:"allowList"`
+		AllowList []string `yaml:"allowList"`
+		// AggregateCountPolicy is the floor for predicate-tainted
+		// counts: allow | mask | withhold (empty = mask, fail closed).
+		AggregateCountPolicy string `yaml:"aggregateCountPolicy"`
+		// Bounds are admin-set inference/aggregate limits. YAML is
+		// never machine-edited; learned state lives in the overlay.
+		Bounds *struct {
+			SmallGroupK         *int  `yaml:"smallGroupK"`
+			AggregateBudget     *int  `yaml:"aggregateBudget"`
+			ShadowEnabled       *bool `yaml:"shadowEnabled"`
+			AllowModelLoosening *bool `yaml:"allowModelLoosening"`
+		} `yaml:"bounds"`
 		OverlayFile     string   `yaml:"overlayFile"`
 		RecognizersFile string   `yaml:"recognizersFile"`
 		LLM             *llmYAML `yaml:"llm"`
@@ -1395,6 +1406,37 @@ func validateMaskYAML(cfg nestedConfig, set func(string, string, string) error) 
 	}
 	if err := set("CURLIX_AGENT_MASK_IGNORED_ENTITIES", strings.Join(ignored, ","), "masking.ignored/mask.ignored"); err != nil {
 		return err
+	}
+	bounds := mask.Bounds{AggregatePolicy: cfg.Masking.AggregateCountPolicy}
+	if cfg.Masking.Bounds != nil {
+		if cfg.Masking.Bounds.SmallGroupK != nil {
+			bounds.SmallGroupK = *cfg.Masking.Bounds.SmallGroupK
+		}
+		if cfg.Masking.Bounds.AggregateBudget != nil {
+			bounds.AggregateBudget = *cfg.Masking.Bounds.AggregateBudget
+		}
+		if cfg.Masking.Bounds.ShadowEnabled != nil {
+			bounds.ShadowEnabled = *cfg.Masking.Bounds.ShadowEnabled
+		}
+		if cfg.Masking.Bounds.AllowModelLoosening != nil {
+			bounds.AllowModelLoosening = *cfg.Masking.Bounds.AllowModelLoosening
+		}
+	}
+	if err := bounds.Validate(); err != nil {
+		return err
+	}
+	for _, kv := range [][3]string{
+		{"CURLIX_AGENT_MASK_AGGREGATE_POLICY", bounds.AggregatePolicy, "masking.aggregateCountPolicy"},
+		{"CURLIX_AGENT_MASK_SMALL_GROUP_K", strconv.Itoa(bounds.SmallGroupK), "masking.bounds.smallGroupK"},
+		{"CURLIX_AGENT_MASK_AGGREGATE_BUDGET", strconv.Itoa(bounds.AggregateBudget), "masking.bounds.aggregateBudget"},
+		{"CURLIX_AGENT_MASK_SHADOW_ENABLED", strconv.FormatBool(bounds.ShadowEnabled), "masking.bounds.shadowEnabled"},
+	} {
+		if kv[1] == "" || kv[1] == "0" || kv[1] == "false" {
+			continue
+		}
+		if err := set(kv[0], kv[1], kv[2]); err != nil {
+			return err
+		}
 	}
 	type nerCfg struct {
 		enabled   *bool
