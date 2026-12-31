@@ -1,6 +1,6 @@
 # Connect a database
 
-Put the Curlix Sidecar next to the database — the default. Your client
+Option 1: put the Curlix Sidecar next to the database. Your client
 keeps its native driver and credentials; it changes only the host and
 port it dials. No Gateway, Agent call-home, control plane, or key.
 
@@ -22,8 +22,8 @@ There are two ways to run this:
 
 | Path | Use it when | Client connects to |
 |---|---|---|
-| **Sidecar (default)** | Next to the database; local Safety Rules/masking/approvals | The Sidecar listener (`127.0.0.1:15432`) |
-| **Agent + Gateway** | Human identity/access requests, replay/runbooks, RDP, generic TCP/web terminal, managed credentials, central policy/approvals/audit | The admitted session Curlix gives you; the Agent dials out, no inbound port |
+| **Option 1 — Sidecar** | Next to the database; local Safety Rules/masking/approvals | The Sidecar listener (`127.0.0.1:15432`) |
+| **Option 2 — Agent + Gateway** | Human identity/access requests, replay/runbooks, RDP, generic TCP/web terminal, managed credentials, central policy/approvals/audit | The admitted session Curlix gives you; the Agent dials out, no inbound port |
 
 Full comparison: [sidecar.md](sidecar.md).
 
@@ -175,7 +175,7 @@ MongoDB note: with a statement gate configured, write/delete commands
 are held for approval before they reach the upstream; reads are scored
 and audited. A gate without an approver token refuses writes outright.
 
-## 3. Fallback — Agent + Gateway / Curlix Cloud: private database, no inbound port
+## 3. Option 2 — Agent + Gateway / Curlix Cloud: private database, no inbound port
 
 1. **Enroll the agent** in the network that can reach the database.
    Enrollment gives one key, `CURLIX_AGENT_KEY`; keep it in a secret

@@ -34,12 +34,12 @@ func TestSidecarHelpAndValidate(t *testing.T) {
 
 	requireCode(t, run([]string{"--help"}), 0, env)
 	requireContains(t, env.out.String(), "curlix sidecar --config curlix.yaml", "top-level help lists sidecar first")
-	requireContains(t, env.out.String(), "sidecar  Curlix Sidecar (default)", "top-level help role table")
+	requireContains(t, env.out.String(), "sidecar  Curlix Sidecar:", "top-level help role table")
 
 	env.out.Reset()
 	requireCode(t, run([]string{"sidecar", "--help"}), 0, env)
 	requireContains(t, env.out.String(), "No Curlix Gateway, no Agent call-home, no", "sidecar help")
-	requireContains(t, env.out.String(), "curlix agent (customer network,", "sidecar help names fallback")
+	requireContains(t, env.out.String(), "curlix agent (customer network,", "sidecar help names the Agent option")
 
 	// Validate: postgres listener config passes with no gateway/key.
 	path := writeConfigFile(t, sidecarYAML)

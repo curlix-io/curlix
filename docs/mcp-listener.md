@@ -1,12 +1,12 @@
 # Governed MCP listener
 
-The Curlix Sidecar (default) can run an MCP (Model Context Protocol)
+The Curlix Sidecar can run an MCP (Model Context Protocol)
 listener: an MCP client calls tools through this listener instead of
 reaching an upstream MCP server directly, and every `tools/call` is
 judged against tool policy before anything runs. Run it with
 `curlix sidecar --config curlix.yaml` — no Gateway or control plane.
 (The same `agent.mcpListeners` config also runs under the Agent +
-Gateway fallback; see [sidecar.md](sidecar.md).)
+Gateway option; see [sidecar.md](sidecar.md).)
 
 ```
 MCP client ──caller token──▶ Sidecar MCP listener ──▶ upstream MCP server

@@ -1,7 +1,7 @@
 # Migration: direct database access to a Curlix listener
 
 Goal: clients stop dialing the database directly and dial the Curlix
-Sidecar listener instead (the default; no Gateway or control plane). The client keeps its native driver and
+Sidecar listener instead (Option 1; no Gateway or control plane). The client keeps its native driver and
 credentials; only host and port change. Plan the rollback before the
 cutover, and rehearse in a non-production environment first.
 
@@ -61,7 +61,7 @@ curlix sidecar --config curlix.yaml --validate
 curlix sidecar --config curlix.yaml
 ```
 
-For the Agent + Gateway fallback (human identity/access requests,
+For Option 2, Agent + Gateway (human identity/access requests,
 replay/runbooks, RDP, generic TCP/web terminal, managed credentials,
 central policy/approvals/audit), enroll the Agent with Curlix Cloud
 instead (it dials out; no inbound port), add the database as a

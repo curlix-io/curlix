@@ -1,4 +1,4 @@
-# Connect PostgreSQL through the Curlix Sidecar (default; no Gateway
+# Connect PostgreSQL through the Curlix Sidecar (Option 1; no Gateway
 # or control plane) — copy, set `upstream`, run.
 #
 #   cp examples/connect/postgres.yaml curlix.yaml   # then edit upstream

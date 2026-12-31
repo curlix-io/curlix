@@ -1,16 +1,17 @@
 # Curlix configuration reference
 
 Every option in `curlix.yaml`, in one place. One binary, `curlix`,
-three roles. **Sidecar is the default** ([sidecar.md](sidecar.md)):
+three roles. **Sidecar or Agent + Gateway — choose one per resource**
+([sidecar.md](sidecar.md)):
 
 - **Sidecar** (`curlix sidecar --config curlix.yaml`) — next to the
   resource; listeners, Safety Rules, masking, and local approvals
   inline. No Gateway, control plane, or key required. Gateway
   identity, tunnel mode, RDP, recording/replay, access grants, and
   SAML/SCIM config are rejected fail-closed in this role.
-- **Agent** (`curlix agent`) — fallback: in the customer network,
+- **Agent** (`curlix agent`) — in the customer network,
   dials out to the Gateway.
-- **Gateway** (`curlix gateway`) — fallback: central, terminates
+- **Gateway** (`curlix gateway`) — central, terminates
   Agent connections and native-client listeners.
 
 Two schemas, one file — YAML (`curlix.yaml`) or JSON
@@ -762,7 +763,7 @@ secret store.
 ## Advanced schema
 
 `identity` / `gateway` / `agent` / `targets` / `tls` configure the
-Agent + Gateway fallback: org/agent identity and key, Gateway
+Agent + Gateway option: org/agent identity and key, Gateway
 addresses and rate limits, per-protocol listeners
 (`agent.httpListeners`, `agent.mcpListeners`, `agent.grpcListeners`,
 `agent.sqlListeners`, `agent.sshListeners`, `agent.rdpListeners`),
@@ -1429,7 +1430,7 @@ One name per surface; there are no aliases.
 | Surface | Name |
 |---|---|
 | Binary | `curlix` |
-| Roles | `sidecar` (default), `agent`, `gateway` |
+| Roles | `sidecar`, `agent`, `gateway` (choose one) |
 | Env | `CURLIX_AGENT_*`, `CURLIX_GATEWAY_*`, `CURLIX_AGENT_KEY` |
 | Config file | `curlix.yaml` |
 | DSN | `curlix://…?agent_id=` |

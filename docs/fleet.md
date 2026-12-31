@@ -1,6 +1,6 @@
 # Fleet: central config, heartbeat, enrollment (optional)
 
-The Sidecar and Agent are standalone by default. Adding a `control_plane:` block
+The Sidecar and Agent run standalone. Adding a `control_plane:` block
 opts one Sidecar or Agent into a fleet: it enrolls with a control plane,
 heartbeats, and pulls central config — outbound only, no inbound
 ports, no Gateway. Remove the block and the process is standalone

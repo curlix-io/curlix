@@ -185,7 +185,7 @@ func TestRunDispatchHelpVersionAndErrors(t *testing.T) {
 	for _, arg := range []string{"-h", "--help", "help"} {
 		env.out.Reset()
 		requireCode(t, run([]string{arg}), 0, env)
-		requireContains(t, env.out.String(), "curlix — Curlix Sidecar (default", "stdout for "+arg)
+		requireContains(t, env.out.String(), "curlix — Curlix Sidecar (next to the resource)", "stdout for "+arg)
 	}
 
 	version, commit = "1.2.3", ""

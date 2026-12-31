@@ -1,7 +1,7 @@
 # Connect a database — templates
 
 One copy-paste file per database. Set `upstream` to your real
-database, validate, run the Curlix Sidecar (default; no Gateway or
+database, validate, run the Curlix Sidecar (Option 1; no Gateway or
 control plane), then point the native
 client at the listener. Only the host and port change; user,
 password, and database stay exactly as they are today.
@@ -79,6 +79,6 @@ Configured masking applies on supported governed paths; it is not
 a blanket guarantee for every query or result shape. Scope and
 limits per protocol: [`docs/native-protocols.md`](../../docs/native-protocols.md).
 For central policy, approvals, and audit instead of the Sidecar,
-use the Agent + Gateway fallback and enroll the Agent with Curlix
+use Option 2, Agent + Gateway, and enroll the Agent with Curlix
 Cloud — see
 [`docs/connect-database.md`](../../docs/connect-database.md).
