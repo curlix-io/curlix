@@ -192,3 +192,21 @@ or data store. A threat model without a negative test is a hypothesis.
 | Negative test proving each mitigation | `internal/wasmplugin/remote_test.go`: config validation matrix (protocol/hook/on_error/URL shape, plaintext remote, metadata, userinfo, mask-on-judge), sha256 required/mismatch/oversized-bytes, redactor leak checks (email/SSN/card/UUID/token/password/numbers), httptest judge allow/hold/deny + payload-has-no-raw-value + bearer, failure matrix (500/redirect/bad JSON/unknown field/trailing/text/long reason/content-type/oversized/slow/unreachable) × on_error deny/hold, hold-then-block strictest-wins, mask on_error hold aborts, off-allowlist dial refused, real gRPC JSON-codec judge + bad reply/unreachable on_error. `internal/config/plugins_yaml_test.go`: top-level+agent merge, wasm-without-sha256, duplicates, disagreeing spellings, plaintext judges, missing token secret, unknown fields all rejected at parse |
 | Residual risk + owner | The redactor is lexical: a literal shape it does not know (free-text secret in an unquoted identifier) can reach a judge — judges are operator-chosen endpoints and must be trusted with statement structure; wasm digest pinning proves the module is the pinned one, not that it is benign (sandbox limits blast radius, decisions can still be wrong); gRPC judge uses a JSON codec with no generated stub, so server implementations must match the documented method/payload. Owner: operator (module provenance, judge trust) / maintainer (redactor shapes) |
 | Rollback / kill switch | Remove `plugins:`/`agent.plugins:` and restart: no plugin runs, deterministic policy/masking unchanged |
+
+## Cloud sign-in and connect-by-name (`curlix login` / `curlix connect`)
+
+- Assets: cloud bearer token, minted native credentials, proxy-session tokens.
+- Trust boundary: the binary is a client of the cloud API; authorization,
+  tenant binding, JIT approval, and masking stay server/agent-side. A
+  client-supplied name/id/org selector grants nothing by itself.
+- Login is RFC 8252 loopback: ephemeral 127.0.0.1 listener, random state
+  checked on callback (mismatch aborts), one-time code exchanged over
+  HTTPS, token never in the redirect URL, session file 0600 in a 0700 dir.
+- API URL: https required except loopback http; credentials in URL rejected;
+  response size capped, client timeout set. Unknown or ambiguous resource
+  names fail closed; JIT denial/expiry fails closed.
+- Negative tests: state mismatch saves no session; unknown/ambiguous name
+  mints nothing; connect after logout fails (`cmd/curlix/cloud_test.go`).
+- Residual: minted credentials print to the terminal (same as the Python
+  CLI); treat terminal output as secret. Advanced Python-CLI-only commands
+  (query/k8s/sessions/mTLS) are not in this binary yet.

@@ -58,6 +58,23 @@ back masked, an unbounded `DELETE` is held, and the audit record carries
 no raw values. Nothing leaves your machine. Seeded full stack:
 [docs/demo.md](docs/demo.md).
 
+### Sign in and connect by name (Curlix Cloud)
+
+The same binary signs you in and connects you — one install:
+
+```bash
+brew install curlix-io/tap/curlix
+curlix login
+curlix access list
+curlix connect my-postgres --duration 2h --open
+```
+
+`curlix login` opens your browser and stores the session in
+`~/.curlix/config.json` (owner-only). `curlix connect <name>` resolves
+the resource by name, waits for approval on just-in-time resources,
+and mints short-lived access. Sidecar OR Agent + Gateway below needs
+no cloud account.
+
 ### Connect your database
 
 ```bash
