@@ -191,6 +191,22 @@ spec:
               value: "http://127.0.0.1:3001/anonymize"
             - name: CURLIX_AGENT_MASK_MODE
               value: {{ .Values.masking.mode | quote }}
+            {{- if .Values.masking.aggregateCountPolicy }}
+            - name: CURLIX_AGENT_MASK_AGGREGATE_POLICY
+              value: {{ .Values.masking.aggregateCountPolicy | quote }}
+            {{- end }}
+            {{- if .Values.masking.bounds.smallGroupK }}
+            - name: CURLIX_AGENT_MASK_SMALL_GROUP_K
+              value: {{ .Values.masking.bounds.smallGroupK | quote }}
+            {{- end }}
+            {{- if .Values.masking.bounds.aggregateBudget }}
+            - name: CURLIX_AGENT_MASK_AGGREGATE_BUDGET
+              value: {{ .Values.masking.bounds.aggregateBudget | quote }}
+            {{- end }}
+            {{- if .Values.masking.bounds.shadowEnabled }}
+            - name: CURLIX_AGENT_MASK_SHADOW_ENABLED
+              value: {{ .Values.masking.bounds.shadowEnabled | quote }}
+            {{- end }}
             {{- if .Values.masking.entities }}
             - name: CURLIX_AGENT_MASK_ENTITIES
               value: {{ .Values.masking.entities | quote }}

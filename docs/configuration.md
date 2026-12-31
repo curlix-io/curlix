@@ -1387,6 +1387,11 @@ durations are Go duration strings (`15m`, `30s`); addresses are
 | `masking.rules[].keepLast` | int | optional | 4 | — | partial only, 0-64 |
 | `masking.rules[].maskChar` | string | optional | * | — | partial/mask, single character |
 | `masking.rules[].salt` | secret ref | optional | — | — | hash only, secret reference only |
+| `masking.aggregateCountPolicy` | string | optional | mask | `CURLIX_AGENT_MASK_AGGREGATE_POLICY` | allow \| mask \| withhold; floor for predicate-tainted counts only, plain counts always show |
+| `masking.bounds.smallGroupK` | int | optional | 0 (off) | `CURLIX_AGENT_MASK_SMALL_GROUP_K` | suppress counts below k |
+| `masking.bounds.aggregateBudget` | int | optional | 0 (off) | `CURLIX_AGENT_MASK_AGGREGATE_BUDGET` | tainted counts per window before withholding |
+| `masking.bounds.shadowEnabled` | bool | optional | false | `CURLIX_AGENT_MASK_SHADOW_ENABLED` | shadow inference reports disagreement, changes no outcome |
+| `masking.bounds.allowModelLoosening` | bool | optional | false | — | must stay false; true is a startup error |
 | `masking.allowList` | list of string | optional | — | `CURLIX_AGENT_MASK_ALLOW_LIST` |  |
 | `masking.overlayFile` | string | optional | — | — |  |
 | `masking.recognizersFile` | string | optional | — | `CURLIX_AGENT_MASK_RECOGNIZERS_FILE` |  |

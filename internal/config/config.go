@@ -120,6 +120,12 @@ type NativeProxy struct {
 	// misses or covers protocol messages the wire parser cannot interpret; only masker errors are
 	// affected.
 	MaskMode string
+	// MaskBounds are the admin-set aggregate/inference bounds
+	// (masking.aggregateCountPolicy + masking.bounds in curlix.yaml,
+	// or the CURLIX_AGENT_MASK_AGGREGATE_*/SMALL_GROUP_K/SHADOW_ENABLED
+	// env equivalents). Invalid values fail closed via Bounds.Validate
+	// at YAML load; env parsing normalizes the policy to mask.
+	MaskBounds mask.Bounds
 	// MaskAdHocRecognizers is Presidio's /analyze "ad_hoc_recognizers" array verbatim (see
 	// mask.RemoteConfig.AdHocRecognizers), resolved from either CURLIX_AGENT_MASK_RECOGNIZERS_YAML or
 	// CURLIX_AGENT_MASK_RECOGNIZERS_FILE via LoadRecognizers (internal/config/recognizers.go). Nil
@@ -401,31 +407,37 @@ func LoadNativeProxy() NativeProxy {
 	sharedToken := env("CURLIX_AGENT_TOKEN", env("CURLIX_AGENT_ENROLLMENT_TOKEN", key.EnrollmentToken))
 	dbType := strings.ToLower(env("CURLIX_AGENT_DB_TYPE", "postgres"))
 	a := NativeProxy{
-		Mode:                  strings.ToLower(env("CURLIX_AGENT_MODE", ModeListener)),
-		LogLevel:              env("CURLIX_AGENT_LOG_LEVEL", ""),
-		DBType:                dbType,
-		ListenAddr:            env("CURLIX_AGENT_LISTEN", defaultListen(dbType)),
-		UpstreamAddr:          env("CURLIX_AGENT_UPSTREAM", ""),
-		GatewayAddr:           env("CURLIX_AGENT_NATIVE_GATEWAY", ""),
-		AgentID:               env("CURLIX_AGENT_AGENT_ID", ""),
-		OrgID:                 env("CURLIX_AGENT_ORG_ID", ""),
-		Token:                 bareBearerToken(env("CURLIX_AGENT_TOKEN", "")),
-		AgentKey:              bareBearerToken(env("CURLIX_AGENT_KEY", "")),
-		CABundle:              pemFromEnv("CURLIX_AGENT_CA_BUNDLE_PEM", "CURLIX_AGENT_CA_BUNDLE_FILE"),
-		Targets:               parseTargets(env("CURLIX_AGENT_TARGETS", "")),
-		MaskAnalyzeURL:        env("CURLIX_AGENT_MASK_ANALYZE_URL", ""),
-		MaskAnonymizeURL:      env("CURLIX_AGENT_MASK_ANONYMIZE_URL", ""),
-		MaskLanguage:          env("CURLIX_AGENT_MASK_LANGUAGE", "en"),
-		MaskEntities:          parseEntities(env("CURLIX_AGENT_MASK_ENTITIES", "")),
-		MaskIgnored:           parseEntities(env("CURLIX_AGENT_MASK_IGNORED_ENTITIES", "")),
-		MaskNEREnabled:        parseOptionalBool(env("CURLIX_AGENT_MASK_NER_ENABLED", "")),
-		MaskNERModelsDir:      env("CURLIX_AGENT_MASK_NER_MODELS_DIR", ""),
-		MaskNERThreads:        parseNERThreads(env("CURLIX_AGENT_MASK_NER_THREADS", "")),
-		MaskAnonymizers:       parseAnonymizers(env("CURLIX_AGENT_MASK_ANONYMIZERS", "")),
-		MaskAllowList:         parseAllowList(env("CURLIX_AGENT_MASK_ALLOW_LIST", "")),
-		MaskAllowListMatch:    env("CURLIX_AGENT_MASK_ALLOW_LIST_MATCH", "exact"),
-		MaskRegexFlags:        parseOptionalNonNegativeInt(env("CURLIX_AGENT_MASK_REGEX_FLAGS", "")),
-		MaskMode:              strings.ToLower(env("CURLIX_AGENT_MASK_MODE", ModeStrict)),
+		Mode:               strings.ToLower(env("CURLIX_AGENT_MODE", ModeListener)),
+		LogLevel:           env("CURLIX_AGENT_LOG_LEVEL", ""),
+		DBType:             dbType,
+		ListenAddr:         env("CURLIX_AGENT_LISTEN", defaultListen(dbType)),
+		UpstreamAddr:       env("CURLIX_AGENT_UPSTREAM", ""),
+		GatewayAddr:        env("CURLIX_AGENT_NATIVE_GATEWAY", ""),
+		AgentID:            env("CURLIX_AGENT_AGENT_ID", ""),
+		OrgID:              env("CURLIX_AGENT_ORG_ID", ""),
+		Token:              bareBearerToken(env("CURLIX_AGENT_TOKEN", "")),
+		AgentKey:           bareBearerToken(env("CURLIX_AGENT_KEY", "")),
+		CABundle:           pemFromEnv("CURLIX_AGENT_CA_BUNDLE_PEM", "CURLIX_AGENT_CA_BUNDLE_FILE"),
+		Targets:            parseTargets(env("CURLIX_AGENT_TARGETS", "")),
+		MaskAnalyzeURL:     env("CURLIX_AGENT_MASK_ANALYZE_URL", ""),
+		MaskAnonymizeURL:   env("CURLIX_AGENT_MASK_ANONYMIZE_URL", ""),
+		MaskLanguage:       env("CURLIX_AGENT_MASK_LANGUAGE", "en"),
+		MaskEntities:       parseEntities(env("CURLIX_AGENT_MASK_ENTITIES", "")),
+		MaskIgnored:        parseEntities(env("CURLIX_AGENT_MASK_IGNORED_ENTITIES", "")),
+		MaskNEREnabled:     parseOptionalBool(env("CURLIX_AGENT_MASK_NER_ENABLED", "")),
+		MaskNERModelsDir:   env("CURLIX_AGENT_MASK_NER_MODELS_DIR", ""),
+		MaskNERThreads:     parseNERThreads(env("CURLIX_AGENT_MASK_NER_THREADS", "")),
+		MaskAnonymizers:    parseAnonymizers(env("CURLIX_AGENT_MASK_ANONYMIZERS", "")),
+		MaskAllowList:      parseAllowList(env("CURLIX_AGENT_MASK_ALLOW_LIST", "")),
+		MaskAllowListMatch: env("CURLIX_AGENT_MASK_ALLOW_LIST_MATCH", "exact"),
+		MaskRegexFlags:     parseOptionalNonNegativeInt(env("CURLIX_AGENT_MASK_REGEX_FLAGS", "")),
+		MaskMode:           strings.ToLower(env("CURLIX_AGENT_MASK_MODE", ModeStrict)),
+		MaskBounds: mask.Bounds{
+			AggregatePolicy: string(mask.NormalizeAggregatePolicy(env("CURLIX_AGENT_MASK_AGGREGATE_POLICY", ""))),
+			SmallGroupK:     atoiDefault(env("CURLIX_AGENT_MASK_SMALL_GROUP_K", ""), 0),
+			AggregateBudget: atoiDefault(env("CURLIX_AGENT_MASK_AGGREGATE_BUDGET", ""), 0),
+			ShadowEnabled:   env("CURLIX_AGENT_MASK_SHADOW_ENABLED", "") == "true",
+		},
 		PIIOverlay:            loadPIIOverlay(),
 		PIIOverlayURL:         env("CURLIX_AGENT_PII_OVERLAY_URL", ""),
 		PIIOverlayToken:       bareBearerToken(env("CURLIX_AGENT_PII_OVERLAY_TOKEN", sharedToken)),
