@@ -52,21 +52,27 @@ const (
 
 // Seams for tests.
 var (
-	cloudHTTPClient  = &http.Client{Timeout: 30 * time.Second}
-	cloudOpenBrowser = openBrowserURL
-	cloudSleep       = time.Sleep
-	cloudNow         = time.Now
+	cloudHTTPClient        = &http.Client{Timeout: 30 * time.Second}
+	cloudOpenBrowser       = openBrowserURL
+	cloudSleep             = time.Sleep
+	cloudNow               = time.Now
+	cloudGOOS              = runtime.GOOS
+	cloudExecCommand       = exec.Command
+	cloudRandRead          = rand.Read
+	cloudNetListen         = net.Listen
+	cloudJSONMarshalIndent = json.MarshalIndent
+	cloudChmod             = os.Chmod
 )
 
 func openBrowserURL(rawURL string) error {
 	var cmd *exec.Cmd
-	switch runtime.GOOS {
+	switch cloudGOOS {
 	case "darwin":
-		cmd = exec.Command("open", rawURL)
+		cmd = cloudExecCommand("open", rawURL)
 	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
+		cmd = cloudExecCommand("rundll32", "url.dll,FileProtocolHandler", rawURL)
 	default:
-		cmd = exec.Command("xdg-open", rawURL)
+		cmd = cloudExecCommand("xdg-open", rawURL)
 	}
 	return cmd.Start()
 }
@@ -133,7 +139,7 @@ func saveCloudSession(s cloudSession) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	body, err := json.MarshalIndent(merged, "", "  ")
+	body, err := cloudJSONMarshalIndent(merged, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -141,7 +147,7 @@ func saveCloudSession(s cloudSession) error {
 	if err := os.WriteFile(tmp, append(body, '\n'), 0o600); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
+	if err := cloudChmod(tmp, 0o600); err != nil {
 		return err
 	}
 	return os.Rename(tmp, cloudConfigPath())
@@ -551,11 +557,11 @@ func runCloudLogin(args []string) int {
 // code + redirect URI. State is checked; the token never rides the redirect.
 func browserLoginCode(apiBase string, openBrowser bool, timeout time.Duration) (string, string, error) {
 	stateBytes := make([]byte, 24)
-	if _, err := rand.Read(stateBytes); err != nil {
+	if _, err := cloudRandRead(stateBytes); err != nil {
 		return "", "", err
 	}
 	state := hex.EncodeToString(stateBytes)
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := cloudNetListen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return "", "", err
 	}
@@ -1229,7 +1235,7 @@ current-context: %s
 	if err := os.WriteFile(tmp, []byte(kubeconfig), 0o600); err != nil {
 		return cloudFail(err)
 	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
+	if err := cloudChmod(tmp, 0o600); err != nil {
 		return cloudFail(err)
 	}
 	if err := os.Rename(tmp, path); err != nil {
