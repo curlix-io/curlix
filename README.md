@@ -75,6 +75,33 @@ the resource by name, waits for approval on just-in-time resources,
 and mints short-lived access. Sidecar OR Agent + Gateway below needs
 no cloud account.
 
+### Sign in and connect by name (Curlix Cloud)
+
+The same binary signs you in and connects you — one install:
+
+```bash
+brew install curlix-io/tap/curlix
+curlix login
+curlix access list
+curlix connect my-postgres --duration 2h --open
+curlix connect prod-cluster --open   # Kubernetes: writes kubeconfig
+curlix connect my-mcp-tools          # MCP tools: OAuth endpoint
+```
+
+Connect covers the popular 8: PostgreSQL, MySQL, MongoDB, Kubernetes
+(kubeconfig for kubectl), and MCP tools (OAuth endpoint). SQL Server,
+SSH, and HTTP APIs run through a Sidecar OR Agent listener in your VPC
+(cloud dispatch is Setup needed — `curlix connect` says so and prints
+the listener config instead of minting a session nothing serves). AWS
+databases connect by name above (RDS IAM); AWS CLI credential vending
+is not available yet.
+
+`curlix login` opens your browser and stores the session in
+`~/.curlix/config.json` (owner-only). `curlix connect <name>` resolves
+the resource by name, waits for approval on just-in-time resources,
+and mints short-lived access. Sidecar OR Agent + Gateway below needs
+no cloud account.
+
 ### Connect your database
 
 ```bash
