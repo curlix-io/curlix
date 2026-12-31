@@ -36,6 +36,11 @@ the separate managed service; it is not required for Sidecar.
 
 Usage:
   curlix demo                          one-command demo, no config
+  curlix login                         sign in to Curlix Cloud (browser)
+  curlix connect <name> [--duration 2h] [--open]
+                                       connect to a resource by name
+  curlix access list                   resources you can connect to
+  curlix logout | whoami               session
   curlix init [--upstream host:port]   write a simple curlix.yaml
   curlix sidecar --config curlix.yaml [--validate | --print-effective-config]
   curlix agent --config curlix.yaml [--validate]
@@ -99,6 +104,16 @@ func run(args []string) int {
 		return runRecordingCommand(args[1:], globalConfig)
 	case "grants":
 		return runGrantsCommand(args[1:], globalConfig)
+	case "login":
+		return runCloudLogin(args[1:])
+	case "logout":
+		return runCloudLogout(args[1:])
+	case "whoami":
+		return runCloudWhoami(args[1:])
+	case "connect":
+		return runCloudConnect(args[1:])
+	case "access":
+		return runCloudAccess(args[1:])
 	}
 	role, ok := config.NormalizeRole(args[0])
 	if !ok {

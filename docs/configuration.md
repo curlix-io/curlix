@@ -1437,3 +1437,16 @@ One name per surface; there are no aliases.
 | Helm chart | `deploy/helm/curlix-agent` |
 
 Ports and hosts: [gateway-ports.md](gateway-ports.md).
+
+## Cloud sign-in (`curlix login` / `curlix connect`)
+
+Client-side only; not Sidecar/Agent/Gateway deployment settings, so no
+Helm values. Session: `~/.curlix/config.json` (0600).
+
+| Variable | Meaning |
+|---|---|
+| `CURLIX_API_URL` | Cloud API base (default `https://api.curlix.io`; http loopback only) |
+| `CURLIX_TOKEN` | Bearer token override (CI/scripts); wins over the saved session |
+| `CURLIX_ORGANIZATION_ID` | Organization selector, verified server-side |
+| `CURLIX_CONFIG_DIR` | Session directory (default `~/.curlix`) |
+| `CURLIX_AGENT_HOST` | Gateway listener host for static-role connect |
