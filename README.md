@@ -151,7 +151,7 @@ masking, Safety Rules, and the approver.
 ## How it works
 
 <p align="center">
-  <img src="docs/01-architecture.svg" alt="Sidecar-default architecture: clients, Curlix Sidecar next to the resource, private resources; Agent and Gateway fallback" width="100%" />
+  <img src="docs/01-architecture.svg" alt="Curlix architecture: clients, Curlix Sidecar next to the resource, private resources; or Agent and Gateway" width="100%" />
 </p>
 
 1. Save listeners, masking, and policy in `curlix.yaml`; validate and
@@ -176,10 +176,11 @@ resources closed so the Sidecar listener is the only path.
 
 ## Deployment modes
 
-Sidecar is the default. Agent + Gateway is the fallback for what the
-Sidecar deliberately does not do.
+Choose one per resource / use case — either/or, not a fallback.
+Option 1 is the Sidecar, next to the resource. Option 2 is
+Agent + Gateway, for central identity, approvals, and replay.
 
-| | Sidecar (default) | Agent + Gateway (fallback) |
+| | Option 1 — Sidecar | Option 2 — Agent + Gateway |
 |---|---|---|
 | Command | `curlix sidecar --config curlix.yaml` | `curlix agent` + `curlix gateway` |
 | Placement | Next to the resource | Agent in your network, Gateway central |
@@ -193,7 +194,9 @@ Sidecar deliberately does not do.
 | Audit | Stdout, local | Central audit record |
 
 The Agent dials out on one port (8010); nothing dials into your
-network. Full comparison: [docs/sidecar.md](docs/sidecar.md).
+network. Diagram + how to choose:
+[Sidecar or Agent?](https://curlix.io/documentation/introduction/architecture/#sidecar-or-agent)
+· Full comparison: [docs/sidecar.md](docs/sidecar.md).
 
 ### Docker
 
@@ -209,7 +212,7 @@ docker run -d --name curlix-sidecar \
   ghcr.io/curlix-io/curlix:0.3.4 sidecar --config /etc/curlix/curlix.yaml
 ```
 
-Podman works the same way. For the Agent fallback, enrollment generates
+Podman works the same way. For the Agent option, enrollment generates
 ready-to-run files with your exact endpoint and pinned image version —
 prefer those. See [docs/install.md](docs/install.md).
 
@@ -217,7 +220,7 @@ prefer those. See [docs/install.md](docs/install.md).
 
 Run `curlix sidecar --config curlix.yaml` beside the workload or
 resource, with the config mounted from a ConfigMap and secrets from a
-Secret. For the Agent fallback, use the Helm chart; the Agent only
+Secret. For the Agent option, use the Helm chart; the Agent only
 dials out, so no Service or Ingress is needed:
 
 ```bash
@@ -267,12 +270,12 @@ ship with the code.
   loopback or a trusted interface and close direct resource access.
 - Sidecar fails closed: Gateway identity, tunnel mode, RDP listeners,
   session recording/replay, access grants, and SAML/SCIM config are
-  rejected at startup and by `--validate`, naming the fallback.
-- The Agent fallback is egress-only, with one key per Agent and
+  rejected at startup and by `--validate`, naming the Agent option.
+- The Agent is egress-only, with one key per Agent and
   single-use enrollment tokens.
 - Honest limits: Sidecar has no human identity/access-request flow, no
   session replay or runbooks, no RDP, no generic TCP or web terminal,
-  and no managed-credential injection. That is the fallback's job.
+  and no managed-credential injection. That is the Agent + Gateway option.
 - Report vulnerabilities per [SECURITY.md](SECURITY.md). Release
   posture: [SECURITY_STATUS.md](SECURITY_STATUS.md).
 
