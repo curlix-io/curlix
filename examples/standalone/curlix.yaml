@@ -1,4 +1,4 @@
-# Standalone Curlix Sidecar configuration (default role; no Gateway,
+# Standalone Curlix Sidecar configuration (Option 1; no Gateway,
 # Agent call-home, or control plane).
 # This example is local-only; use a real CA and strict TLS settings in production.
 # Validate: curlix sidecar --config examples/standalone/curlix.yaml --validate

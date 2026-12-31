@@ -13,7 +13,7 @@
 @media(prefers-reduced-motion:reduce){.a1,.a2{animation:none}}
 </style></defs>
 <rect width="1200" height="560" rx="24" fill="#fff" stroke="#e5e5e5"/>
-<text x="48" y="56" class="t">Sidecar by default. Next to the resource.</text>
+<text x="48" y="56" class="t">Sidecar OR Agent. Next to the resource.</text>
 <text x="48" y="86" class="sub">Same native tools. One governed listener in your network. No Gateway or control plane required.</text>
 
 <text x="48" y="128" class="h">CLIENTS — UNCHANGED</text>
@@ -48,5 +48,5 @@
 <text x="846" y="492" class="mut">Direct client access: closed.</text>
 
 <rect x="48" y="508" width="1104" height="36" rx="10" class="panel"/>
-<text x="68" y="531" class="mut"><tspan class="lbl">Fallback:</tspan> Curlix Agent + Gateway for human identity, access requests, replay/runbooks, RDP, generic TCP/web terminal, managed credentials.</text>
+<text x="68" y="531" class="mut"><tspan class="lbl">Option 2:</tspan> Curlix Agent + Gateway for human identity, access requests, replay/runbooks, RDP, generic TCP/web terminal, managed credentials.</text>
 </svg>

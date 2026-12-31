@@ -9,10 +9,10 @@ values from anything you share in an issue.
 ## First checks
 
 ```bash
-./bin/curlix sidecar --config curlix.yaml --validate   # default role; use `agent` for the Agent+Gateway fallback
+./bin/curlix sidecar --config curlix.yaml --validate   # Option 1; use `agent` for Option 2, Agent+Gateway
 ```
 
-- Sidecar process running? (Fallback: Agent running and reading ONLINE in Curlix Cloud if enrolled?)
+- Sidecar process running? (Option 2: Agent running and reading ONLINE in Curlix Cloud if enrolled?)
 - Client dialing the Curlix listener/endpoint, not the upstream?
 - Sidecar/Agent able to reach the upstream host/port from its own network?
 - Clock in sync on agent and client hosts (token expiry is time-based)?

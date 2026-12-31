@@ -1,12 +1,12 @@
 # Managed-agent HTTP listener
 
-The Curlix Sidecar (default) can run an HTTP listener for managed
+The Curlix Sidecar can run an HTTP listener for managed
 agents: a vendor sandbox whose only allowed host is this listener (in
 the customer network) calls a REST API through it, and the listener
 enforces identity, Safety Rules, and masking on every call. Run it with
 `curlix sidecar --config curlix.yaml` — no Gateway or control plane.
 (The same `agent.httpListeners` config also runs under the Agent +
-Gateway fallback; see [sidecar.md](sidecar.md).)
+Gateway option; see [sidecar.md](sidecar.md).)
 
 ```
 managed agent ──caller token──▶ Sidecar HTTP listener ──▶ upstream REST API
