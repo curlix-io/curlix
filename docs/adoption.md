@@ -1,9 +1,9 @@
 # Adopt Curlix
 
-Curlix is the open-source runtime. **Curlix Sidecar** is the default:
-one binary next to the resource, listeners in one `curlix.yaml`, no
-Gateway or control plane ([sidecar.md](sidecar.md)). **Curlix Agent +
-Curlix Gateway** is the fallback for human identity/access requests,
+Curlix is the open-source runtime. Choose one per resource: **Curlix
+Sidecar**, one binary next to the resource, listeners in one
+`curlix.yaml`, no Gateway or control plane ([sidecar.md](sidecar.md));
+or **Curlix Agent + Curlix Gateway** for human identity/access requests,
 session replay/runbooks, RDP, generic TCP/web terminal, managed
 credentials, and central policy/approvals/audit. **Curlix Cloud** is the
 paid managed service for that path and fleet management. Running

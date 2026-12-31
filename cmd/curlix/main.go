@@ -29,7 +29,7 @@ var (
 	notifyContext           = signal.NotifyContext
 )
 
-const usage = `curlix — Curlix Sidecar (default, next to the resource),
+const usage = `curlix — Curlix Sidecar (next to the resource),
 Curlix Agent (customer network), and Curlix Gateway (central) for governed
 native database, Kubernetes, HTTP API, SSH, and MCP access. Curlix Cloud is
 the separate managed service; it is not required for Sidecar.
@@ -46,12 +46,12 @@ Usage:
   curlix --version
 
 Roles:
-  sidecar  Curlix Sidecar (default): local listeners next to the resource;
+  sidecar  Curlix Sidecar: local listeners next to the resource;
            Safety Rules, masking, and approvals inline; no Gateway,
            Agent call-home, or control plane required
   agent    Curlix Agent: call-home + k8s tool exec + optional native proxy
   gateway  Curlix Gateway: agent/dispatch gRPC + native protocol proxy
-           (Agent+Gateway is the fallback for human identity/access
+           (Agent+Gateway is the other option, for human identity/access
            requests, session replay/runbooks, RDP, generic TCP/web
            terminal, and managed credentials)
 

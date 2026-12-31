@@ -1,15 +1,16 @@
 # Install Curlix
 
-One binary. **Sidecar is the default**: `curlix sidecar --config
-curlix.yaml` next to the resource, no Gateway/control plane/key.
-`curlix agent` + `curlix gateway` is the fallback for human
+One binary, two options. **Option 1 — Sidecar**: `curlix sidecar
+--config curlix.yaml` next to the resource, no Gateway/control
+plane/key. **Option 2 — Agent + Gateway**: `curlix agent` +
+`curlix gateway` for human
 identity/access requests, session replay/runbooks, RDP, generic TCP/web
 terminal, managed credentials, and central policy/approvals/audit.
 Architecture: [sidecar.md](sidecar.md). Pick one path.
 
 | Path | Command | Status |
 |---|---|---|
-| Sidecar (default) | `curlix sidecar --config curlix.yaml` | Build from source or container image; see [connect-database.md](connect-database.md) |
+| Option 1 — Sidecar | `curlix sidecar --config curlix.yaml` | Build from source or container image; see [connect-database.md](connect-database.md) |
 | Demo compose (gateway + agent + seeded DB) | `docker compose -f examples/demo-app/docker-compose.yml up -d` (or `podman compose …`) | Local evaluation only; public image, no login |
 | Container (agent) | `docker run … ghcr.io/curlix-io/curlix:0.3.4 agent` | Public image; enrollment files pin the exact version |
 | Kubernetes (Helm) | `helm install curlix-agent ./deploy/helm/curlix-agent` | Enrollment key required |
@@ -118,6 +119,6 @@ Use `./bin/curlix` so you run the binary you just built, even if
 another `curlix` is already on your `PATH` (check with
 `command -v curlix`).
 
-Then connect a database with the default Sidecar: save `curlix.yaml`,
+Then connect a database with the Sidecar: save `curlix.yaml`,
 `./bin/curlix sidecar --config curlix.yaml --validate`, run it, and point
 your client at the listener port — [connect-database.md](connect-database.md).

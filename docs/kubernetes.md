@@ -1,10 +1,10 @@
 # Kubernetes access
 
-Curlix governs Kubernetes API access from the customer side. The
-default is the Curlix Sidecar (`curlix sidecar --config curlix.yaml`,
+Curlix governs Kubernetes API access from the customer side.
+Option 1 is the Curlix Sidecar (`curlix sidecar --config curlix.yaml`,
 `agent.k8s.apiListenAddr` in the same config) next to the cluster API,
 masking API responses inline with no Gateway or control plane — see
-[sidecar.md](sidecar.md). The Agent + Gateway fallback runs in or next
+[sidecar.md](sidecar.md). Option 2, Agent + Gateway, runs in or next
 to the cluster, dials out only, and adds human identity/access
 requests, replay/runbooks, and central policy/approvals/audit; install
 the Agent with the Helm chart — see [install.md](install.md) and

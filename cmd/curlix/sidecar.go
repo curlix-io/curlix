@@ -1,10 +1,10 @@
 package main
 
-// sidecarHelpText is the default-role help: one binary next to the
+// sidecarHelpText is the Sidecar-role help: one binary next to the
 // resource, listeners in one curlix.yaml, no Gateway/Agent/control
-// plane. Agent+Gateway remains the fallback (see agentHelpText and
+// plane. Agent+Gateway is the other option (see agentHelpText and
 // docs/sidecar.md).
-const sidecarHelpText = `curlix sidecar — Curlix Sidecar (default): run one binary next to
+const sidecarHelpText = `curlix sidecar — Curlix Sidecar: run one binary next to
 the resource. Clients connect to the Sidecar listener; the Sidecar
 connects to the upstream. Safety Rules, configured masking, statement
 holds with a local approver, and local risk-score analyzer thresholds
@@ -64,7 +64,7 @@ central vs merged per field with source, secrets as refs only
 Fail closed: Gateway identity or addresses, tunnel mode,
 query dispatch, RDP listeners, session recording/replay, access
 grants, and SAML/SCIM identity config are rejected in Sidecar mode —
-remove them, or run the fallback: curlix agent (customer network,
+remove them, or run the other option: curlix agent (customer network,
 dials out) + curlix gateway (central) for human identity/access
 requests, session replay/runbooks, RDP, generic TCP/web terminal,
 managed credentials, and central policy/approvals/audit. Curlix Cloud
