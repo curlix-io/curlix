@@ -358,6 +358,9 @@ var embeddedNER = &ner.Embedded{}
 // ignored_entities suppress only central-added entities: an entity
 // in the local floor stays enabled.
 func (l *Local) entityEnabled(st *localState, entity string) bool {
+	if st == nil {
+		return fleet.HasMaskEntity(entity) || centralEntities(l.connectionKey)[entity]
+	}
 	if st.ignored[entity] {
 		return false // explicit operator subtraction wins, fleet included
 	}
@@ -516,6 +519,38 @@ func (l *Local) replacement(entity, value string) string {
 	return replacementWithCentral(l.anonymizers, l.anonExplicit, l.connectionKey, entity, value)
 }
 
+// sensitiveColumnEntity classifies a column by name: a column called
+// ssn/ssn_alt/email/card holds that entity whatever format the value
+// is in, so an invalid-format SSN (999-99-9999) or an alt-format one
+// (123 45 6789, 234567890) is redacted whole-cell even though no
+// pattern matches it. Returns "" for unclassified names.
+func sensitiveColumnEntity(name string) string {
+	tokens := strings.FieldsFunc(strings.ToLower(name), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	})
+	joined := strings.Join(tokens, "_")
+	switch {
+	case containsToken(tokens, "ssn") || strings.Contains(joined, "social_security"):
+		return "US_SSN"
+	case containsToken(tokens, "email") || strings.Contains(joined, "e_mail"):
+		return "EMAIL_ADDRESS"
+	case containsToken(tokens, "card") || strings.Contains(joined, "credit_card"):
+		return "CREDIT_CARD"
+	case containsToken(tokens, "phone"):
+		return "PHONE_NUMBER"
+	}
+	return ""
+}
+
+func containsToken(tokens []string, want string) bool {
+	for _, t := range tokens {
+		if t == want {
+			return true
+		}
+	}
+	return false
+}
+
 // MaskRow masks eligible free-text values in-process. Column/mandatory rules
 // run before this layer in the chain and bypass it, so mandatory values are
 // never sent to any detector, local or remote.
@@ -537,6 +572,22 @@ func (l *Local) MaskRow(_ context.Context, cols []Column, row [][]byte) ([][]byt
 			l.metrics.RecordAnalyzed(l.connectionKey, "recognizer")
 		}
 		text := string(row[i])
+		// Name-classified column: redact the whole cell when that
+		// entity is enabled, whatever format the value is in.
+		if entity := sensitiveColumnEntity(cols[i].Path); entity != "" && l.entityEnabled(st, entity) {
+			row[i] = []byte(l.replacement(entity, text))
+			if l.metrics != nil {
+				l.metrics.RecordMasked(l.connectionKey, entity, len(text), "column-name")
+			}
+			continue
+		}
+		if entity := sensitiveColumnEntity(cols[i].Name); entity != "" && l.entityEnabled(st, entity) {
+			row[i] = []byte(l.replacement(entity, text))
+			if l.metrics != nil {
+				l.metrics.RecordMasked(l.connectionKey, entity, len(text), "column-name")
+			}
+			continue
+		}
 		spans, err := l.detectErr(text)
 		if err != nil {
 			return row, err

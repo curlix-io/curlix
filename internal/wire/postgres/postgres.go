@@ -149,8 +149,8 @@ func (e *Engine) Proxy(ctx context.Context, client, upstream net.Conn, masker ma
 	// client -> server: forward verbatim (the StartupMessage and everything after are buffered in
 	// cr), teeing only byte counts into the recorder (the request payload itself is never recorded).
 	wire.SafeGo(errc, func() error {
-		if e.gate != nil {
-			return e.gatedClientToServer(ctx, cr, upstream, recorder, true)
+		if e.gate != nil || e.strictMasking {
+			return e.gatedClientToServerClient(ctx, cr, client, upstream, recorder, true)
 		}
 		_, err := io.Copy(upstream, io.TeeReader(cr, wire.RecorderInputWriter(recorder)))
 		return err
@@ -282,8 +282,8 @@ func (e *Engine) ProxyInject(ctx context.Context, client, upstream net.Conn, mas
 	errc := make(chan error, 2)
 	// client -> upstream: forward queries verbatim (startup + auth already consumed from cr).
 	wire.SafeGo(errc, func() error {
-		if e.gate != nil {
-			return e.gatedClientToServer(ctx, cr, upstream, recorder, false)
+		if e.gate != nil || e.strictMasking {
+			return e.gatedClientToServerClient(ctx, cr, client, upstream, recorder, false)
 		}
 		_, err := io.Copy(upstream, io.TeeReader(cr, wire.RecorderInputWriter(recorder)))
 		return err
