@@ -1,6 +1,10 @@
 package postgres
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/curlix-io/curlix/internal/mask"
+)
 
 // The 21 OSS Podman proof queries: derived/tainted ones must be
 // rejected in strict mode; direct/pattern-maskable ones must flow.
@@ -20,7 +24,7 @@ func TestDerivedSensitiveStatement(t *testing.T) {
 		"SELECT * FROM (SELECT substr(email,1,4) FROM customers) t;",
 	}
 	for _, q := range blocked {
-		if !derivedSensitiveStatement(q) {
+		if !mask.DerivedSensitive(q, nil) {
 			t.Errorf("want blocked: %s", q)
 		}
 	}
@@ -40,7 +44,7 @@ func TestDerivedSensitiveStatement(t *testing.T) {
 		"SELECT substr(name,1,4) FROM customers;",
 	}
 	for _, q := range allowed {
-		if derivedSensitiveStatement(q) {
+		if mask.DerivedSensitive(q, nil) {
 			t.Errorf("want allowed: %s", q)
 		}
 	}

@@ -71,6 +71,7 @@ type Engine struct {
 	// docs/AI_PATH_LABELLING_DESIGN.md §5.2). nil leaves this a no-op.
 	collector     sampleCollector
 	strictMasking bool
+	classifier    *mask.Classifier
 	gate          *statementgate.Gate
 }
 

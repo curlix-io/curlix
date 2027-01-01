@@ -10,13 +10,14 @@ import (
 // name. Unknown names are a configuration error (ValidateEntities),
 // never silently dropped — a typo must not quietly unmask a type.
 //
-// Counts: 48 known types = 42 local pattern recognizers (7 default +
-// 35 opt-in: URL, MAC_ADDRESS, US_ITIN, DATE_TIME, and the 31 wide
+// Counts: 48 known types = 42 local pattern recognizers (8 default +
+// 34 opt-in: URL, MAC_ADDRESS, US_ITIN, DATE_TIME, and the 30 wide
 // checksum/context types in entities_wide.go) + 3 bundled NER types
 // (PERSON, LOCATION, ORGANIZATION) + 3 remote-only types that only a
 // configured analyze service can detect (no local recognizer; listing
 // one without analyze/anonymize URLs masks nothing for that type).
-// The default set is unchanged: wider types are opt-in via entities.
+// DATE_OF_BIRTH joined the defaults (cue-only, see remote.go);
+// wider types are opt-in via entities.
 var (
 	// PatternEntities have a local recognizer (local.go /
 	// entities_wide.go).

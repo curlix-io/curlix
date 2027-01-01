@@ -35,7 +35,7 @@ refs, never inline). Full example: `examples/http-listener/`.
 | `callers[].safetyRules.allowedMethods` | Optional method allowlist |
 | `callers[].safetyRules.denyWords` | Action names blocked before the upstream, matched normalized across spellings: `terminate-instances` also blocks `Action=TerminateInstances`, and `delete-cluster` / `delete-bucket` block `DELETE /clusters/c1` / `DELETE /my-bucket`. Checked first, reads included; read actions with different names (`DescribeInstances`, `GET /`) pass |
 | `callers[].requireGrant` | Require a current approved access grant for (subject, listener); see [`recording-and-grants.md`](recording-and-grants.md) |
-| `masking.entities` | Detector entities masked in JSON string values: `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `US_SSN`, `IP_ADDRESS`, `IBAN_CODE`, `CRYPTO`, or `*` for the default set |
+| `masking.entities` | Detector entities masked in JSON string values: `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `US_SSN`, `IP_ADDRESS`, `IBAN_CODE`, `CRYPTO`, `DATE_OF_BIRTH`, or `*` for the default set |
 | `masking.fields` | JSON object keys masked at any depth (case-insensitive) |
 | `masking.enabled` | Set `false` to disable masking explicitly |
 | `analyzer.holdAt` / `analyzer.blockAt` | Local risk-score thresholds (1–100, hold below block). Scoring always runs into the audit record; thresholds additionally hold/block. Unset = audit-only |

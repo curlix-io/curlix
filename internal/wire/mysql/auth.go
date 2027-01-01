@@ -106,7 +106,7 @@ func (e *Engine) ProxyInject(ctx context.Context, client, upstream net.Conn, mas
 	}
 
 	// Command phase: identical to the verbatim path, offset 0 (the agent ran both auths itself).
-	s := &state{caps: info.caps, responses: make(chan responseRequest, 64), prepared: make(map[uint32]preparedResult), collector: e.collector, strictMasking: e.strictMasking, gate: e.gate, ctx: ctx}
+	s := &state{caps: info.caps, responses: make(chan responseRequest, 64), prepared: make(map[uint32]preparedResult), collector: e.collector, strictMasking: e.strictMasking, gate: e.gate, classifier: e.classifier, ctx: ctx}
 	errc := make(chan error, 2)
 	go func() { errc <- s.clientToServer(cb, upstream, recorder) }()
 	go func() { errc <- s.serverToClient(ctx, sb, client, masker, recorder) }()

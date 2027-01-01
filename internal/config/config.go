@@ -120,6 +120,12 @@ type NativeProxy struct {
 	// misses or covers protocol messages the wire parser cannot interpret; only masker errors are
 	// affected.
 	MaskMode string
+	// MaskColumns are customer column-classification rules
+	// (mask.columns / masking.columns; CURLIX_AGENT_MASK_COLUMNS
+	// JSON): any column/path declared sensitive with any entity
+	// label, shared by whole-cell masking and the strict derived
+	// guard. See mask.ColumnRule.
+	MaskColumns []mask.ColumnRule
 	// MaskBounds are the admin-set aggregate/inference bounds
 	// (masking.aggregateCountPolicy + masking.bounds in curlix.yaml,
 	// or the CURLIX_AGENT_MASK_AGGREGATE_*/SMALL_GROUP_K/SHADOW_ENABLED
@@ -428,6 +434,7 @@ func LoadNativeProxy() NativeProxy {
 		MaskNERModelsDir:   env("CURLIX_AGENT_MASK_NER_MODELS_DIR", ""),
 		MaskNERThreads:     parseNERThreads(env("CURLIX_AGENT_MASK_NER_THREADS", "")),
 		MaskAnonymizers:    parseAnonymizers(env("CURLIX_AGENT_MASK_ANONYMIZERS", "")),
+		MaskColumns:        parseMaskColumns(env("CURLIX_AGENT_MASK_COLUMNS", "")),
 		MaskAllowList:      parseAllowList(env("CURLIX_AGENT_MASK_ALLOW_LIST", "")),
 		MaskAllowListMatch: env("CURLIX_AGENT_MASK_ALLOW_LIST_MATCH", "exact"),
 		MaskRegexFlags:     parseOptionalNonNegativeInt(env("CURLIX_AGENT_MASK_REGEX_FLAGS", "")),
@@ -1145,6 +1152,21 @@ func parseAnonymizers(raw string) map[string]any {
 		return nil
 	}
 	return m
+}
+
+// parseMaskColumns parses CURLIX_AGENT_MASK_COLUMNS (JSON array of
+// mask.ColumnRule). Invalid config fails closed: every column is
+// classified sensitive rather than silently unmasking.
+func parseMaskColumns(raw string) []mask.ColumnRule {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var cols []mask.ColumnRule
+	if err := json.Unmarshal([]byte(raw), &cols); err != nil || mask.ValidateColumnRules(cols) != nil {
+		log.Printf("curlix: CURLIX_AGENT_MASK_COLUMNS invalid (failing closed: all columns classified sensitive)")
+		return []mask.ColumnRule{{Match: "*", Entity: "CUSTOM"}}
+	}
+	return cols
 }
 
 // parseOverlay parses the inline CURLIX_AGENT_PII_OVERLAY env var — string values (full-value

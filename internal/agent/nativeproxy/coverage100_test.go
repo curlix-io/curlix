@@ -909,7 +909,7 @@ func TestCoverage100StatementGateBuildAndModes(t *testing.T) {
 	if err := gate.Check(ctx, "postgres", "SELECT 1"); err != nil {
 		t.Fatalf("safe statement must pass block-only gate: %v", err)
 	}
-	engine, err := engineFactoryWithGate(nil, "org-1", nil, nil, true, gate)("mssql")
+	engine, err := engineFactoryWithGate(nil, "org-1", nil, nil, true, gate, nil)("mssql")
 	if err != nil || engine == nil || engine.Name() != "mssql" {
 		t.Fatalf("mssql engine with gate: %v %v", engine, err)
 	}

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/curlix-io/curlix/internal/config"
+	"github.com/curlix-io/curlix/internal/mask"
 	"github.com/curlix-io/curlix/internal/statementgate"
 	"github.com/curlix-io/curlix/internal/wire"
 	"github.com/curlix-io/curlix/internal/wire/mongo"
@@ -164,13 +165,13 @@ type sampleCollector interface {
 // on every engine, though it only ever fires where ObjectID resolution is already configured (same
 // gate WithOrgID/WithCatalogResolver already apply).
 func engineFactory(clientTLS *tls.Config, orgID string, pgCatalog *postgres.CatalogResolver, collector sampleCollector, strictMasking bool) func(string) (wire.Engine, error) {
-	return engineFactoryWithGate(clientTLS, orgID, pgCatalog, collector, strictMasking, nil)
+	return engineFactoryWithGate(clientTLS, orgID, pgCatalog, collector, strictMasking, nil, nil)
 }
 
 // engineFactoryWithGate additionally wires the statement gate into
 // every native engine: SQL statements (Postgres/MySQL/MSSQL) and
 // MongoDB commands (write/delete held, reads scored).
-func engineFactoryWithGate(clientTLS *tls.Config, orgID string, pgCatalog *postgres.CatalogResolver, collector sampleCollector, strictMasking bool, gate *statementgate.Gate) func(string) (wire.Engine, error) {
+func engineFactoryWithGate(clientTLS *tls.Config, orgID string, pgCatalog *postgres.CatalogResolver, collector sampleCollector, strictMasking bool, gate *statementgate.Gate, clf *mask.Classifier) func(string) (wire.Engine, error) {
 	return func(dbType string) (wire.Engine, error) {
 		switch dbType {
 		case "postgres", "postgresql":
@@ -183,7 +184,7 @@ func engineFactoryWithGate(clientTLS *tls.Config, orgID string, pgCatalog *postg
 			if pgCatalog != nil {
 				e = e.WithOrgID(orgID).WithCatalogResolver(pgCatalog)
 			}
-			return e.WithSampleCollector(collector).WithStrictMasking(strictMasking).WithStatementGate(gate), nil
+			return e.WithSampleCollector(collector).WithStrictMasking(strictMasking).WithStatementGate(gate).WithClassifier(clf), nil
 		case "mysql":
 			var e *mysql.Engine
 			if clientTLS != nil {
@@ -191,9 +192,9 @@ func engineFactoryWithGate(clientTLS *tls.Config, orgID string, pgCatalog *postg
 			} else {
 				e = mysql.New()
 			}
-			return e.WithOrgID(orgID).WithSampleCollector(collector).WithStrictMasking(strictMasking).WithStatementGate(gate), nil
+			return e.WithOrgID(orgID).WithSampleCollector(collector).WithStrictMasking(strictMasking).WithStatementGate(gate).WithClassifier(clf), nil
 		case "mssql":
-			return mssql.New().WithClientTLS(clientTLS).WithStrictMasking(strictMasking).WithStatementGate(gate), nil
+			return mssql.New().WithClientTLS(clientTLS).WithStrictMasking(strictMasking).WithStatementGate(gate).WithClassifier(clf), nil
 		case "mongodb", "mongo":
 			var e *mongo.Engine
 			if clientTLS != nil {

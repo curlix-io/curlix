@@ -205,6 +205,7 @@ masking:
     shadowEnabled: "" # CURLIX_AGENT_MASK_SHADOW_ENABLED — "true" reports only
   entities: "" # CURLIX_AGENT_MASK_ENTITIES — empty = default 7 entity types
   ignored: "" # CURLIX_AGENT_MASK_IGNORED_ENTITIES — subtracted from entities/default set
+  columns: "" # CURLIX_AGENT_MASK_COLUMNS — JSON array of {match, entity, derived}; customer sensitive columns (docs/configuration.md)
   ner:
     enabled: "" # CURLIX_AGENT_MASK_NER_ENABLED — empty = unset, "true"/"false"
     modelsDir: "" # CURLIX_AGENT_MASK_NER_MODELS_DIR — enabled + missing model fails closed

@@ -21,8 +21,8 @@ func TestKnownEntityCounts(t *testing.T) {
 	if got := len(KnownEntities()); got != 48 {
 		t.Fatalf("KnownEntities = %d, want 48", got)
 	}
-	if len(defaultEntities) != 7 {
-		t.Fatalf("defaultEntities = %d, want 7 (wider types are opt-in)", len(defaultEntities))
+	if len(defaultEntities) != 8 {
+		t.Fatalf("defaultEntities = %d, want 8 (wider types are opt-in)", len(defaultEntities))
 	}
 }
 
@@ -43,8 +43,8 @@ func TestValidateEntities(t *testing.T) {
 
 func TestSubtractIgnored(t *testing.T) {
 	got := SubtractIgnored(nil, []string{"EMAIL_ADDRESS", "CRYPTO"})
-	if len(got) != 5 {
-		t.Fatalf("default minus 2 = %v, want 5", got)
+	if len(got) != 6 {
+		t.Fatalf("default minus 2 = %v, want 6", got)
 	}
 	for _, e := range got {
 		if e == "EMAIL_ADDRESS" || e == "CRYPTO" {

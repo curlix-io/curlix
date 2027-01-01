@@ -117,8 +117,9 @@ type Engine struct {
 	// (internal/pathlabel/trafficsampler) instead of requiring a second, dedicated read-only DSN to
 	// sample from (see docs/AI_PATH_LABELLING_DESIGN.md §5.2). nil leaves this a no-op, exactly as
 	// before this feature existed.
-	collector sampleCollector
-	gate      *statementgate.Gate
+	collector  sampleCollector
+	gate       *statementgate.Gate
+	classifier *mask.Classifier
 }
 
 // sampleCollector matches trafficsampler.Buffer's Observe method — kept as a local interface so this
@@ -199,6 +200,7 @@ type state struct {
 	collector     sampleCollector // optional pre-mask sample collector
 	strictMasking bool
 	gate          *statementgate.Gate
+	classifier    *mask.Classifier
 	ctx           context.Context
 	// offset is the wire sequence-id shift applied while the agent has inserted an extra packet into
 	// the connection phase (upstream TLS): client→server packets get +offset, server→client packets
@@ -341,7 +343,7 @@ func (e *Engine) Proxy(ctx context.Context, client, upstream net.Conn, masker ma
 		return err
 	}
 
-	s := &state{caps: caps, responses: make(chan responseRequest, 64), prepared: make(map[uint32]preparedResult), orgID: e.orgID, collector: e.collector, strictMasking: e.strictMasking, gate: e.gate, ctx: ctx}
+	s := &state{caps: caps, responses: make(chan responseRequest, 64), prepared: make(map[uint32]preparedResult), orgID: e.orgID, collector: e.collector, strictMasking: e.strictMasking, gate: e.gate, classifier: e.classifier, ctx: ctx}
 	s.offset.Store(offset)
 	errc := make(chan error, 2)
 	wire.SafeGo(errc, func() error { return s.clientToServer(cb, upstream, recorder) })

@@ -393,6 +393,9 @@ type nestedConfig struct {
 			Threads   *int   `yaml:"threads"` // explicit value must be >= 1
 		} `yaml:"ner"`
 		Rules []simpleMaskRule `yaml:"rules"`
+		// Columns declares any column/path sensitive for this
+		// customer (unlimited): {match, entity, derived}.
+		Columns []mask.ColumnRule `yaml:"columns"`
 	} `yaml:"mask"`
 	Policy *struct {
 		Mode           string           `yaml:"mode"` // enforce (default) | observe (rules only; thresholds still enforce)
@@ -800,6 +803,7 @@ type nestedConfig struct {
 		Language     string             `yaml:"language"`
 		Entities     []string           `yaml:"entities"`
 		Rules        []advancedMaskRule `yaml:"rules"`
+		Columns      []mask.ColumnRule  `yaml:"columns"`
 		Ignored      []string           `yaml:"ignored"` // subtracted from entities/default set
 		NER          *struct {
 			Enabled   *bool  `yaml:"enabled"`
@@ -1208,6 +1212,39 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 		}
 		if err := set("CURLIX_AGENT_MASK_MODE", mode, "mask.mode"); err != nil {
 			return nil, "", nil, err
+		}
+	}
+	// Column classification (simple mask.columns + advanced
+	// masking.columns merge; same match with different entity or
+	// derived is a contradiction). Unlimited rules: any column a
+	// customer declares sensitive, any entity label.
+	{
+		var cols []mask.ColumnRule
+		if cfg.Mask != nil {
+			cols = append(cols, cfg.Mask.Columns...)
+		}
+		cols = append(cols, cfg.Masking.Columns...)
+		if err := mask.ValidateColumnRules(cols); err != nil {
+			return nil, "", nil, fmt.Errorf("mask.columns/masking.columns: %w", err)
+		}
+		seen := map[string]mask.ColumnRule{}
+		merged := cols[:0]
+		for _, c := range cols {
+			key := strings.ToLower(strings.TrimSpace(c.Match))
+			if prev, dup := seen[key]; dup {
+				if prev.Entity != c.Entity || prev.Derived != c.Derived {
+					return nil, "", nil, fmt.Errorf("mask.columns/masking.columns: conflicting rules for match %q", c.Match)
+				}
+				continue
+			}
+			seen[key] = c
+			merged = append(merged, c)
+		}
+		if len(merged) > 0 {
+			b, _ := json.Marshal(merged)
+			if err := set("CURLIX_AGENT_MASK_COLUMNS", string(b), "mask.columns/masking.columns"); err != nil {
+				return nil, "", nil, err
+			}
 		}
 	}
 	// Mask strategies (simple mask.rules + advanced masking.rules)

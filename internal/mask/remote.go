@@ -172,6 +172,10 @@ type RemoteConfig struct {
 // model involved — used when RemoteConfig.Entities is not set. NER-backed types are opt-in only.
 var defaultEntities = []string{
 	"EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "US_SSN", "IP_ADDRESS", "IBAN_CODE", "CRYPTO",
+	// DATE_OF_BIRTH is cue-only in free text (dob/born + real date),
+	// so default-on masks birthdates without masking every date;
+	// DATE_TIME (any date) stays opt-in.
+	"DATE_OF_BIRTH",
 }
 
 // defaultAnonymizer replaces any detected span with a typed placeholder naming the entity type

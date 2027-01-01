@@ -86,6 +86,20 @@ or data store. A threat model without a negative test is a hypothesis.
 | Residual risk + owner | Shared-process blast radius and shared approver token across protocols; Kubernetes path still needs the operator's credential-exchange service and live-cluster verification. Owner: maintainer/operator |
 | Rollback / kill switch | Remove the extra `listeners:` entries; database-only and advanced-form configs are unchanged |
 
+## Column classification + derived-statement guard (`mask.columns`, strict mode)
+
+| Field | Answer |
+|---|---|
+| Feature / change | Customer-declared sensitive columns (`mask.columns`/`masking.columns`, unlimited glob/regex match, any entity label, `derived: block|allow`) shared by whole-cell masking and a generalized strict-mode guard that rejects statements deriving unmaskable output from a classified column (Postgres/MySQL/MSSQL). Defaults classify known-entity and secret-like names; PII-overlay columns count as declared |
+| Assets | Sensitive column values in customer databases; classification config |
+| Trust boundaries crossed | Client statement → Sidecar/Agent (inspected, never rewritten); result cells → client (masked customer-side) |
+| Attacker capabilities assumed | Authenticated DB client probing with transformations (`substr`, CASE, casts, JSON extraction, tainted aggregates, EXISTS probes, window partitions) to exfiltrate values content detection cannot redact |
+| Abuse cases | Derived-value exfiltration; alias/CTE/view laundering; undeclared innocuously-named sensitive columns; config typo silently unmasking; `derived: allow` misuse |
+| Mitigations in code | Expression-shaped guard (any function/CASE/cast/operator/aggregate/probe over a classified column), not enumerated cases; customer rules override defaults; invalid YAML rules fail startup, invalid env JSON fails closed (all columns sensitive); rejection before upstream with audit denial record, no payload logged |
+| Negative test proving each mitigation | `TestDerivedSensitiveGeneralized` (nested/concat/cast/JSON/probe/window/join/customer column blocked; direct/upper/concat/plain predicate allowed), `TestClassifierCustomerRules`, `TestMaskColumnsYAML` (conflict/bad derived/bad entity rejected, invalid env fail-closed) |
+| Residual risk + owner | Token-level lineage, not a SQL parser: alias/CTE/view laundering and undeclared columns are not followed; MongoDB derived expressions not yet guarded. Owner: maintainer (parser lineage) / operator (declare columns) |
+| Rollback / kill switch | `mask.mode: best-effort` disables the guard (whole-cell masking stays); remove `mask.columns` to return to defaults only |
+
 ## LLM labelling config (`masking.llm`, opt-in)
 
 | Field | Answer |
