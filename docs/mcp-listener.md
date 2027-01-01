@@ -32,7 +32,7 @@ reference, never an inline value. Full example:
 | `tools[]` | `name` (exact, or prefix ending in `*`, e.g. `read_*`) and `action`: `allow` \| `block` \| `hold`. Most specific match wins; ties fail closed |
 | `defaultAction` | Judges tools with no matching rule: `block` (default), `hold`, or `allow` |
 | `analyzer.holdAt` / `analyzer.blockAt` | Risk-score thresholds (1–100) tightening tool policy: at/above `holdAt` an allowed call is held for exact-call approval; at/above `blockAt` it is blocked. Scoring always runs into held/audit records |
-| `masking.entities` | Detector entities masked in response strings: `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `US_SSN`, `IP_ADDRESS`, `IBAN_CODE`, `CRYPTO`, or `*` for the default set |
+| `masking.entities` | Detector entities masked in response strings: `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `US_SSN`, `IP_ADDRESS`, `IBAN_CODE`, `CRYPTO`, `DATE_OF_BIRTH`, or `*` for the default set |
 | `masking.fields` | JSON object keys masked at any depth (case-insensitive) |
 | `masking.enabled` | Masking is on unless set to `false` explicitly |
 | `approverToken` | Secret ref guarding `/_curlix/approvals/*` (local approvals) |

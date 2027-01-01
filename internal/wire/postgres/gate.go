@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 
+	"github.com/curlix-io/curlix/internal/mask"
 	"github.com/curlix-io/curlix/internal/statementgate"
 	"github.com/curlix-io/curlix/internal/wire"
 )
@@ -71,7 +72,7 @@ func (e *Engine) gatedClientToServerClient(ctx context.Context, cr *bufio.Reader
 		}
 		recorder.RecordInput(5 + len(payload))
 		if stmt, ok := clientStatement(hdr[0], payload); ok {
-			if e.strictMasking && derivedSensitiveStatement(stmt) {
+			if e.strictMasking && mask.DerivedSensitive(stmt, e.classifier) {
 				wire.RecordDenied(recorder, "strict_lineage")
 				if client != nil {
 					_ = writeClientError(client, "0A000", "curlix: strict masking cannot redact a result derived from a sensitive column; select the column directly")
@@ -121,4 +122,13 @@ func cstring(b []byte) string {
 		return string(b[:i])
 	}
 	return string(b)
+}
+
+// WithClassifier sets the column classifier (customer mask.columns
+// rules + defaults) the strict-mode derived-statement guard uses.
+// Nil means defaults only.
+func (e *Engine) WithClassifier(clf *mask.Classifier) *Engine {
+	c := *e
+	c.classifier = clf
+	return &c
 }

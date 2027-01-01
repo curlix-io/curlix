@@ -109,18 +109,18 @@ The embedded backend itself does not error.
 48 entity types are known to configuration. An unknown name in
 `entities` or `ignored`, or a type in both lists, is a startup
 error — never silently dropped. The default set is unchanged
-(7 types); every wider type is opt-in via `entities`.
+(8 types); every wider type is opt-in via `entities`.
 
 | Entity | Local recognizer | Default |
 | --- | --- | --- |
-| `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `US_SSN`, `IP_ADDRESS`, `IBAN_CODE`, `CRYPTO` | pattern + checksum where applicable | yes (7) |
+| `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `US_SSN`, `IP_ADDRESS`, `IBAN_CODE`, `CRYPTO` | pattern + checksum where applicable | yes |
 | `URL` | `http(s)://…` / `www.…` with a real host | opt-in |
 | `MAC_ADDRESS` | colon/hyphen MAC, one separator kind | opt-in |
 | `US_ITIN` | `9XX` area, IRS middle-group ranges (70–88, 90–92, 94–99) | opt-in |
 | `DATE_TIME` | ISO date/datetime, `MM/DD/YYYY`, `January 5, 2026`, `5 January 2026`; must be a real calendar date. Bare years/times are not masked | opt-in |
 | `US_PASSPORT` | context cue (`passport …`) + 9 digits or letter + 8 digits; a bare number is not masked | opt-in |
 | `US_DRIVER_LICENSE` | context cue (`driver license …` / `DL:`) + digit-bearing 6–16 char token (state formats vary) | opt-in |
-| `DATE_OF_BIRTH` | context cue (`dob`, `date of birth`, `born`) + real date, year 1900–current | opt-in |
+| `DATE_OF_BIRTH` | context cue (`dob`, `date of birth`, `born`) + real date, year 1900–current; columns named `dob`/`date_of_birth`/`birth_date`/`birthdate` mask whole-cell. A bare date elsewhere (`created_at`) is not masked — that is opt-in `DATE_TIME` | yes |
 | `UK_NHS_NUMBER` | 10 digits (3-3-4 or plain), mod-11 checksum | opt-in |
 | `ES_NIF` | DNI 8 digits + control letter, or NIE `X/Y/Z` + 7 digits + letter | opt-in |
 | `IN_AADHAAR` | 12 digits (4-4-4 or plain), Verhoeff checksum | opt-in |

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/curlix-io/curlix/internal/mask"
 	"github.com/curlix-io/curlix/internal/statementgate"
 	"github.com/curlix-io/curlix/internal/wire"
 )
@@ -23,7 +24,7 @@ func (e *Engine) WithStatementGate(gate *statementgate.Gate) *Engine {
 // gateCheck runs the statement gate for one client command packet.
 // Non-statement commands and a nil gate pass immediately.
 func (s *state) gateCheck(payload []byte, recorder wire.Recorder) error {
-	if s.gate == nil || len(payload) < 2 {
+	if (s.gate == nil && !s.strictMasking) || len(payload) < 2 {
 		return nil
 	}
 	if payload[0] != comQuery && payload[0] != comStmtPrepare {
@@ -31,11 +32,21 @@ func (s *state) gateCheck(payload []byte, recorder wire.Recorder) error {
 	}
 	statement, err := gateStatementText(payload)
 	if err != nil {
-		if s.gate.RecordOnly() {
+		if s.gate != nil && s.gate.RecordOnly() {
 			return s.gate.RecordUnscorable("mysql", payload)
 		}
 		wire.RecordDenied(recorder, "statement_gate")
 		return err
+	}
+	// Strict-mode lineage guard: same generalized classifier as
+	// Postgres — derived output from a classified column cannot
+	// be masked on the return path, so reject before upstream.
+	if s.strictMasking && mask.DerivedSensitive(statement, s.classifier) {
+		wire.RecordDenied(recorder, "strict_lineage")
+		return errors.New("mysql: strict masking rejects statement derived from a sensitive column")
+	}
+	if s.gate == nil {
+		return nil
 	}
 	ctx := s.ctx
 	if ctx == nil {
@@ -80,4 +91,12 @@ func gateStatementText(payload []byte) (string, error) {
 		}
 		return string(body), nil
 	}
+}
+
+// WithClassifier sets the column classifier for the strict-mode
+// derived-statement guard. Nil means defaults only.
+func (e *Engine) WithClassifier(clf *mask.Classifier) *Engine {
+	c := *e
+	c.classifier = clf
+	return &c
 }

@@ -274,7 +274,7 @@ func buildMaskerWithOverlay(cfg config.NativeProxy) (mask.Masker, *mask.RoleOver
 	} else {
 		// Default: in-process detection, masking on with no external service.
 		remote = mask.NewLocal(mask.LocalConfig{
-			Entities: entities, Ignored: cfg.MaskIgnored, Anonymizers: cfg.MaskAnonymizers,
+			Entities: entities, Ignored: cfg.MaskIgnored, Anonymizers: cfg.MaskAnonymizers, Columns: cfg.MaskColumns,
 			NERDetector: nerDetector, NEROff: nerOff, NERFailClosed: nerErr != nil,
 			AdHocRecognizers: cfg.MaskAdHocRecognizers, AllowList: cfg.MaskAllowList,
 			AllowListMatch: mask.AllowListMatch(cfg.MaskAllowListMatch),
@@ -728,7 +728,7 @@ func RunListener(ctx context.Context, cfg config.NativeProxy, logger *slog.Logge
 		if built {
 			serveBuiltApprover(ctx, specGate, logger)
 		}
-		engine, err := engineFactoryWithGate(specTLS, cfg.OrgID, pgCatalog, collectorOrNil(trafficSampler), cfg.MaskStrict(), specGate)(spec.dbType)
+		engine, err := engineFactoryWithGate(specTLS, cfg.OrgID, pgCatalog, collectorOrNil(trafficSampler), cfg.MaskStrict(), specGate, columnClassifier(cfg))(spec.dbType)
 		if err != nil {
 			return err
 		}
@@ -935,7 +935,7 @@ func RunTunnel(ctx context.Context, cfg config.NativeProxy, deps Deps, logger *s
 			return err
 		}
 		deps.Gate = gate
-		deps.Engine = engineFactoryWithGate(clientTLS, cfg.OrgID, pgCatalog, collectorOrNil(trafficSampler), cfg.MaskStrict(), gate)
+		deps.Engine = engineFactoryWithGate(clientTLS, cfg.OrgID, pgCatalog, collectorOrNil(trafficSampler), cfg.MaskStrict(), gate, columnClassifier(cfg))
 		if clientTLS != nil {
 			logger.Info("[tunnel] client TLS termination ENABLED for Postgres targets.")
 		}
@@ -1346,4 +1346,20 @@ func sleep(ctx context.Context, d time.Duration) bool {
 	case <-time.After(d):
 		return true
 	}
+}
+
+// columnClassifier builds the shared column classifier: customer
+// mask.columns rules plus every PII-overlay column (a column the
+// customer already declared for whole-cell masking is equally
+// sensitive when derived from). Defaults cover the rest.
+func columnClassifier(cfg config.NativeProxy) *mask.Classifier {
+	rules := append([]mask.ColumnRule(nil), cfg.MaskColumns...)
+	for col := range cfg.PIIOverlay {
+		rules = append(rules, mask.ColumnRule{Match: col, Entity: "CUSTOM"})
+	}
+	clf, err := mask.NewClassifier(rules)
+	if err != nil {
+		clf, _ = mask.NewClassifier([]mask.ColumnRule{{Match: "*", Entity: "CUSTOM"}})
+	}
+	return clf
 }

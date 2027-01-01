@@ -60,6 +60,7 @@ const (
 type Engine struct {
 	strictMasking bool
 	gate          *statementgate.Gate
+	classifier    *mask.Classifier
 	clientTLS     *tls.Config
 	upstreamTLS   *tls.Config
 }
@@ -80,6 +81,14 @@ func (e *Engine) WithStrictMasking(strict bool) *Engine {
 func (e *Engine) WithStatementGate(gate *statementgate.Gate) *Engine {
 	c := *e
 	c.gate = gate
+	return &c
+}
+
+// WithClassifier sets the column classifier for the strict-mode
+// derived-statement guard. Nil means defaults only.
+func (e *Engine) WithClassifier(clf *mask.Classifier) *Engine {
+	c := *e
+	c.classifier = clf
 	return &c
 }
 
@@ -198,8 +207,15 @@ func (e *Engine) clientToServer(ctx context.Context, r *bufio.Reader, upstream i
 			return err
 		}
 		recorder.RecordInput(len(msg.payload))
-		if e.gate != nil {
+		if e.gate != nil || e.strictMasking {
 			for _, stmt := range Statements(msg.typ, msg.payload) {
+				if e.strictMasking && mask.DerivedSensitive(stmt, e.classifier) {
+					wire.RecordDenied(recorder, "strict_lineage")
+					return errors.New("mssql: strict masking rejects statement derived from a sensitive column")
+				}
+				if e.gate == nil {
+					continue
+				}
 				if err := e.gate.Check(ctx, "mssql", stmt); err != nil {
 					wire.RecordDenied(recorder, "statement_gate")
 					return err

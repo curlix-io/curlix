@@ -29,7 +29,7 @@ secret refs, never inline). Full example: `examples/grpc-listener/`.
 | `callers[].safetyRules.readOnly` | Block every write/unknown-verb method |
 | `callers[].safetyRules.writeAction` | `block` (default) \| `hold` \| `allow` |
 | `callers[].safetyRules.allowedMethods` / `blockedMethods` | Method patterns: exact `/pkg.Service/Method` or `/*` prefix; blocked wins |
-| `masking.entities` | Detector entities masked in response string fields: `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `US_SSN`, `IP_ADDRESS`, `IBAN_CODE`, `CRYPTO`, or `*` for the default set |
+| `masking.entities` | Detector entities masked in response string fields: `EMAIL_ADDRESS`, `PHONE_NUMBER`, `CREDIT_CARD`, `US_SSN`, `IP_ADDRESS`, `IBAN_CODE`, `CRYPTO`, `DATE_OF_BIRTH`, or `*` for the default set |
 | `masking.fields` | Protobuf field numbers redacted at any depth |
 | `masking.strict` | Refuse a response with an opaque length-delimited field that is neither text nor a nested message, instead of forwarding it uninspected |
 | `masking.enabled` | Set `false` to disable masking explicitly |

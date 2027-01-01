@@ -34,6 +34,9 @@ log_level: info                 # debug | info (default) | warn | error
 mask:
   mode: strict                  # strict (default) | best-effort | off
   entities: [EMAIL_ADDRESS, US_SSN, CREDIT_CARD]
+  columns:                      # your sensitive columns, unlimited
+    - {match: "customers.acct_no", entity: ACME_ACCOUNT_NUMBER}
+    - {match: "*.member_id", entity: MEMBER_ID}
 
 policy:
   hold_at: 50                   # risk score at/above: hold for approval
@@ -56,6 +59,65 @@ Validate before running (offline, starts nothing):
 curlix sidecar --config curlix.yaml --validate
 curlix config print --redacted --config curlix.yaml   # resolved, secrets redacted
 ```
+
+## Sensitive columns (`mask.columns`)
+
+Content detection masks a value only while it still looks sensitive.
+A transformed value (`substr(email,1,4)`, `split_part(...)`, a CASE
+over it, a count filtered by it) matches no pattern. So declare
+which columns are sensitive — any name, any entity label, as many
+as you have:
+
+```yaml
+mask:
+  mode: strict
+  columns:
+    - {match: "customers.acct_no", entity: ACME_ACCOUNT_NUMBER}
+    - {match: "*.member_id", entity: MEMBER_ID}
+    - {match: "regex:col_[0-9]+", entity: CUSTOM}
+    - {match: "notes", entity: CUSTOM, derived: allow}
+  rules:   # optional per-entity strategy (default [REDACTED:<entity>])
+    - {entity: ACME_ACCOUNT_NUMBER, strategy: partial, keep_last: 4}
+```
+
+- `match`: glob over the dotted column path (`customers.acct_no`,
+  `*.member_id`, `acct_*`), or `regex:` + a regular expression.
+- `entity`: a known entity (`EMAIL_ADDRESS`, `US_SSN`, …) or your
+  own label (`ACME_ACCOUNT_NUMBER`).
+- `derived`: `block` (default) — in strict mode a statement that
+  derives output from the column (any function, CASE, cast,
+  arithmetic, JSON extraction, window partition, tainted aggregate
+  or EXISTS probe) is rejected before it reaches the database,
+  because its output cannot be masked. Direct reads, `upper`/`lower`,
+  concatenation of the bare column, plain predicates and plain
+  `COUNT(*)` still flow and mask. `allow` accepts derived output
+  for that column; direct reads still mask.
+
+The same declaration drives both whole-cell masking (any value
+format) and the derived-statement guard, on Postgres, MySQL and
+MSSQL. Columns named like known entities (`email`, `ssn`,
+`passport_no`, `api_key`, …) are classified by default; your rules
+override defaults. PII-overlay columns count as declared too.
+Invalid rules fail startup; an invalid
+`CURLIX_AGENT_MASK_COLUMNS` fails closed (all columns sensitive).
+
+Identifiers and dates: `_id`/`oid` are shown by default — an
+identifier is not a secret — but an ObjectId's first 4 bytes are
+its creation second, so declare it if that matters
+(`{match: "_id", entity: OBJECT_ID}`; also covers `$oid` extended
+JSON with `match: "$oid"`). Declared typed values (ObjectId, BSON
+datetime, SQL date/numeric) redact to a type-valid zero value.
+Columns named `dob`/`date_of_birth`/`birth_date`/`birthdate` mask
+by default in any format; an ordinary date (`created_at`,
+`order_date`) does not — masking every date is the opt-in
+`DATE_TIME` entity.
+
+Residual risk, honestly: the guard is token-level lineage, not a
+SQL parser — it cannot follow aliases/CTEs/views
+(`WITH t AS (SELECT email AS x …) SELECT substr(x,1,4) FROM t`) or
+columns you have not declared. Declare them, or use confirmed path
+labels. MongoDB derived expressions (`$substr`, `$group`) are not
+yet guarded this way.
 
 ## Precedence
 
@@ -141,18 +203,21 @@ references secrets.
 `mask.entities` (simple) or `masking.entities` (advanced) lists what
 to mask. Default entity set when unset: `EMAIL_ADDRESS`,
 `PHONE_NUMBER`, `CREDIT_CARD`, `US_SSN`, `IP_ADDRESS`, `IBAN_CODE`,
-`CRYPTO` — detected in-process, no external service. Add
+`CRYPTO`, `DATE_OF_BIRTH` (cue-only: `dob`/`born` + a real date, and
+columns named `dob`/`date_of_birth`/… — ordinary dates such as
+`created_at` are not masked; `DATE_TIME` for any date is opt-in) —
+detected in-process, no external service. Add
 `PERSON`, `LOCATION`, `ORGANIZATION` for bundled free-text entity
 detection ([entity-detection.md](entity-detection.md)). Anything
 not listed is not masked by entity detection; remove an entity only
 if you accept that data staying visible. Do not set both
 `mask.entities` and `masking.entities` — pick one schema.
 
-48 entity types are known. The 7 defaults above; 35 more local
+48 entity types are known. The 8 defaults above; 34 more local
 pattern types are opt-in (checksum-validated where the identifier
 defines a checksum, context-cued where it does not):
 `URL`, `MAC_ADDRESS`, `US_ITIN`, `DATE_TIME`, `US_PASSPORT`,
-`US_DRIVER_LICENSE`, `DATE_OF_BIRTH`, `UK_NHS_NUMBER`, `ES_NIF`,
+`US_DRIVER_LICENSE`, `UK_NHS_NUMBER`, `ES_NIF`,
 `IN_AADHAAR`, `IN_PAN`, `AU_TFN`, `CA_SIN`, `DE_TAX_ID`,
 `FR_INSEE`, `BR_CPF`, `BR_CNPJ`, `MX_CURP`, `JP_MYNUMBER`,
 `KR_RRN`, `SG_NRIC`, `ZA_ID_NUMBER`, `PL_PESEL`,
