@@ -47,8 +47,8 @@ but not live yet, so this needs pull access until then.
 
 ### Kubernetes (Helm)
 
-Chart: [`helm/curlix-agent`](helm/curlix-agent) (chart `0.3.5`,
-`appVersion` `0.3.5`, image tag pinned to `0.3.5` — never `latest`).
+Chart: [`helm/curlix-agent`](helm/curlix-agent) (chart `0.3.6`,
+`appVersion` `0.3.6`, image tag pinned to `0.3.6` — never `latest`).
 
 ```bash
 helm install curlix-agent ./deploy/helm/curlix-agent \

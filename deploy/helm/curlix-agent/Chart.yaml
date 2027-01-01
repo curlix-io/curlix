@@ -9,8 +9,8 @@ description: >-
   than a standalone Fargate task — most useful when the agent is meant to broker access to
   the very cluster it runs in (see values.yaml `rbac`/`serviceAccount`).
 type: application
-version: 0.3.5
-appVersion: "0.3.5"
+version: 0.3.6
+appVersion: "0.3.6"
 home: https://curlix.io
 sources:
   - https://github.com/curlix-io/curlix
