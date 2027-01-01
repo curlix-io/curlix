@@ -51,3 +51,28 @@ listeners:
 		t.Errorf("invalid env: got %+v, want fail-closed wildcard", cols)
 	}
 }
+
+// Identical rule declared in both schemas dedupes to one; a later
+// env: entry conflicting with mask.columns still fails closed.
+func TestMaskColumnsDuplicateAndEnvConflict(t *testing.T) {
+	values, _, _, err := ParseConfigYAML([]byte(`
+mask:
+  columns: [{match: acct_no, entity: ACME_ACCOUNT_NUMBER}]
+masking:
+  columns: [{match: acct_no, entity: ACME_ACCOUNT_NUMBER}]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cols := parseMaskColumns(values["CURLIX_AGENT_MASK_COLUMNS"].value); len(cols) != 1 {
+		t.Fatalf("duplicate rule not deduped: %+v", cols)
+	}
+	if _, _, _, err := ParseConfigYAML([]byte(`
+mask:
+  columns: [{match: acct_no, entity: ACME_ACCOUNT_NUMBER}]
+env:
+  CURLIX_AGENT_MASK_COLUMNS: '[{"match":"other","entity":"CUSTOM"}]'
+`)); err == nil {
+		t.Fatal("conflicting env: entry must fail")
+	}
+}
