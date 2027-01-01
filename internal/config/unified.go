@@ -1242,9 +1242,9 @@ func parseNestedYAML(raw []byte) (map[string]sourcedValue, string, []string, err
 		}
 		if len(merged) > 0 {
 			b, _ := json.Marshal(merged)
-			if err := set("CURLIX_AGENT_MASK_COLUMNS", string(b), "mask.columns/masking.columns"); err != nil {
-				return nil, "", nil, err
-			}
+			// First writer of this key: set cannot conflict here
+			// (a later env: entry still can, and fails there).
+			_ = set("CURLIX_AGENT_MASK_COLUMNS", string(b), "mask.columns/masking.columns")
 		}
 	}
 	// Mask strategies (simple mask.rules + advanced masking.rules)
