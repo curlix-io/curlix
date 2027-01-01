@@ -28,6 +28,13 @@ func (e *Engine) WithStatementGate(gate *statementgate.Gate) *Engine {
 // includeStartup is true the untyped StartupMessage frame is forwarded
 // first (verbatim-auth path); the injection path has already consumed it.
 func (e *Engine) gatedClientToServer(ctx context.Context, cr *bufio.Reader, upstream io.Writer, recorder wire.Recorder, includeStartup bool) error {
+	return e.gatedClientToServerClient(ctx, cr, nil, upstream, recorder, includeStartup)
+}
+
+// gatedClientToServerClient is gatedClientToServer with the client
+// connection available so a strict-mode lineage rejection can be
+// reported as a clean ErrorResponse instead of a dropped session.
+func (e *Engine) gatedClientToServerClient(ctx context.Context, cr *bufio.Reader, client io.Writer, upstream io.Writer, recorder wire.Recorder, includeStartup bool) error {
 	if includeStartup {
 		var hdr [4]byte
 		if _, err := io.ReadFull(cr, hdr[:]); err != nil {
@@ -64,9 +71,18 @@ func (e *Engine) gatedClientToServer(ctx context.Context, cr *bufio.Reader, upst
 		}
 		recorder.RecordInput(5 + len(payload))
 		if stmt, ok := clientStatement(hdr[0], payload); ok {
-			if err := e.gate.Check(ctx, "postgres", stmt); err != nil {
-				wire.RecordDenied(recorder, "statement_gate")
-				return err
+			if e.strictMasking && derivedSensitiveStatement(stmt) {
+				wire.RecordDenied(recorder, "strict_lineage")
+				if client != nil {
+					_ = writeClientError(client, "0A000", "curlix: strict masking cannot redact a result derived from a sensitive column; select the column directly")
+				}
+				return fmt.Errorf("postgres: strict masking rejects statement derived from a sensitive column")
+			}
+			if e.gate != nil {
+				if err := e.gate.Check(ctx, "postgres", stmt); err != nil {
+					wire.RecordDenied(recorder, "statement_gate")
+					return err
+				}
 			}
 		}
 		if _, err := upstream.Write(hdr[:]); err != nil {

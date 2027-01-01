@@ -101,3 +101,27 @@ func TestLocalMaskText(t *testing.T) {
 		t.Fatalf("entity narrowing must keep unlisted entities: %q", got)
 	}
 }
+
+// Name-classified columns redact whole-cell whatever the value
+// format: invalid-format and alt-format SSNs leak through patterns.
+func TestLocalNameClassifiedColumn(t *testing.T) {
+	l := NewLocal(LocalConfig{Entities: []string{"EMAIL_ADDRESS", "US_SSN", "CREDIT_CARD"}})
+	for _, tc := range []struct{ col, val, want string }{
+		{"ssn", "999-99-9999", "[REDACTED:US_SSN]"},
+		{"ssn_alt", "123 45 6789", "[REDACTED:US_SSN]"},
+		{"ssn_alt", "234567890", "[REDACTED:US_SSN]"},
+		{"email", "not-an-email", "[REDACTED:EMAIL_ADDRESS]"},
+		{"card", "4111", "[REDACTED:CREDIT_CARD]"},
+		{"name", "Maya Patel", "Maya Patel"},
+	} {
+		row, err := l.MaskRow(context.Background(),
+			[]Column{{Name: tc.col, Path: tc.col, Text: true, FreeText: true}},
+			[][]byte{[]byte(tc.val)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(row[0]) != tc.want {
+			t.Errorf("%s=%q: got %q want %q", tc.col, tc.val, row[0], tc.want)
+		}
+	}
+}
