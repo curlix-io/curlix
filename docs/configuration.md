@@ -76,7 +76,7 @@ mask:
     - {match: "*.member_id", entity: MEMBER_ID}
     - {match: "regex:col_[0-9]+", entity: CUSTOM}
     - {match: "notes", entity: CUSTOM, derived: allow}
-  rules:   # optional per-entity strategy (default [REDACTED:<entity>])
+  rules:   # optional per-entity strategy (default label, e.g. [EMAIL]/[SSN])
     - {entity: ACME_ACCOUNT_NUMBER, strategy: partial, keep_last: 4}
 ```
 
@@ -240,6 +240,34 @@ table. Unknown entity names and a type in both `entities` and
 `CURLIX_AGENT_MASK_NER_ENABLED`, `CURLIX_AGENT_MASK_NER_MODELS_DIR`,
 `CURLIX_AGENT_MASK_NER_THREADS`.
 
+### Masked labels
+
+A redacted value renders as a short label. Entity names in config
+and APIs are unchanged; only the rendered label is simplified:
+
+| Entity | Label | Entity | Label |
+|---|---|---|---|
+| `EMAIL_ADDRESS` | `[EMAIL]` | `DATE_TIME` | `[DATE]` |
+| `US_SSN` | `[SSN]` | `DATE_OF_BIRTH` / `DOB` | `[DOB]` |
+| `US_ITIN` | `[ITIN]` | `URL` | `[URL]` |
+| `PHONE_NUMBER` | `[PHONE]` | `IP_ADDRESS` | `[IP]` |
+| `CREDIT_CARD` | `[CREDIT_CARD]` | `MAC_ADDRESS` | `[MAC]` |
+| `PERSON` | `[NAME]` | `IBAN_CODE` | `[IBAN]` |
+| `LOCATION` | `[LOCATION]` | `ORGANIZATION` | `[ORG]` |
+| `SALARY` | `[SALARY]` | | |
+
+A known entity with no label above renders `[MASKED]` until a
+label is decided for it. A customer-defined entity (for example a
+`mask.columns` entity such as `ACME_ACCOUNT_NUMBER`) renders its
+sanitized name (`[ACME_ACCOUNT_NUMBER]`): uppercase, `A-Z0-9_`
+only, separators collapsed, length capped, empty becomes
+`[MASKED]`. A masked column or field with no entity label uses
+its normalized column name (`tax_id` -> `[TAX_ID]`; a recognized
+column such as `email_address` -> `[EMAIL]`). Stored audit
+records keep their original strings; detection of an
+already-masked value accepts both the old `[REDACTED:X]` form and
+the new `[X]` form during the transition.
+
 Modes: `strict` (default) fails closed — unknown lineage or a
 masker failure withholds the result. `best-effort` and `off` are
 explicit escape hatches that weaken masking.
@@ -268,7 +296,7 @@ mask:
 
 | Strategy | Options | Example (`123-45-6789`) |
 |---|---|---|
-| `redact` (default) | — | `[REDACTED:US_SSN]` |
+| `redact` (default) | — | `[SSN]` |
 | `partial` | `keep_last` 0–64 (default 4), `mask_char` (default `*`) | `*******6789` |
 | `hash` | `salt` secret ref `{env:}`/`{file:}` (optional) | `sha256:<64 hex>` |
 | `mask` | `mask_char` single character (default `*`) | `***********` |

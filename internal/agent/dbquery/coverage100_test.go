@@ -547,7 +547,7 @@ func TestCoverage100UnknownPlanCases(t *testing.T) {
 			"rows": []any{
 				"not-a-row",
 				[]any{nil, map[string]any{"a": "secret"}},
-				[]any{"[REDACTED]", "plain", "extra"},
+				[]any{"[MASKED]", "plain", "extra"},
 				[]any{"a@example.com", []map[string]any{{"a": "secret"}}},
 			},
 		},
@@ -566,7 +566,7 @@ func TestCoverage100UnknownPlanCases(t *testing.T) {
 	for i := 0; i < 14; i++ {
 		deep = map[string]any{"x": deep}
 	}
-	a := &planApplier{entityTokens: map[string]bool{"[iban]": true, "[date]": true}}
+	a := &planApplier{entityTokens: map[string]bool{"[IBAN]": true, "[DATE]": true}}
 	masked, cells := a.maskUnknownValue(deep)
 	if cells == 0 {
 		t.Fatal("deep container must mask")

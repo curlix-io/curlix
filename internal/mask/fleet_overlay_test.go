@@ -16,11 +16,11 @@ func TestFleetOverlayAddsMaskEntitiesLive(t *testing.T) {
 		t.Fatalf("US_SSN not enabled locally, must pass: %q", got)
 	}
 	fleet.SetApplied(fleet.Effective{MaskEntities: []string{"US_SSN", "PERSON"}}, "v1")
-	if got := localRow(t, l, "ssn 123-45-6789"); !strings.Contains(got, "[REDACTED:US_SSN]") {
+	if got := localRow(t, l, "ssn 123-45-6789"); !strings.Contains(got, "[SSN]") {
 		t.Fatalf("fleet US_SSN not applied live: %q", got)
 	}
 	// Local entities keep masking (union, never removed).
-	if got := localRow(t, l, "mail ada@example.com"); !strings.Contains(got, "[REDACTED:EMAIL_ADDRESS]") {
+	if got := localRow(t, l, "mail ada@example.com"); !strings.Contains(got, "[EMAIL]") {
 		t.Fatalf("local EMAIL_ADDRESS lost: %q", got)
 	}
 	// NER entities enabled via fleet run the bundled detector path.

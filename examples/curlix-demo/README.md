@@ -43,8 +43,8 @@ Curlix one-command demo — asserted output
 DB: real dbquery.Execute + strict MaskingPlan (plan supplied by demo, not control plane)
 HTTP: product agent.httpListeners (curlix agent) mask/block/hold
 
-PASS 1. DB alias masking: email AS contact / ssn AS tax_id -> [REDACTED], full_name visible, raw absent
-PASS 2. DB transform masking: upper(email) / substring(ssn) / base64(email) -> [REDACTED] whole-cell
+PASS 1. DB alias masking: email AS contact / ssn AS tax_id -> [MASKED], full_name visible, raw absent
+PASS 2. DB transform masking: upper(email) / substring(ssn) / base64(email) -> [MASKED] whole-cell
 PASS 3. DB SELECT * fail-closed: strict unknown-lineage plan errors before execution, no rows
 PASS 4. DB control: unclassified full_name/city returned unchanged
 PASS 5. HTTP mask (product listener): GET /customers -> email/ssn/phone redacted, name visible

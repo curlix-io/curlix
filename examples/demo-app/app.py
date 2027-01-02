@@ -26,7 +26,7 @@ QUERY = (
     "FROM customers ORDER BY id LIMIT 3;"
 )
 RAW_MARKERS = ("@example.com", "123-45-6789", "234-56-7890", "345-67-8901")
-MASK_MARKERS = ("[email]", "[ssn]", "REDACTED", "<EMAIL_ADDRESS>", "<US_SSN>")
+MASK_MARKERS = ("[EMAIL]", "[SSN]", "[MASKED]", "[email]", "[ssn]", "REDACTED", "<EMAIL_ADDRESS>", "<US_SSN>")
 
 
 def run_query(host: str, port: str) -> str:

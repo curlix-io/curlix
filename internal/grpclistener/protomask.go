@@ -138,7 +138,7 @@ func (m *protoMasker) maskField(fieldNum, wireType int, tagBytes, value, raw []b
 		m.changed++
 		switch wireType {
 		case 2:
-			return encodeLengthDelimited(tagBytes, []byte("[REDACTED]")), true, nil
+			return encodeLengthDelimited(tagBytes, []byte("[MASKED]")), true, nil
 		case 0:
 			return append(append([]byte{}, tagBytes...), 0), true, nil
 		case 1:
@@ -158,7 +158,7 @@ func (m *protoMasker) maskField(fieldNum, wireType int, tagBytes, value, raw []b
 		if err != nil {
 			// Detector unavailable: redact rather than leak.
 			m.changed++
-			return encodeLengthDelimited(tagBytes, []byte("[REDACTED]")), true, nil
+			return encodeLengthDelimited(tagBytes, []byte("[MASKED]")), true, nil
 		}
 		if masked == string(value) {
 			return nil, false, nil

@@ -15,8 +15,8 @@ func TestStrategyApply(t *testing.T) {
 		value string
 		want  string
 	}{
-		{"redact default", Strategy{}, "ada@example.com", "[REDACTED:EMAIL_ADDRESS]"},
-		{"redact explicit", Strategy{Kind: "redact"}, "ada@example.com", "[REDACTED:EMAIL_ADDRESS]"},
+		{"redact default", Strategy{}, "ada@example.com", "[EMAIL]"},
+		{"redact explicit", Strategy{Kind: "redact"}, "ada@example.com", "[EMAIL]"},
 		{"partial default keep 4", Strategy{Kind: "partial"}, "123-45-6789", "*******6789"},
 		{"partial keep 2", Strategy{Kind: "partial", KeepLast: intPtr(2)}, "123-45-6789", "*********89"},
 		{"partial keep 0", Strategy{Kind: "partial", KeepLast: intPtr(0)}, "secret", "******"},
@@ -149,7 +149,7 @@ func TestValidateAnonymizers(t *testing.T) {
 	}
 	// Malformed strategy op in the engine redacts, never passes raw.
 	got := applyAnonymizerOp(bad[0], "US_SSN", "123-45-6789")
-	if got != "[REDACTED:US_SSN]" {
+	if got != "[SSN]" {
 		t.Errorf("malformed op got %q, want redacted", got)
 	}
 }
@@ -179,21 +179,34 @@ func TestRemoteStrategyAppliedLocally(t *testing.T) {
 // redact strategy round-trips through its anonymizer op form.
 func TestStrategyRedactDefaultEntityAndOp(t *testing.T) {
 	for _, entity := range []string{"", "DEFAULT", " default "} {
-		if got := (Strategy{Kind: "redact"}).Apply(entity, "ada@example.com"); got != "[REDACTED]" {
-			t.Errorf("Apply(%q) = %q, want [REDACTED]", entity, got)
+		if got := (Strategy{Kind: "redact"}).Apply(entity, "ada@example.com"); got != "[MASKED]" {
+			t.Errorf("Apply(%q) = %q, want [MASKED]", entity, got)
 		}
 	}
 	op := Strategy{Kind: "redact"}.AnonymizerOp("US_SSN")
-	if op["type"] != "replace" || op["new_value"] != "[REDACTED:US_SSN]" {
+	if op["type"] != "replace" || op["new_value"] != "[SSN]" {
 		t.Fatalf("redact op = %v", op)
 	}
 	anonymizers := map[string]any{"US_SSN": op}
-	if got := applyAnonymizerOp(anonymizers, "US_SSN", "123-45-6789"); got != "[REDACTED:US_SSN]" {
+	if got := applyAnonymizerOp(anonymizers, "US_SSN", "123-45-6789"); got != "[SSN]" {
 		t.Errorf("applyAnonymizerOp(redact op) = %q", got)
 	}
 	// A marked replace op without new_value still redacts.
+	// Transition: an old-format new_value renders the new label.
+	old := map[string]any{"US_SSN": map[string]any{"type": "replace", "new_value": "[REDACTED:US_SSN]"}}
+	if got := applyAnonymizerOp(old, "US_SSN", "123-45-6789"); got != "[SSN]" {
+		t.Errorf("applyAnonymizerOp(old new_value) = %q, want [SSN]", got)
+	}
+	oldMarked := map[string]any{"US_SSN": map[string]any{"type": "replace", "curlix_strategy": true, "new_value": "[REDACTED:US_SSN]"}}
+	if got := applyAnonymizerOp(oldMarked, "US_SSN", "123-45-6789"); got != "[SSN]" {
+		t.Errorf("applyAnonymizerOp(old marked new_value) = %q, want [SSN]", got)
+	}
+	custom := map[string]any{"US_SSN": map[string]any{"type": "replace", "curlix_strategy": true, "new_value": "XXX"}}
+	if got := applyAnonymizerOp(custom, "US_SSN", "123-45-6789"); got != "XXX" {
+		t.Errorf("applyAnonymizerOp(custom new_value) = %q, want XXX", got)
+	}
 	bare := map[string]any{"US_SSN": map[string]any{"type": "replace", "curlix_strategy": true}}
-	if got := applyAnonymizerOp(bare, "US_SSN", "123-45-6789"); got != "[REDACTED:US_SSN]" {
+	if got := applyAnonymizerOp(bare, "US_SSN", "123-45-6789"); got != "[SSN]" {
 		t.Errorf("applyAnonymizerOp(bare replace) = %q, want redacted", got)
 	}
 }

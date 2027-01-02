@@ -52,7 +52,7 @@ listeners:
 	if anon["CREDIT_CARD"]["type"] != "mask_all" || anon["CREDIT_CARD"]["mask_char"] != "#" {
 		t.Errorf("card op = %v", anon["CREDIT_CARD"])
 	}
-	if anon["PHONE_NUMBER"]["new_value"] != "[REDACTED:PHONE_NUMBER]" {
+	if anon["PHONE_NUMBER"]["new_value"] != "[PHONE]" {
 		t.Errorf("phone op = %v", anon["PHONE_NUMBER"])
 	}
 	entities := values["CURLIX_AGENT_MASK_ENTITIES"].value

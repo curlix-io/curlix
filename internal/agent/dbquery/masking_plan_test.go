@@ -28,7 +28,7 @@ func TestMaskingPlan_AliasOutputMaskedWholeCell(t *testing.T) {
 	})
 	stats := applyMaskingPlan(plan, result)
 	rows := result["results"].(map[string]any)["data"].([]map[string]any)
-	if rows[0]["s"] != "[REDACTED:SALARY]" || rows[1]["S"] != "[REDACTED:SALARY]" {
+	if rows[0]["s"] != "[SALARY]" || rows[1]["S"] != "[SALARY]" {
 		t.Fatalf("alias not masked whole-cell: %v", rows)
 	}
 	if rows[0]["name"] != "Ada" || rows[2]["s"] != nil {
@@ -53,7 +53,7 @@ func TestMaskingPlan_TransformOutputsMaskedWhole(t *testing.T) {
 	result := planResult([]map[string]any{{"ssn_tail": "6789", "email_b64": "YWRhQGV4YW1wbGUuY29t", "id": "7"}})
 	stats := applyMaskingPlan(plan, result)
 	row := result["results"].(map[string]any)["data"].([]map[string]any)[0]
-	if row["ssn_tail"] != "[REDACTED]" || row["email_b64"] != "[REDACTED]" || row["id"] != "7" {
+	if row["ssn_tail"] != "[MASKED]" || row["email_b64"] != "[MASKED]" || row["id"] != "7" {
 		t.Fatalf("transform output not masked whole: %v", row)
 	}
 	if stats.OutputsMasked != 2 || stats.CellsMasked != 2 {
@@ -65,7 +65,7 @@ func TestMaskingPlan_MongoRenameAndPath(t *testing.T) {
 	plan := &MaskingPlan{
 		Version: 1, Strict: true,
 		Outputs: []MaskingOutput{{Name: "pay", Source: "salary"}},
-		Paths:   []MaskingPath{{Path: "profile.contact.email", Source: "email", Token: "[REDACTED:EMAIL]"}},
+		Paths:   []MaskingPath{{Path: "profile.contact.email", Source: "email", Token: "[EMAIL]"}},
 	}
 	result := planResult([]map[string]any{{
 		"pay":     185000,
@@ -75,10 +75,10 @@ func TestMaskingPlan_MongoRenameAndPath(t *testing.T) {
 	stats := applyMaskingPlan(plan, result)
 	doc := result["results"].(map[string]any)["data"].([]map[string]any)[0]
 	contact := doc["profile"].(map[string]any)["contact"].(map[string]any)
-	if doc["pay"] != "[REDACTED]" || contact["email"] != "[REDACTED:EMAIL]" || contact["city"] != "Springfield" {
+	if doc["pay"] != "[MASKED]" || contact["email"] != "[EMAIL]" || contact["city"] != "Springfield" {
 		t.Fatalf("mongo rename/path not masked: %v", doc)
 	}
-	if doc["tags"].([]any)[0].(map[string]any)["pay"] != "[REDACTED]" {
+	if doc["tags"].([]any)[0].(map[string]any)["pay"] != "[MASKED]" {
 		t.Fatalf("nested renamed field not masked: %v", doc["tags"])
 	}
 	if stats.OutputsMasked != 2 || stats.CellsMasked != 3 {
@@ -93,7 +93,7 @@ func TestMaskingPlan_NestedJSONStringCell(t *testing.T) {
 	})
 	stats := applyMaskingPlan(plan, result)
 	row := result["results"].(map[string]any)["data"].([]map[string]any)[0]
-	if strings.Contains(row["payload"].(string), "185000") || !strings.Contains(row["payload"].(string), "[REDACTED]") {
+	if strings.Contains(row["payload"].(string), "185000") || !strings.Contains(row["payload"].(string), "[MASKED]") {
 		t.Fatalf("nested JSON cell leaked: %v", row["payload"])
 	}
 	if row["note"] != `{"team":"eng"}` {
@@ -169,7 +169,7 @@ func TestMaskingPlan_UnknownContainerAndFreeText(t *testing.T) {
 		t.Fatalf("control changed: %v", rows[0])
 	}
 	notes, _ := rows[0]["notes"].(string)
-	for _, token := range []string{"[name]", "[salary]", "[date]", "[iban]", "[address]"} {
+	for _, token := range []string{"[NAME]", "[SALARY]", "[DATE]", "[IBAN]", "[ADDRESS]"} {
 		if !strings.Contains(notes, token) {
 			t.Fatalf("notes missing %s: %q", token, notes)
 		}
@@ -193,7 +193,7 @@ func TestMaskingPlan_UnknownScalarControlsAndTabular(t *testing.T) {
 	applyMaskingPlan(plan, result)
 	data := result["results"].(map[string]any)["data"].(map[string]any)
 	row := data["rows"].([]any)[0].([]any)
-	if row[0] != "Springfield" || row[1] != 185000 || row[2] != "[name]" {
+	if row[0] != "Springfield" || row[1] != 185000 || row[2] != "[NAME]" {
 		t.Fatalf("tabular unknown handling wrong: %v", row)
 	}
 }

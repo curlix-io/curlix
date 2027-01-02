@@ -157,7 +157,7 @@ func TestMaskTextDummyCredentialForms(t *testing.T) {
 			t.Fatalf("MaskText mangled ordinary text %q -> %q", line, out)
 		}
 	}
-	for _, line := range []string{"api_key=[redacted]", "api_key=<redacted>", "api_key=***redacted***"} {
+	for _, line := range []string{"api_key=[redacted]", "api_key=<redacted>", "api_key=***redacted***", "api_key=[MASKED]", "api_key=[REDACTED:API_KEY]"} {
 		if out := MaskText(line); out != "api_key="+Redacted {
 			t.Fatalf("double masking left fragments %q -> %q", line, out)
 		}

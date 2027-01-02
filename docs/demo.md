@@ -30,7 +30,7 @@ on loopback for your own queries:
 psql "postgres://demo:demo@127.0.0.1:25433/appdb"
 SELECT full_name AS person, email AS contact, ssn AS tax_id, city
   FROM customers ORDER BY id LIMIT 3;
--- Maya Patel | [email] | [ssn] | Austin   (marker rendering may vary)
+-- Maya Patel | [EMAIL] | [SSN] | Austin   (marker rendering may vary)
 ```
 
 Full walkthrough, expected output, and teardown:

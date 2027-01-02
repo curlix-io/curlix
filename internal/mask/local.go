@@ -571,7 +571,7 @@ func (l *Local) MaskRow(_ context.Context, cols []Column, row [][]byte) ([][]byt
 				} else {
 					// No strategy configured for this (often
 					// customer-defined) entity: typed
-					// placeholder, not bare [REDACTED], so
+					// placeholder, not bare [MASKED], so
 					// the label survives.
 					row[i] = []byte(redactToken(cl.Entity))
 				}

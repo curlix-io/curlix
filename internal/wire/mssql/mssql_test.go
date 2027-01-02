@@ -91,7 +91,7 @@ func TestMaskResponse(t *testing.T) {
 	if strings.Contains(decodeUCS2(out), "jane@example.com") || bytes.Contains(out, []byte("jane@example.com")) {
 		t.Fatal("email must be masked")
 	}
-	if !strings.Contains(decodeUCS2(out), "REDACTED") {
+	if !strings.Contains(decodeUCS2(out), "[EMAIL]") {
 		t.Fatalf("expected redaction placeholder in %q", decodeUCS2(out))
 	}
 	if _, err := MaskResponse(context.Background(), []byte{0xD1, 0x01}, masker); err == nil {

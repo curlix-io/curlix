@@ -17,7 +17,7 @@ func TestFleetStrategyExplicitLocalWins(t *testing.T) {
 		Anonymizers: map[string]any{"EMAIL_ADDRESS": Strategy{Kind: "redact"}.AnonymizerOp("EMAIL_ADDRESS")},
 	})
 	got := localRow(t, l, "mail ada@example.com ssn 123-45-6789")
-	if !strings.Contains(got, "[REDACTED:EMAIL_ADDRESS]") {
+	if !strings.Contains(got, "[EMAIL]") {
 		t.Fatalf("explicit local redact weakened: %q", got)
 	}
 	if !strings.Contains(got, "sha256:") {
@@ -68,7 +68,7 @@ func TestFleetMandatoryColumnPathAndNull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(out[0]) != "[REDACTED]" || out[1] != nil || string(out[2]) != "x" {
+	if string(out[0]) != "[MASKED]" || out[1] != nil || string(out[2]) != "x" {
 		t.Fatalf("mandatory path/null = %q %v %q", out[0], out[1], out[2])
 	}
 }

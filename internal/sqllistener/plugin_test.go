@@ -61,7 +61,7 @@ func TestPluginSafetyRuleAndMaskOnSQLListener(t *testing.T) {
 	// token are byte-identical to the no-plugin path.
 	s, up := newPluginServer(t, chConfig(), body, true)
 	rec := do(t, s, chReq("POST", "/", "SELECT ssn FROM users WHERE id = 1 FORMAT JSON"))
-	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "[REDACTED:ssn]") ||
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "[SSN]") ||
 		!strings.Contains(rec.Body.String(), `"name":"ssn"`) {
 		t.Fatalf("plugin mask must not run here: %d %s", rec.Code, rec.Body)
 	}

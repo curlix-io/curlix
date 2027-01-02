@@ -61,8 +61,8 @@ func TestLocalCustomerColumn(t *testing.T) {
 		Columns:  []ColumnRule{{Match: "*.acct_no", Entity: "ACME_ACCOUNT_NUMBER"}},
 	})
 	for _, tc := range []struct{ col, val, want string }{
-		{"acct_no", "ACME-123", "[REDACTED:ACME_ACCOUNT_NUMBER]"},
-		{"api_key", "sk-live-123", "[REDACTED:SECRET]"},
+		{"acct_no", "ACME-123", "[ACME_ACCOUNT_NUMBER]"},
+		{"api_key", "sk-live-123", "[MASKED]"},
 		{"name", "Maya Patel", "Maya Patel"},
 	} {
 		row, err := l.MaskRow(context.Background(),

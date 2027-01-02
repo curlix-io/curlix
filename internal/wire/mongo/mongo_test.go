@@ -659,7 +659,7 @@ func TestBSONMasker_BulkWritePreservesIdxAndMasksResultText(t *testing.T) {
 	if bytes.Contains(out, []byte("private failure detail")) {
 		t.Fatal("bulkWrite error text was not masked")
 	}
-	if !bytes.Contains(out, []byte("[redacted]")) {
+	if !bytes.Contains(out, []byte("[MASKED]")) {
 		t.Fatal("masked bulkWrite error text missing")
 	}
 }

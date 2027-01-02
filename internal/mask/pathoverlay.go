@@ -137,7 +137,7 @@ func (p *PathOverlay) applyProfile(l label.Label, col Column, value []byte) ([]b
 		if !validPartialMaskOptions(l.PartialMaskOptions) {
 			// A malformed control-plane rule must never weaken masking by passing the
 			// original value through. Fall back to full redaction instead.
-			return []byte("[redacted]"), true
+			return []byte("[MASKED]"), true
 		}
 		opts := l.PartialMaskOptions
 		return partialMaskWithOptions(value, opts.KeepChars, opts.MaskChar[0], opts.KeepFrom), true
@@ -174,7 +174,7 @@ func isConfirmed(s label.Source) bool {
 
 // typeValidPlaceholder maps a TypeKind to a replacement value that parses under every driver's
 // decoder for that type, per docs/PATH_LABEL_IDENTITY_GAPS_DESIGN.md's Gap B — substituting the
-// string "[redacted]" into a typed wire slot corrupts the client's type decoder rather than just
+// string "[MASKED]" into a typed wire slot corrupts the client's type decoder rather than just
 // masking the value, so a confirmed label's redaction on a typed column needs a type-valid value
 // instead. Only consulted for FreeText==false columns with a non-zero TypeKind (see MaskRow); a
 // TypeKind this map has no entry for (a future addition to the enum without a placeholder yet)
@@ -244,7 +244,7 @@ func profileAction(profile string, freeText bool, kind TypeKind) (labelAction, s
 		case "partial_mask":
 			return actionPartial, ""
 		default:
-			return actionToken, "[redacted]"
+			return actionToken, "[MASKED]"
 		}
 	}
 	if profile == "do_not_mask" {

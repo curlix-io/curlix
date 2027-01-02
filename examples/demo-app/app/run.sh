@@ -49,7 +49,7 @@ while :; do
     case "$out" in
       *'@example.com'*|*'123-45-6789'*|*'234-56-7890'*|*'345-67-8901'*)
         echo "sample-app: waiting for masking on the Curlix path..." ;;
-      *'[email]'*|*'[ssn]'*|*REDACTED*|*'<EMAIL_ADDRESS>'*|*'<US_SSN>'*)
+      *'[EMAIL]'*|*'[SSN]'*|*'[MASKED]'*|*'[email]'*|*'[ssn]'*|*REDACTED*|*'<EMAIL_ADDRESS>'*|*'<US_SSN>'*)
         curlix_out="$out"
         break
         ;;

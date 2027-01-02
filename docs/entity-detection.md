@@ -23,7 +23,7 @@ pattern recognizers:
 
 ```text
 Dr. Jane Smith lives in Springfield and works at Acme Inc
-→ Dr. [REDACTED:PERSON] lives in [REDACTED:LOCATION] and works at [REDACTED:ORGANIZATION]
+→ Dr. [NAME] lives in [LOCATION] and works at [ORG]
 ```
 
 Detection returns labels only (entity type, offsets, score); the

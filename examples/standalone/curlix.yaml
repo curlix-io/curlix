@@ -25,7 +25,7 @@ masking:
 #   api_key: {env: CURLIX_ANALYZER_API_KEY}
 #   actions: {high: require_approval, medium: warn, low: allow}
 env:
-  CURLIX_AGENT_PII_OVERLAY: '{"email":"[REDACTED:EMAIL]"}'
+  CURLIX_AGENT_PII_OVERLAY: '{"email":"[EMAIL]"}'
 # Optional local admin surface + audit knobs (docs/configuration.md):
 # admin:
 #   listen: 127.0.0.1:18092 # loopback default; non-loopback needs token: {env: ...}

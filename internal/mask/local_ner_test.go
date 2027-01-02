@@ -20,7 +20,7 @@ func TestLocalEmbeddedNERMasking(t *testing.T) {
 			t.Errorf("leaked %q in %q", leak, out)
 		}
 	}
-	for _, want := range []string{"[REDACTED:PERSON]", "[REDACTED:LOCATION]", "[REDACTED:ORGANIZATION]"} {
+	for _, want := range []string{"[NAME]", "[LOCATION]", "[ORG]"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in %q", want, out)
 		}
@@ -82,7 +82,7 @@ func TestLocalNERFailClosedAndCustomDetector(t *testing.T) {
 		{Entity: ner.Person, Start: 5, End: 999, Score: 0.99},
 	}}})
 	out, err = l.MaskText("Jane went home")
-	if err != nil || !strings.HasPrefix(out, "[REDACTED:PERSON]") || strings.Contains(out, "Jane") {
+	if err != nil || !strings.HasPrefix(out, "[NAME]") || strings.Contains(out, "Jane") {
 		t.Fatalf("custom detector: %q %v", out, err)
 	}
 }

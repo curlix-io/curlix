@@ -28,7 +28,7 @@ func TestPathOverlay_MatchesByPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(out[0]) != "[redacted]" {
+	if string(out[0]) != "[MASKED]" {
 		t.Fatalf("expected path-scoped redaction, got %q", out[0])
 	}
 }
@@ -54,7 +54,7 @@ func TestPathOverlay_FallsBackToBareKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(out[0]) != "[redacted]" {
+	if string(out[0]) != "[MASKED]" {
 		t.Fatalf("expected bare-key fallback redaction, got %q", out[0])
 	}
 }
@@ -169,7 +169,7 @@ func TestPathOverlay_RecordsAnalyzedAndMaskedOnRedact(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(out[0]) != "[redacted]" {
+	if string(out[0]) != "[MASKED]" {
 		t.Fatalf("expected redaction, got %q", out[0])
 	}
 	if len(fake.analyzed) != 1 || fake.analyzed[0] != "postgres__primary|field_rule" {
@@ -229,7 +229,7 @@ func TestPathOverlay_NilMetricsIsNoop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(out[0]) != "[redacted]" {
+	if string(out[0]) != "[MASKED]" {
 		t.Fatalf("expected redaction to still work with nil metrics, got %q", out[0])
 	}
 }
@@ -470,7 +470,7 @@ func TestPathOverlay_TypedColumnDoNotMask(t *testing.T) {
 // confirmed-label behavior. Regression-tested here via Overlay directly, since Overlay's own
 // MaskRow still consults only Text/FreeText, never TypeKind.
 func TestPathOverlay_ContentDetectorsUnaffectedByTypeKind(t *testing.T) {
-	o := NewOverlay(map[string]string{"date_of_birth": "[redacted]"})
+	o := NewOverlay(map[string]string{"date_of_birth": "[MASKED]"})
 	c := []Column{{Name: "date_of_birth", Text: true, FreeText: false, TypeKind: TypeKindDate}}
 	out, err := o.MaskRow(context.Background(), c, [][]byte{[]byte("1990-05-14")})
 	if err != nil {

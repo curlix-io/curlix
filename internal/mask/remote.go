@@ -129,7 +129,7 @@ type RemoteConfig struct {
 	Ignored []string
 	// Anonymizers is Presidio's /anonymize "anonymizers" object, keyed by entity type (or
 	// "DEFAULT"), letting each type get its own strategy (redact, partial mask, hash, ...). Nil
-	// falls back to a single DEFAULT replace-with-"[redacted]" rule.
+	// falls back to the default label map (DEFAULT "[MASKED]").
 	Anonymizers map[string]any
 	// AdHocRecognizers is Presidio's /analyze "ad_hoc_recognizers" array verbatim — pattern
 	// recognizers defined per-request rather than baked into the analyzer image, so an org can add
@@ -179,13 +179,13 @@ var defaultEntities = []string{
 }
 
 // defaultAnonymizer replaces any detected span with a typed placeholder naming the entity type
-// (e.g. "[REDACTED:EMAIL_ADDRESS]"), so a reader/agent can tell why a value was redacted
-// without seeing it. Unknown/custom entity types fall back to DEFAULT "[REDACTED]".
+// (e.g. "[EMAIL]"), so a reader/agent can tell why a value was redacted
+// without seeing it. Unknown/undecided entity types fall back to DEFAULT "[MASKED]".
 // RemoteConfig.Anonymizers overrides this wholesale when set.
 var defaultAnonymizer = func() map[string]any {
-	m := map[string]any{"DEFAULT": map[string]any{"type": "replace", "new_value": "[REDACTED]"}}
+	m := map[string]any{"DEFAULT": map[string]any{"type": "replace", "new_value": "[MASKED]"}}
 	for _, e := range KnownEntities() {
-		m[e] = map[string]any{"type": "replace", "new_value": "[REDACTED:" + e + "]"}
+		m[e] = map[string]any{"type": "replace", "new_value": Label(e)}
 	}
 	return m
 }()

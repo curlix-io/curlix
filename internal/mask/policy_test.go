@@ -44,7 +44,7 @@ func TestPolicyResolverConfirmedProfilesPrecedeDetector(t *testing.T) {
 		want    string
 	}{
 		{name: "do_not_mask preserves original", profile: "do_not_mask", want: "jane@example.com"},
-		{name: "full_redact", profile: "full_redact", want: "[redacted]"},
+		{name: "full_redact", profile: "full_redact", want: "[MASKED]"},
 		{name: "partial_mask", profile: "partial_mask", want: "************.com"},
 	}
 	for _, tc := range tests {
