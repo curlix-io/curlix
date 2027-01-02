@@ -1540,7 +1540,7 @@ func filterToolList(envelope map[string]any, cfg Config) {
 func (s *Server) maskValue(v any, key string, count *int) any {
 	if key != "" && s.fields[strings.ToLower(key)] {
 		*count++
-		return "[REDACTED:" + strings.ToLower(key) + "]"
+		return mask.ColumnLabel(key)
 	}
 	switch t := v.(type) {
 	case map[string]any:
@@ -1557,7 +1557,7 @@ func (s *Server) maskValue(v any, key string, count *int) any {
 		masked, err := s.masker.MaskText(t)
 		if err != nil {
 			*count++
-			return "[REDACTED]"
+			return "[MASKED]"
 		}
 		if masked != t {
 			*count++

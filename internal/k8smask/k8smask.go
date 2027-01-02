@@ -34,7 +34,7 @@ import (
 )
 
 // Redacted replaces every masked value.
-const Redacted = "***redacted***"
+const Redacted = "[MASKED]"
 
 // marshalJSON is a seam so tests can exercise MaskJSON's re-encoding-error
 // path, which a payload decoded from JSON cannot otherwise trigger.
@@ -266,9 +266,11 @@ var (
 	// plus the connection-string names Curlix masks, so a credential
 	// masked structurally does not leak in a log/describe line. Already-
 	// redacted markers are consumed whole (no stray "]" on a second pass).
-	assignment = regexp.MustCompile(`(?i)(["']?[A-Za-z0-9_.-]*(?:password|passwd|passphrase|pwd|secret|credential|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|token|authorization|auth[_-]?key|cookie|session[_-]?key|encryption[_-]?key|signing[_-]?key|cert[_-]?key|signature|dsn|database[_-]?url|connection[_-]?string|bearer)[A-Za-z0-9_.-]*["']?\]?\s*[:=]\s*)("[^"]*"|'[^']*'|\*\*\*redacted\*\*\*|\[redacted\]|\[REDACTED[^\]]*\]|<redacted>|[^\s,;\]}]+)`)
+	// Old-format typed labels from an earlier pass, normalized whole.
+	oldTypedLabel = regexp.MustCompile(`\[REDACTED(?::[^\]]*)?\]`)
+	assignment    = regexp.MustCompile(`(?i)(["']?[A-Za-z0-9_.-]*(?:password|passwd|passphrase|pwd|secret|credential|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|token|authorization|auth[_-]?key|cookie|session[_-]?key|encryption[_-]?key|signing[_-]?key|cert[_-]?key|signature|dsn|database[_-]?url|connection[_-]?string|bearer)[A-Za-z0-9_.-]*["']?\]?\s*[:=]\s*)("[^"]*"|'[^']*'|\*\*\*redacted\*\*\*|\[redacted\]|\[REDACTED[^\]]*\]|\[[A-Z][A-Z0-9_]*\]|<redacted>|[^\s,;\]}]+)`)
 	// Bare key=/pass=/auth= as whole names (not monkey=/author=).
-	bareAssignment = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_.-])(["']?(?:key|pass|auth)["']?\]?\s*[:=]\s*)("[^"]*"|'[^']*'|\*\*\*redacted\*\*\*|\[redacted\]|[^\s,;\]}]+)`)
+	bareAssignment = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_.-])(["']?(?:key|pass|auth)["']?\]?\s*[:=]\s*)("[^"]*"|'[^']*'|\*\*\*redacted\*\*\*|\[redacted\]|\[REDACTED[^\]]*\]|\[[A-Z][A-Z0-9_]*\]|<redacted>|[^\s,;\]}]+)`)
 	// password is hunter2 / api_key dummy-... (log prose, space form).
 	// The value must look credential-shaped (see maskProse) so ordinary
 	// text like "password policy" survives.
@@ -312,6 +314,8 @@ func MaskText(s string) string {
 	// consumed whole instead of leaving bracket fragments behind.
 	s = strings.ReplaceAll(s, "[redacted]", Redacted)
 	s = strings.ReplaceAll(s, "<redacted>", Redacted)
+	s = strings.ReplaceAll(s, "***redacted***", Redacted)
+	s = oldTypedLabel.ReplaceAllString(s, Redacted)
 	s = pemPrivateKey.ReplaceAllString(s, Redacted)
 	s = authHeader.ReplaceAllStringFunc(s, func(m string) string {
 		parts := authHeader.FindStringSubmatch(m)

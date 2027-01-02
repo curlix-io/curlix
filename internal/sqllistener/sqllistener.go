@@ -994,7 +994,7 @@ func (s *Server) maskSpannerChunk(chunk any, names []string) []string {
 		}
 		for i, cell := range row {
 			if i < len(names) && names[i] != "" && s.fields[strings.ToLower(names[i])] && cell != nil {
-				row[i] = "[REDACTED:" + strings.ToLower(names[i]) + "]"
+				row[i] = mask.ColumnLabel(names[i])
 			}
 		}
 	}
@@ -1005,7 +1005,7 @@ func (s *Server) maskSpannerChunk(chunk any, names []string) []string {
 // whole-value redacts object keys named in masking.fields.
 func (s *Server) maskValue(v any, key string) (any, error) {
 	if key != "" && s.fields[strings.ToLower(key)] && v != nil {
-		return "[REDACTED:" + strings.ToLower(key) + "]", nil
+		return mask.ColumnLabel(key), nil
 	}
 	switch t := v.(type) {
 	case map[string]any:
@@ -1097,7 +1097,7 @@ func (s *Server) maskCompactRows(doc map[string]any) {
 		}
 		for i, cell := range row {
 			if i < len(names) && names[i] != "" && s.fields[strings.ToLower(names[i])] && cell != nil {
-				row[i] = "[REDACTED:" + strings.ToLower(names[i]) + "]"
+				row[i] = mask.ColumnLabel(names[i])
 			}
 		}
 	}
@@ -1128,7 +1128,7 @@ func (s *Server) maskDelimited(body []byte, withNames, csvFormat bool) ([]byte, 
 	for ri := start; ri < len(rows); ri++ {
 		for ci, cell := range rows[ri] {
 			if ci < len(names) && s.fields[strings.ToLower(names[ci])] {
-				rows[ri][ci] = "[REDACTED:" + strings.ToLower(names[ci]) + "]"
+				rows[ri][ci] = mask.ColumnLabel(names[ci])
 				continue
 			}
 			masked, err := s.masker.MaskText(cell)

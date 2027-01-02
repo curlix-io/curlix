@@ -175,12 +175,12 @@ var secretPatterns = []struct {
 	re   *regexp.Regexp
 	repl string
 }{
-	{regexp.MustCompile(`(?is)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`), "[REDACTED:private-key]"},
-	{regexp.MustCompile(`(?i)\bbearer\s+\S+`), "Bearer [REDACTED]"},
-	{regexp.MustCompile(`(?i)\b(password|passwd|secret|token|api[_-]?key|authorization|cookie)\s*[:=]\s*\S+`), "$1=[REDACTED]"},
-	{regexp.MustCompile(`://[^/\s:@]+:[^/\s@]+@`), "://[REDACTED]@"},
-	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b`), "[REDACTED:jwt]"},
-	{regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`), "[REDACTED:access-key]"},
+	{regexp.MustCompile(`(?is)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----`), "[MASKED]"},
+	{regexp.MustCompile(`(?i)\bbearer\s+\S+`), "Bearer [MASKED]"},
+	{regexp.MustCompile(`(?i)\b(password|passwd|secret|token|api[_-]?key|authorization|cookie)\s*[:=]\s*\S+`), "$1=[MASKED]"},
+	{regexp.MustCompile(`://[^/\s:@]+:[^/\s@]+@`), "://[MASKED]@"},
+	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b`), "[MASKED]"},
+	{regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`), "[MASKED]"},
 }
 
 // Redact masks secret shapes and entity patterns in s and truncates
@@ -196,7 +196,7 @@ func Redact(s string, max int) string {
 	}
 	masked, err := maskText(out)
 	if err != nil {
-		return "[REDACTED]"
+		return "[MASKED]"
 	}
 	out = masked
 	if len(out) > max {

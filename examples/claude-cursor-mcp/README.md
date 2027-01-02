@@ -97,8 +97,8 @@ Rules that matter:
    ```text
    name  | contact
    ------+---------
-   Ada   | [email]
-   Grace | [email]
+   Ada   | [EMAIL]
+   Grace | [EMAIL]
    ```
 
 5. Example held write: `DELETE FROM customers WHERE id = 42;` returns

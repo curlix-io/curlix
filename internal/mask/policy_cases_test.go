@@ -71,7 +71,7 @@ func TestLocalReplacementOperators(t *testing.T) {
 	if got := mk(map[string]any{"type": "replace", "new_value": "<email>"}).replacement("EMAIL_ADDRESS", "a@b.c"); got != "<email>" {
 		t.Fatalf("replace %q", got)
 	}
-	if got := mk(map[string]any{"type": "replace"}).replacement("EMAIL_ADDRESS", "a@b.c"); got != "[REDACTED:EMAIL_ADDRESS]" {
+	if got := mk(map[string]any{"type": "replace"}).replacement("EMAIL_ADDRESS", "a@b.c"); got != "[EMAIL]" {
 		t.Fatalf("replace-no-value %q", got)
 	}
 	if got := mk(map[string]any{"type": "redact"}).replacement("EMAIL_ADDRESS", "a@b.c"); got != "" {
@@ -84,7 +84,7 @@ func TestLocalReplacementOperators(t *testing.T) {
 	if got := mk(map[string]any{"type": "mask"}).replacement("EMAIL_ADDRESS", "abcdefgh"); got == "abcdefgh" || len(got) == 0 {
 		t.Fatalf("mask %q", got)
 	}
-	if got := mk(map[string]any{"type": "bogus"}).replacement("EMAIL_ADDRESS", "a@b.c"); got != "[REDACTED:EMAIL_ADDRESS]" {
+	if got := mk(map[string]any{"type": "bogus"}).replacement("EMAIL_ADDRESS", "a@b.c"); got != "[EMAIL]" {
 		t.Fatalf("bogus %q", got)
 	}
 }
@@ -95,7 +95,7 @@ func TestLocalReplacementDefaultFallback(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 	l2 := NewLocal(LocalConfig{Anonymizers: map[string]any{"OTHER": map[string]any{"type": "redact"}}})
-	if got := l2.replacement("PHONE_NUMBER", "555"); got != "[REDACTED:PHONE_NUMBER]" {
+	if got := l2.replacement("PHONE_NUMBER", "555"); got != "[PHONE]" {
 		t.Fatalf("got %q", got)
 	}
 }

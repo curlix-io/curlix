@@ -81,11 +81,11 @@ func TestFleetFullLocalEnforcement(t *testing.T) {
 	if got[1] != "*****" {
 		t.Fatalf("column_name mask strategy = %q", got[1])
 	}
-	if got[2] != "[REDACTED]" || got[3] != "[REDACTED]" || got[4] != "[REDACTED]" {
+	if got[2] != "[MASKED]" || got[3] != "[MASKED]" || got[4] != "[MASKED]" {
 		t.Fatalf("mandatory columns = %q", got[2:])
 	}
 	// Bundle entity + NER enablement reach the detector.
-	if got := localRow(t, l, "iban DE89370400440532013000"); !strings.Contains(got, "[REDACTED:IBAN_CODE]") {
+	if got := localRow(t, l, "iban DE89370400440532013000"); !strings.Contains(got, "[IBAN]") {
 		t.Fatalf("bundle IBAN not masked: %q", got)
 	}
 }
@@ -97,7 +97,7 @@ func TestFleetIgnoredAllowListOnlyCentralAdded(t *testing.T) {
 	// US_SSN/CREDIT_CARD are central-added: suppressed.
 	l := NewLocal(LocalConfig{Entities: []string{"EMAIL_ADDRESS"}})
 	got := localRow(t, l, "mail ada@example.com ssn 123-45-6789 card 4111 1111 1111 1111")
-	if !strings.Contains(got, "[REDACTED:EMAIL_ADDRESS]") {
+	if !strings.Contains(got, "[EMAIL]") {
 		t.Fatalf("local floor suppressed by central ignore/allow: %q", got)
 	}
 	if !strings.Contains(got, "123-45-6789") || !strings.Contains(got, "4111 1111 1111 1111") {
@@ -115,7 +115,7 @@ func TestFleetGateMaskerTurnsOnWhenLocalOff(t *testing.T) {
 	}
 	applyCentral(t, `{"version":1,"mask_mode":"strict","mask_entities":["US_SSN"]}`)
 	got = rowOf(t, gate, textCols("note"), "ssn 123-45-6789 mail ada@example.com")
-	if !strings.Contains(got[0], "[REDACTED:US_SSN]") {
+	if !strings.Contains(got[0], "[SSN]") {
 		t.Fatalf("central strict did not turn masking on: %q", got[0])
 	}
 	if !strings.Contains(got[0], "ada@example.com") {
@@ -175,7 +175,7 @@ func TestFleetRemoteEnforcement(t *testing.T) {
 	if strings.Contains(got[0], "EMP-123456") {
 		t.Fatalf("remote recognizer span not masked: %q", got[0])
 	}
-	if got[1] != "[REDACTED]" {
+	if got[1] != "[MASKED]" {
 		t.Fatalf("mandatory column = %q", got[1])
 	}
 }

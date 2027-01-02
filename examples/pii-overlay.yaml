@@ -13,9 +13,9 @@
 # parameterized form can set keep_chars (1-128 Unicode characters), mask_char (one printable ASCII character), and
 # keep_from (start or end). Short values are always masked completely. Only this file form supports
 # partial-mask rules; the inline CURLIX_AGENT_PII_OVERLAY env var stays string-only.
-email: "[redacted]"
-ssn: "[redacted]"
-phone: "[redacted]"
+email: "[EMAIL]"
+ssn: "[SSN]"
+phone: "[PHONE]"
 credit_card:
   partial_mask:
     keep_chars: 4

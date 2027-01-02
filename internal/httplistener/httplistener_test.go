@@ -149,7 +149,7 @@ func TestReadMaskedAndIdentityInjected(t *testing.T) {
 			t.Fatalf("response leaked %q: %s", leak, raw)
 		}
 	}
-	if !strings.Contains(raw, "[REDACTED:EMAIL_ADDRESS]") || !strings.Contains(raw, "[REDACTED:ssn]") {
+	if !strings.Contains(raw, "[EMAIL]") || !strings.Contains(raw, "[SSN]") {
 		t.Fatalf("expected entity + field redactions: %s", raw)
 	}
 	if demo.lastAuth != "Bearer "+upstreamToken {

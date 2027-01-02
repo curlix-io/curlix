@@ -97,7 +97,7 @@ func covRows(rows []map[string]any) map[string]any {
 func covAliasRows() []map[string]any {
 	rows := make([]map[string]any, len(seedCustomers))
 	for i, c := range seedCustomers {
-		rows[i] = map[string]any{"full_name": c.FullName, "contact": "[REDACTED]", "tax_id": "[REDACTED]"}
+		rows[i] = map[string]any{"full_name": c.FullName, "contact": "[MASKED]", "tax_id": "[MASKED]"}
 	}
 	return rows
 }
@@ -105,7 +105,7 @@ func covAliasRows() []map[string]any {
 func covTransformResult() map[string]any {
 	rows := make([]map[string]any, len(seedCustomers))
 	for i := range seedCustomers {
-		rows[i] = map[string]any{"contact_upper": "[REDACTED]", "tax_tail": "[REDACTED]", "contact_b64": "[REDACTED]"}
+		rows[i] = map[string]any{"contact_upper": "[MASKED]", "tax_tail": "[MASKED]", "contact_b64": "[MASKED]"}
 	}
 	r := covRows(rows)
 	r["masking_stats"] = map[string]any{"plan_applied": true, "outputs_masked": 3}
@@ -347,7 +347,7 @@ func (l *covListener) handler() http.Handler {
 func covGoodListener() *covListener {
 	return &covListener{
 		healthStatus: 200, maskStatus: 200,
-		maskBody:     `{"customers":[{"full_name":"` + seedCustomers[0].FullName + `","email":"[REDACTED]"}]}`,
+		maskBody:     `{"customers":[{"full_name":"` + seedCustomers[0].FullName + `","email":"[MASKED]"}]}`,
 		deleteStatus: 403, deleteBody: `{"error":"blocked_by_safety_rules"}`,
 		exportStatus: 202, exportBody: `{"status":"pending_approval","approval_id":"a1"}`,
 	}

@@ -20,12 +20,12 @@ func localRow(t *testing.T, l *Local, value string) string {
 func TestLocalMasksDefaultEntitiesInProcess(t *testing.T) {
 	l := NewLocal(LocalConfig{})
 	cases := []struct{ in, want, gone string }{
-		{"mail ada@example.com now", "[REDACTED:EMAIL_ADDRESS]", "ada@example.com"},
-		{"ssn 123-45-6789", "[REDACTED:US_SSN]", "123-45-6789"},
-		{"card 4111 1111 1111 1111", "[REDACTED:CREDIT_CARD]", "4111"},
-		{"iban GB29NWBK60161331926819", "[REDACTED:IBAN_CODE]", "GB29"},
-		{"ip 10.0.0.7", "[REDACTED:IP_ADDRESS]", "10.0.0.7"},
-		{"call 415-555-0132", "[REDACTED:PHONE_NUMBER]", "415-555-0132"},
+		{"mail ada@example.com now", "[EMAIL]", "ada@example.com"},
+		{"ssn 123-45-6789", "[SSN]", "123-45-6789"},
+		{"card 4111 1111 1111 1111", "[CREDIT_CARD]", "4111"},
+		{"iban GB29NWBK60161331926819", "[IBAN]", "GB29"},
+		{"ip 10.0.0.7", "[IP]", "10.0.0.7"},
+		{"call 415-555-0132", "[PHONE]", "415-555-0132"},
 	}
 	for _, c := range cases {
 		got := localRow(t, l, c.in)
@@ -53,7 +53,7 @@ func TestLocalEntityOptOutAndAllowList(t *testing.T) {
 		t.Errorf("allow-listed value masked: %q", got)
 	}
 	l.ReplaceConfig(nil, []string{"US_SSN"}, 0)
-	if got := localRow(t, l, "ssn 123-45-6789"); !strings.Contains(got, "[REDACTED:US_SSN]") {
+	if got := localRow(t, l, "ssn 123-45-6789"); !strings.Contains(got, "[SSN]") {
 		t.Errorf("ReplaceConfig entities not applied: %q", got)
 	}
 }
@@ -107,11 +107,11 @@ func TestLocalMaskText(t *testing.T) {
 func TestLocalNameClassifiedColumn(t *testing.T) {
 	l := NewLocal(LocalConfig{Entities: []string{"EMAIL_ADDRESS", "US_SSN", "CREDIT_CARD"}})
 	for _, tc := range []struct{ col, val, want string }{
-		{"ssn", "999-99-9999", "[REDACTED:US_SSN]"},
-		{"ssn_alt", "123 45 6789", "[REDACTED:US_SSN]"},
-		{"ssn_alt", "234567890", "[REDACTED:US_SSN]"},
-		{"email", "not-an-email", "[REDACTED:EMAIL_ADDRESS]"},
-		{"card", "4111", "[REDACTED:CREDIT_CARD]"},
+		{"ssn", "999-99-9999", "[SSN]"},
+		{"ssn_alt", "123 45 6789", "[SSN]"},
+		{"ssn_alt", "234567890", "[SSN]"},
+		{"email", "not-an-email", "[EMAIL]"},
+		{"card", "4111", "[CREDIT_CARD]"},
 		{"name", "Maya Patel", "Maya Patel"},
 	} {
 		row, err := l.MaskRow(context.Background(),

@@ -93,7 +93,7 @@ func TestRedact(t *testing.T) {
 	old := maskText
 	maskText = func(string) (string, error) { return "", errors.New("boom") }
 	defer func() { maskText = old }()
-	if out := Redact("anything", 100); out != "[REDACTED]" {
+	if out := Redact("anything", 100); out != "[MASKED]" {
 		t.Fatal(out)
 	}
 }

@@ -191,7 +191,7 @@ func TestGRPCProxyReadMaskingAndAuth(t *testing.T) {
 		bytes.Contains(resp, []byte("topsecret")) {
 		t.Fatalf("response leaked PII: %q", resp)
 	}
-	if !bytes.Contains(resp, []byte("[REDACTED]")) {
+	if !bytes.Contains(resp, []byte("[MASKED]")) {
 		t.Fatalf("field 3 must be redacted: %q", resp)
 	}
 	upstream.mu.Lock()

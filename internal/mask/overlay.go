@@ -10,7 +10,7 @@ import (
 // (an explicit, non-empty opt-in) takes precedence, otherwise Token is used as a full-value
 // replacement — the original, and still default, behavior.
 type OverlayRule struct {
-	// Token is the full-value replacement string, e.g. "[redacted]".
+	// Token is the full-value replacement string, e.g. "[EMAIL]".
 	Token string
 	// Partial opts into partial masking instead of a full-value replacement.
 	Partial bool
@@ -30,7 +30,7 @@ type OverlayRule struct {
 // overlay source) can refresh it while sessions are in flight; reads are lock-free via an atomic
 // pointer.
 type Overlay struct {
-	// rules maps a lowercased column name to its rule (e.g. "email" -> full-replace "[redacted]").
+	// rules maps a lowercased column name to its rule (e.g. "email" -> full-replace "[EMAIL]").
 	rules atomic.Pointer[map[string]OverlayRule]
 }
 

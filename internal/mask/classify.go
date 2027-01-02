@@ -22,7 +22,7 @@ import (
 //     "regex:", a regular expression. entity is any label — a known
 //     entity (EMAIL_ADDRESS, US_SSN, …) or a customer-defined one
 //     (ACME_ACCOUNT_NUMBER); the replacement strategy comes from
-//     mask.rules for that entity, defaulting to [REDACTED:<entity>].
+//     mask.rules for that entity, defaulting to its label ([EMAIL], [SSN], …; see label.go).
 //     derived: block (default; strict mode rejects statements that
 //     derive output from the column) or allow (customer accepts
 //     derived output for this column — direct reads still mask).

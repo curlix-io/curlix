@@ -253,7 +253,7 @@ func assertDatabase(c *checker) error {
 		return err
 	}
 	for i, row := range rows {
-		if err := c.require(row["contact"] == "[REDACTED]" && row["tax_id"] == "[REDACTED]",
+		if err := c.require(row["contact"] == "[MASKED]" && row["tax_id"] == "[MASKED]",
 			"alias query row %d not masked: %v", i, row); err != nil {
 			return err
 		}
@@ -266,7 +266,7 @@ func assertDatabase(c *checker) error {
 		seedCustomers[0].Email, seedCustomers[0].SSN, seedCustomers[1].Email, seedCustomers[2].SSN); err != nil {
 		return err
 	}
-	c.pass("DB alias masking: email AS contact / ssn AS tax_id -> [REDACTED], full_name visible, raw absent")
+	c.pass("DB alias masking: email AS contact / ssn AS tax_id -> [MASKED], full_name visible, raw absent")
 
 	// 2. Transform masking: upper/substring/base64 of a classified column
 	// is still classified and masked whole-cell.
@@ -292,7 +292,7 @@ func assertDatabase(c *checker) error {
 	}
 	for i, row := range rows {
 		for _, col := range []string{"contact_upper", "tax_tail", "contact_b64"} {
-			if err := c.require(row[col] == "[REDACTED]",
+			if err := c.require(row[col] == "[MASKED]",
 				"transform query row %d column %s not masked whole-cell: %v", i, col, row); err != nil {
 				return err
 			}
@@ -307,7 +307,7 @@ func assertDatabase(c *checker) error {
 		"transform query: masking_stats wrong: %v", stats); err != nil {
 		return err
 	}
-	c.pass("DB transform masking: upper(email) / substring(ssn) / base64(email) -> [REDACTED] whole-cell")
+	c.pass("DB transform masking: upper(email) / substring(ssn) / base64(email) -> [MASKED] whole-cell")
 
 	// 3. SELECT * fail-closed: strict plan, unknown lineage over classified
 	// sources -> error before execution, no rows produced.
@@ -376,8 +376,8 @@ func assertHTTP(c *checker) error {
 			return err
 		}
 	}
-	if err := c.require(strings.Contains(body, seedCustomers[0].FullName) && strings.Contains(body, "[REDACTED"),
-		"HTTP mask: want visible name + [REDACTED...], got %s", body); err != nil {
+	if err := c.require(strings.Contains(body, seedCustomers[0].FullName) && (strings.Contains(body, "[MASKED]") || strings.Contains(body, "[EMAIL]") || strings.Contains(body, "[REDACTED")),
+		"HTTP mask: want visible name + [MASKED]/[EMAIL], got %s", body); err != nil {
 		return err
 	}
 	c.pass("HTTP mask (product listener): GET /customers -> email/ssn/phone redacted, name visible")

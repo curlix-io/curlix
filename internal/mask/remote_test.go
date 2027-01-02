@@ -22,12 +22,12 @@ func TestNewRemoteAppliesDefaults(t *testing.T) {
 		t.Fatalf("expected default timeout 3s, got %v", r.http.Timeout)
 	}
 	email, ok := r.anonymizers["EMAIL_ADDRESS"].(map[string]any)
-	if !ok || email["new_value"] != "[REDACTED:EMAIL_ADDRESS]" {
+	if !ok || email["new_value"] != "[EMAIL]" {
 		t.Fatalf("expected typed default anonymizer for EMAIL_ADDRESS, got %v", r.anonymizers["EMAIL_ADDRESS"])
 	}
 	def, ok := r.anonymizers["DEFAULT"].(map[string]any)
-	if !ok || def["new_value"] != "[REDACTED]" {
-		t.Fatalf("expected DEFAULT anonymizer [REDACTED], got %v", r.anonymizers["DEFAULT"])
+	if !ok || def["new_value"] != "[MASKED]" {
+		t.Fatalf("expected DEFAULT anonymizer [MASKED], got %v", r.anonymizers["DEFAULT"])
 	}
 }
 

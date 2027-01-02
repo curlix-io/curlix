@@ -23,7 +23,7 @@ host and port change:
 SELECT name, email, ssn FROM customers LIMIT 2;
 --  name       |  email                      |  ssn
 -- ------------+-----------------------------+---------------------
---  Maya Patel |  [REDACTED:EMAIL_ADDRESS]   |  [REDACTED:US_SSN]
+--  Maya Patel |  [EMAIL]   |  [SSN]
 
 DELETE FROM customers;
 -- held for human approval — nothing runs until an approver decides

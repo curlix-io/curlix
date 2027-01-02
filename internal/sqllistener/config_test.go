@@ -300,7 +300,7 @@ func TestMaskValueShapes(t *testing.T) {
 		t.Fatalf("names: %v", names)
 	}
 	row := chunk["rows"].([]any)[1].([]any)
-	if row[0] != "[REDACTED:ssn]" {
+	if row[0] != "[SSN]" {
 		t.Fatalf("row not redacted: %v", row)
 	}
 	// JSONCompact without meta/data arrays.

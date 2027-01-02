@@ -18,7 +18,7 @@ and through Curlix (masked) — and exits non-zero if any raw email
 or SSN comes back through Curlix.
 
 Expected output from the sample app (masking markers may render as
-`[REDACTED:EMAIL_ADDRESS]` / `[REDACTED:US_SSN]`):
+`[EMAIL]` / `[SSN]`):
 
 ```text
 == Direct to the database (demo network only) ==
@@ -31,9 +31,9 @@ Expected output from the sample app (masking markers may render as
 == Same query through Curlix (masked) ==
     person    | contact | tax_id |  city
 --------------+---------+--------+---------
- Maya Patel   | [REDACTED:EMAIL_ADDRESS] | [REDACTED:US_SSN] | Austin
- Jordan Lee   | [REDACTED:EMAIL_ADDRESS] | [REDACTED:US_SSN] | Denver
- Priya Nair   | [REDACTED:EMAIL_ADDRESS] | [REDACTED:US_SSN] | Seattle
+ Maya Patel   | [EMAIL] | [SSN] | Austin
+ Jordan Lee   | [EMAIL] | [SSN] | Denver
+ Priya Nair   | [EMAIL] | [SSN] | Seattle
 
 sample-app: PASS - email and SSN masked through Curlix, name and city visible
 ```

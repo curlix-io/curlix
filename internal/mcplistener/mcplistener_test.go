@@ -175,7 +175,7 @@ func TestAllowMasksResponseAndAuditHasNoPayload(t *testing.T) {
 			t.Fatalf("response leaked %q: %s", leaked, body)
 		}
 	}
-	if !strings.Contains(body, "[REDACTED:ssn]") {
+	if !strings.Contains(body, "[SSN]") {
 		t.Fatalf("field masking missing: %s", body)
 	}
 	if ts.upstream.auth != "Bearer "+upstreamToken || ts.upstream.identity != "agent-1" ||
@@ -864,10 +864,10 @@ func TestCoverageCases(t *testing.T) {
 	if status, decided := ts.srv.decideApproval("appr_nope", "approve", "local-approver"); status != "" || decided {
 		t.Fatalf("unknown decision: %q %v", status, decided)
 	}
-	// A broken recognizer fails string masking closed to [REDACTED].
+	// A broken recognizer fails string masking closed to [MASKED].
 	ts.srv.masker = brokenMasker()
 	count := 0
-	if got := ts.srv.maskValue("hello world, this is long", "", &count); got != "[REDACTED]" || count != 1 {
+	if got := ts.srv.maskValue("hello world, this is long", "", &count); got != "[MASKED]" || count != 1 {
 		t.Fatalf("broken masker: %v count %d", got, count)
 	}
 	// Tool result without a request id encodes id as null.

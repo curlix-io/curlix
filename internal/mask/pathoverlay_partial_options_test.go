@@ -99,7 +99,7 @@ func TestPathOverlay_InvalidPartialMaskOptionsFallBackToFullRedaction(t *testing
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got, want := string(out[0]), "[redacted]"; got != want {
+			if got, want := string(out[0]), "[MASKED]"; got != want {
 				t.Fatalf("invalid options must fail closed to full redaction: got %q want %q", got, want)
 			}
 		})

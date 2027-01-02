@@ -94,8 +94,8 @@ What the client sees on the governed path:
 SELECT name, email AS contact FROM customers LIMIT 2;
 --  name  |  contact
 -- -------+----------
---  Ada   | [email]
---  Grace | [email]
+--  Ada   | [EMAIL]
+--  Grace | [EMAIL]
 ```
 
 Renamed and transformed classified columns stay masked on supported

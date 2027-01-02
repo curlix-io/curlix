@@ -110,7 +110,7 @@ type NativeProxy struct {
 	MaskNERThreads   int
 	// MaskAnonymizers is Presidio's /anonymize "anonymizers" object verbatim (CURLIX_AGENT_MASK_ANONYMIZERS,
 	// JSON), letting each entity type get its own strategy (e.g. partial-mask SSNs, hash emails)
-	// instead of the default typed placeholders ("[REDACTED:EMAIL_ADDRESS]" etc., DEFAULT "[REDACTED]").
+	// instead of the default typed placeholders ("[EMAIL]" etc., DEFAULT "[MASKED]").
 	MaskAnonymizers map[string]any
 	// MaskMode controls what happens when the configured remote masker itself fails (for example,
 	// Presidio is unreachable or returns an invalid response) — CURLIX_AGENT_MASK_MODE,

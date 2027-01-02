@@ -337,16 +337,16 @@ func TestCoverage100MaskingCases(t *testing.T) {
 	// a Server whose fields are set but entity masker absent).
 	s := &Server{fields: map[string]bool{"ssn": true}}
 	out, count, err := s.maskJSON([]byte(`{"ssn":"123-45-6789","note":"hello world"}`))
-	if err != nil || count != 1 || !strings.Contains(string(out), "[REDACTED:ssn]") || !strings.Contains(string(out), "hello world") {
+	if err != nil || count != 1 || !strings.Contains(string(out), "[SSN]") || !strings.Contains(string(out), "hello world") {
 		t.Fatalf("field masking: %s %d %v", out, count, err)
 	}
-	// Broken recognizer: string values fail closed to [REDACTED], paths too.
+	// Broken recognizer: string values fail closed to [MASKED], paths too.
 	s = &Server{masker: brokenMasker(), pathMasker: brokenMasker(), fields: map[string]bool{}}
 	out, _, err = s.maskJSON([]byte(`{"note":"hello world, this is long"}`))
-	if err != nil || !strings.Contains(string(out), "[REDACTED]") {
+	if err != nil || !strings.Contains(string(out), "[MASKED]") {
 		t.Fatalf("broken masker: %s %v", out, err)
 	}
-	if got := s.maskedPath("/customers/ada@example.com"); got != "/[REDACTED]" {
+	if got := s.maskedPath("/customers/ada@example.com"); got != "/[MASKED]" {
 		t.Fatalf("maskedPath broken: %q", got)
 	}
 	// Marshal failure surfaces (fault injection via seam).

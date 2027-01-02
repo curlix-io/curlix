@@ -67,7 +67,7 @@ services:
       - CURLIX_AGENT_MASK_ALLOW_LIST_MATCH=${CURLIX_AGENT_MASK_ALLOW_LIST_MATCH:-exact}
       - CURLIX_AGENT_MASK_REGEX_FLAGS=${CURLIX_AGENT_MASK_REGEX_FLAGS:-}
       # Per-entity /anonymize strategies (Presidio "anonymizers" object, JSON). Empty replaces every
-      # detected span with "[redacted]"; override to keep partial info, e.g.:
+      # detected span with its label ("[EMAIL]", "[SSN]", …; "[MASKED]" when undecided); override to keep partial info, e.g.:
       #   {"US_SSN":{"type":"mask","masking_char":"*","chars_to_mask":5,"from_end":false}}
       - CURLIX_AGENT_MASK_ANONYMIZERS=${CURLIX_AGENT_MASK_ANONYMIZERS:-}
       # Custom PII types via Presidio's ad_hoc_recognizers (sent on every /analyze call) — the

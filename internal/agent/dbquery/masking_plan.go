@@ -27,7 +27,7 @@ const SupportedMaskingPlanVersion = 1
 // defaultPlanToken replaces a whole cell when a plan rule carries no token of its own. It matches
 // the entity detector's generic replacement (internal/mask) so plan-masked and detector-masked
 // cells read the same downstream.
-const defaultPlanToken = "[REDACTED]"
+const defaultPlanToken = "[MASKED]"
 
 // MaskingPlan is the control plane's per-query lineage/masking decision, enforced here in the
 // agent process on the response before it leaves the customer network. The request/statement
@@ -238,7 +238,8 @@ func applyMaskingPlan(plan *MaskingPlan, result map[string]any) maskingStats {
 		}
 	}
 	for _, token := range plan.EntityTokens {
-		a.entityTokens[token] = true
+		// Accept old lowercase ([name]) and new ([NAME]) alike.
+		a.entityTokens[strings.ToUpper(strings.TrimSpace(token))] = true
 	}
 	for _, o := range plan.Outputs {
 		if name := strings.ToLower(strings.TrimSpace(o.Name)); name != "" {
@@ -260,6 +261,11 @@ func applyMaskingPlan(plan *MaskingPlan, result map[string]any) maskingStats {
 func tokenOrDefault(token string) string {
 	if strings.TrimSpace(token) == "" {
 		return defaultPlanToken
+	}
+	// Transition: a plan still carrying an old-format token
+	// ([REDACTED:SALARY], [salary]) renders the new label.
+	if normalized, ok := mask.NormalizeToken(token); ok {
+		return normalized
 	}
 	return token
 }
@@ -560,36 +566,36 @@ func (a *planApplier) entityScrub(text string) string {
 	if len(a.entityTokens) == 0 || text == "" {
 		return text
 	}
-	if a.entityTokens["[address]"] {
-		text = entityStreetRe.ReplaceAllString(text, "[address]")
+	if a.entityTokens["[ADDRESS]"] {
+		text = entityStreetRe.ReplaceAllString(text, "[ADDRESS]")
 	}
-	if a.entityTokens["[iban]"] {
+	if a.entityTokens["[IBAN]"] {
 		text = entityIBANRe.ReplaceAllStringFunc(text, func(m string) string {
 			if ibanOK(m) {
-				return "[iban]"
+				return "[IBAN]"
 			}
 			return m
 		})
 	}
-	if a.entityTokens["[date]"] {
+	if a.entityTokens["[DATE]"] {
 		text = entityDateRe.ReplaceAllStringFunc(text, func(m string) string {
 			parts := entityDateRe.FindStringSubmatch(m)
 			month, _ := strconv.Atoi(parts[2])
 			day, _ := strconv.Atoi(parts[3])
 			if month >= 1 && month <= 12 && day >= 1 && day <= 31 {
-				return "[date]"
+				return "[DATE]"
 			}
 			return m
 		})
 	}
-	for _, token := range []string{"[salary]", "[compensation]", "[financial]"} {
+	for _, token := range []string{"[SALARY]", "[COMPENSATION]", "[FINANCIAL]"} {
 		if a.entityTokens[token] {
 			text = entitySalaryRe.ReplaceAllString(text, token)
 			break
 		}
 	}
-	if a.entityTokens["[name]"] {
-		text = entityNameRe.ReplaceAllString(text, "[name]")
+	if a.entityTokens["[NAME]"] {
+		text = entityNameRe.ReplaceAllString(text, "[NAME]")
 	}
 	return text
 }

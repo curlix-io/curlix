@@ -118,7 +118,7 @@ func TestClickHouseSelectJSONMaskedAndCredentialsInjected(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "ada@example.com") || strings.Contains(rec.Body.String(), "123-45-6789") {
 		t.Fatalf("unmasked result: %s", rec.Body)
 	}
-	if !strings.Contains(rec.Body.String(), "[REDACTED:ssn]") {
+	if !strings.Contains(rec.Body.String(), "[SSN]") {
 		t.Fatalf("named column not redacted: %s", rec.Body)
 	}
 	req, _ := up.last()
@@ -140,12 +140,12 @@ func TestClickHouseSelectJSONMaskedAndCredentialsInjected(t *testing.T) {
 
 func TestClickHouseFormatsMasked(t *testing.T) {
 	cases := []struct{ name, format, upstreamBody, want string }{
-		{"eachrow", "JSONEachRow", "{\"email\":\"ada@example.com\",\"ssn\":\"x\"}\n", "[REDACTED:ssn]"},
-		{"compact", "JSONCompact", `{"meta":[{"name":"email"},{"name":"ssn"}],"data":[["ada@example.com","123-45-6789"]]}`, "[REDACTED:ssn]"},
-		{"tsvnames", "TabSeparatedWithNames", "email\tssn\nada@example.com\t123-45-6789\n", "[REDACTED:ssn]"},
-		{"tsv", "TabSeparated", "ada@example.com\tok\n", "[REDACTED:EMAIL_ADDRESS]"},
-		{"csvnames", "CSVWithNames", "email,ssn\nada@example.com,123-45-6789\n", "[REDACTED:ssn]"},
-		{"csv", "CSV", "ada@example.com,ok\n", "[REDACTED:EMAIL_ADDRESS]"},
+		{"eachrow", "JSONEachRow", "{\"email\":\"ada@example.com\",\"ssn\":\"x\"}\n", "[SSN]"},
+		{"compact", "JSONCompact", `{"meta":[{"name":"email"},{"name":"ssn"}],"data":[["ada@example.com","123-45-6789"]]}`, "[SSN]"},
+		{"tsvnames", "TabSeparatedWithNames", "email\tssn\nada@example.com\t123-45-6789\n", "[SSN]"},
+		{"tsv", "TabSeparated", "ada@example.com\tok\n", "[EMAIL]"},
+		{"csvnames", "CSVWithNames", "email,ssn\nada@example.com,123-45-6789\n", "[SSN]"},
+		{"csv", "CSV", "ada@example.com,ok\n", "[EMAIL]"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -247,7 +247,7 @@ func TestOracleSelectMaskedAndFailClosed(t *testing.T) {
 	req.SetBasicAuth("anyone", clientToken)
 	rec := do(t, s, req)
 	if rec.Code != 200 || strings.Contains(rec.Body.String(), "ada@example.com") ||
-		!strings.Contains(rec.Body.String(), "[REDACTED:ssn]") {
+		!strings.Contains(rec.Body.String(), "[SSN]") {
 		t.Fatalf("oracle select: %d %s", rec.Code, rec.Body)
 	}
 	upReq, _ := up.last()
@@ -313,7 +313,7 @@ func TestSpannerExecuteMaskedAndSessionOps(t *testing.T) {
 	})
 	rec := do(t, s, spannerReq("POST", spannerBase+"/s1:executeSql", `{"sql":"SELECT email, ssn FROM users WHERE id = 1"}`))
 	if rec.Code != 200 || strings.Contains(rec.Body.String(), "ada@example.com") ||
-		!strings.Contains(rec.Body.String(), "[REDACTED:ssn]") {
+		!strings.Contains(rec.Body.String(), "[SSN]") {
 		t.Fatalf("executeSql: %d %s", rec.Code, rec.Body)
 	}
 	req, _ := up.last()
@@ -322,7 +322,7 @@ func TestSpannerExecuteMaskedAndSessionOps(t *testing.T) {
 	}
 	rec = do(t, s, spannerReq("POST", spannerBase+"/s1:executeStreamingSql", `{"sql":"SELECT email, ssn FROM users WHERE id = 1"}`))
 	if rec.Code != 200 || strings.Contains(rec.Body.String(), "@example.com") ||
-		strings.Count(rec.Body.String(), "[REDACTED:ssn]") != 2 {
+		strings.Count(rec.Body.String(), "[SSN]") != 2 {
 		t.Fatalf("streaming: %d %s", rec.Code, rec.Body)
 	}
 	for _, tc := range []struct{ method, path, body string }{

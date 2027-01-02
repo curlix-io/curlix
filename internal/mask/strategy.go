@@ -112,13 +112,7 @@ func (s Strategy) Apply(entity, value string) string {
 	}
 }
 
-func redactToken(entity string) string {
-	entity = strings.ToUpper(strings.TrimSpace(entity))
-	if entity == "" || entity == "DEFAULT" {
-		return "[REDACTED]"
-	}
-	return "[REDACTED:" + entity + "]"
-}
+func redactToken(entity string) string { return Label(entity) }
 
 // applyPartial keeps the last keep runes; a value no longer than
 // keep is fully masked so a short secret is never revealed whole.
@@ -274,6 +268,9 @@ func applyAnonymizerOp(anonymizers map[string]any, entity, value string) string 
 		}
 		if s.kind() == "redact" {
 			if nv, ok := op["new_value"].(string); ok && nv != "" {
+				if normalized, isToken := NormalizeToken(nv); isToken {
+					return normalized
+				}
 				return nv
 			}
 		}
@@ -282,6 +279,9 @@ func applyAnonymizerOp(anonymizers map[string]any, entity, value string) string 
 	switch op["type"] {
 	case "replace":
 		if nv, ok := op["new_value"].(string); ok {
+			if normalized, isToken := NormalizeToken(nv); isToken {
+				return normalized
+			}
 			return nv
 		}
 		return redactToken(entity)
